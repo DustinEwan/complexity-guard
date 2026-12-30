@@ -21,7 +21,7 @@ Ask these 4 short questions in a single message before making any changes:
 1. **Install method:** Download the prebuilt `cx` binary from GitHub Releases into `~/.local/bin/cx` (recommended for Linux/macOS), or build from source with `cargo install`?
 2. **MCP client(s):** Which coding agent(s) should be wired to `cx mcp` (Claude Code, Cursor, Antigravity, Windsurf, Codex, Claude Desktop, or CLI-only)?
 3. **Agent Skill scope:** Install `skills/cx/SKILL.md` into the current project (`.agents/skills/cx/SKILL.md`), globally (`~/.agents/skills/cx/SKILL.md`), or skip?
-4. **Optional extras:** Also wire up a post-edit agent hook (immediate feedback on `edit`/`write` calls for Antigravity, Claude Code, or microPi), install the pre-commit Git hook (`cx hooks install`), and/or build the optional Lean 4 native verifier (`cx-verify`)?
+4. **Optional extras:** Also wire up a post-edit agent hook (immediate complexity feedback after file edits), install the pre-commit Git hook (`cx hooks install`), and/or build the optional Lean 4 native verifier (`cx-verify`)?
 
 Wait for the user's answers before proceeding.
 
@@ -178,103 +178,17 @@ Expected output begins with `---` and `name: cx`.
 
 ## Step 6 — Optional post-edit agent hook (immediate feedback while coding)
 
-If the user opted into a post-edit hook in Step 1, wire up the snippet for their harness. Each recipe runs cached `cx analyze --json` after file edits, skips non-code files immediately, stays silent when clean, and reports only **local** unwaived findings on the edited file (`high_cognitive`, `high_cyclomatic`, `mixed_responsibility_module`, `dead_symbol`, `shallow_port`, `retired_flag`) so multi-file refactors aren't interrupted by incomplete cross-file wiring.
+If the user opted into a post-edit hook in Step 1, consult your harness's documentation (or built-in skills) to wire up a **post-edit / post-tool-use** hook using the contract below:
 
-### Option A — Antigravity (`.agents/hooks.json` + `.agents/cx-post-edit.py`)
+- **Trigger:** After a successful file edit or file write tool call (never block `PreToolUse` on edits — multi-file refactors need to create/edit files before wiring imports and `.complexity/map.yaml`).
+- **Fast skip:** Exit silently without modifying tool output if the edit failed, if the edited file is not a supported source file (`.ts`, `.tsx`, `.rs`, `.py`, `.go`), or if no ancestor directory contains `.complexity/policy.yaml` or `.complexity/spec.yaml`.
+- **Command:** Run cached `cx analyze <cx_root> --json` (where `<cx_root>` is the nearest ancestor directory containing `.complexity/`).
+- **Filter:** Keep only unwaived (`accepted == false`) **local** findings whose `node_id` matches the edited file (`<rel>` or `<rel>::*`) and whose `kind` is one of:
+  - `high_cognitive`, `high_cyclomatic`, `mixed_responsibility_module`, `dead_symbol`, `shallow_port`, `retired_flag`
+  *(Leave repo-wide findings like `dead_module`, `unmapped_target`, and `mixed_responsibility_directory` to the pre-commit Git hook or an optional end-of-turn check.)*
+- **Output:** Stay completely silent when no local findings match (do not clutter clean edits). When findings match, append or inject a concise bullet list (`- [<kind>] <reason>`) into the tool result / agent context.
 
-Create `.agents/cx-post-edit.py` (from `https://raw.githubusercontent.com/DustinEwan/complexity-guard/main/.agents/cx-post-edit.py`) and `.agents/hooks.json`:
-
-```json
-{
-  "complexity-guard-post-edit": {
-    "PostToolUse": [
-      {
-        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ./cx-post-edit.py",
-            "timeout": 15
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-### Option B — Claude Code (`.claude/settings.json` + `.claude/cx-post-edit.py`)
-
-Add a `PostToolUse` hook matching `Edit|Write|MultiEdit` in `.claude/settings.json`:
-
-```json
-{
-  "hooks": {
-    "PostToolUse": [
-      {
-        "matcher": "Edit|Write|MultiEdit",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 .claude/cx-post-edit.py"
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-Have `.claude/cx-post-edit.py` read `tool_input.file_path` (or `tool_input.path`) from `stdin`, find the nearest parent `.complexity/`, run `cx analyze <root> --json`, filter to the same local finding kinds on the edited file, and print `{}` when clean or `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"..."}}` when flagged.
-
-### Option C — microPi (`.pi/extensions/complexity-guard.ts`)
-
-Register a `tool_result` handler for `"edit"` and `"write"` that appends local findings to `event.content`:
-
-```ts
-import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { dirname, relative, resolve } from "node:path";
-
-const CODE_EXT = /\.(tsx?|rs|py|go)$/i;
-const LOCAL = new Set([
-  "high_cognitive", "high_cyclomatic", "mixed_responsibility_module",
-  "dead_symbol", "shallow_port", "retired_flag",
-]);
-
-function findCxRoot(file: string): string | null {
-  let dir = dirname(file);
-  while (true) {
-    if (existsSync(`${dir}/.complexity/policy.yaml`) || existsSync(`${dir}/.complexity/spec.yaml`)) return dir;
-    const up = dirname(dir);
-    if (up === dir) return null;
-    dir = up;
-  }
-}
-
-export default function (pi: any) {
-  pi.on("tool_result", (event: any) => {
-    if (event.isError || (event.toolName !== "edit" && event.toolName !== "write")) return;
-    const raw = event.input?.path;
-    if (!raw || !CODE_EXT.test(raw)) return;
-    const abs = resolve(raw);
-    const root = findCxRoot(abs);
-    if (!root) return;
-    try {
-      const out = execFileSync("cx", ["analyze", root, "--json"], { encoding: "utf8", timeout: 12000 });
-      const rel = relative(root, abs).replaceAll("\\", "/");
-      const hits = (JSON.parse(out).findings ?? []).filter(
-        (f: any) => !f.accepted && LOCAL.has(f.kind) && (f.node_id === rel || f.node_id?.startsWith(`${rel}::`)),
-      );
-      if (!hits.length) return;
-      const msg = `ComplexityGuard flagged on ${rel}:\n` + hits.map((f: any) => `- [${f.kind}] ${f.reason}`).join("\n");
-      return { content: [...(event.content ?? []), { type: "text", text: msg }] };
-    } catch { return; }
-  });
-}
-```
-
-**Check:** Pipe a sample clean-edit JSON payload into the installed hook (if using Option A/B) and confirm it exits `0` and prints `{}`.
+**Check:** Trigger or pipe a clean edit through the hook and confirm it produces no extra output, then verify it surfaces a local finding (e.g., an unused private helper) when present.
 
 ---
 
