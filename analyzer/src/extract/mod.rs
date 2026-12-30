@@ -719,17 +719,73 @@ fn resolve_imports(
     resolved.into_iter().collect()
 }
 
-fn resolve_rust_use(
+fn expand_rust_use_tree(prefix: &str, expr: &str, out: &mut Vec<String>) {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Some(open) = trimmed.find('{') else {
+        let leaf = trimmed.split(" as ").next().unwrap_or(trimmed).trim();
+        if leaf == "self" {
+            if !prefix.is_empty() {
+                out.push(prefix.to_string());
+            }
+        } else if prefix.is_empty() {
+            out.push(leaf.to_string());
+        } else {
+            out.push(format!("{prefix}::{leaf}"));
+        }
+        return;
+    };
+    let head = trimmed[..open].trim().trim_end_matches("::");
+    let new_prefix = if prefix.is_empty() {
+        head.to_string()
+    } else if head.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}::{head}")
+    };
+    let close = trimmed.rfind('}').unwrap_or(trimmed.len());
+    let inner = &trimmed[open + 1..close];
+    for part in split_top_level_commas(inner) {
+        expand_rust_use_tree(&new_prefix, part, out);
+    }
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < s.len() {
+        parts.push(&s[start..]);
+    }
+    parts
+}
+
+fn resolve_single_rust_use_path(
     from_id: &str,
     parent: &Path,
-    raw: &str,
+    path_str: &str,
     all_ids: &BTreeSet<String>,
     rust_crate_name: Option<&str>,
     resolved: &mut BTreeSet<String>,
 ) {
-    // Strip brace groups like `crate::extract::{git, lang}` -> prefix `crate::extract`.
-    let head = raw.split('{').next().unwrap_or(raw).trim().trim_end_matches("::");
-    let segments: Vec<&str> = head.split("::").filter(|s| !s.is_empty()).collect();
+    let segments: Vec<&str> = path_str
+        .split("::")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*")
+        .collect();
     if segments.is_empty() {
         return;
     }
@@ -749,8 +805,6 @@ fn resolve_rust_use(
         return;
     };
 
-    // Try progressively shorter prefixes to match module file paths (since trailing segment
-    // may be a struct/function symbol inside the module).
     for len in (1..=rest.len()).rev() {
         let rel = rest[..len].join("/");
         for candidate in [
@@ -762,6 +816,21 @@ fn resolve_rust_use(
                 return;
             }
         }
+    }
+}
+
+fn resolve_rust_use(
+    from_id: &str,
+    parent: &Path,
+    raw: &str,
+    all_ids: &BTreeSet<String>,
+    rust_crate_name: Option<&str>,
+    resolved: &mut BTreeSet<String>,
+) {
+    let mut expanded = Vec::new();
+    expand_rust_use_tree("", raw, &mut expanded);
+    for path_str in expanded {
+        resolve_single_rust_use_path(from_id, parent, &path_str, all_ids, rust_crate_name, resolved);
     }
 }
 

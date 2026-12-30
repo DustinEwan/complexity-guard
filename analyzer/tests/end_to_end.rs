@@ -2055,7 +2055,7 @@ fn rust_2018_child_module_layout_and_descendant_parent_private_refs_resolve() {
     .unwrap();
     fs::write(
         root.join("src/api/child.rs"),
-        "use super::parent_private_helper;\npub fn handle() -> u32 { parent_private_helper() }\n",
+        "use crate::{api::parent_private_helper, auth::two_factor::check};\npub fn handle() -> u32 { if check() { parent_private_helper() } else { 0 } }\n",
     )
     .unwrap();
 
@@ -2063,6 +2063,15 @@ fn rust_2018_child_module_layout_and_descendant_parent_private_refs_resolve() {
     let map = ComplexityMap::default();
     let policy = ComplexityPolicy::default();
     let ir = extract_repo(root, &spec, &map).unwrap();
+    let child_node = ir
+        .nodes
+        .iter()
+        .find(|n| n.id == "src/api/child.rs")
+        .unwrap();
+    assert!(
+        child_node.deps.iter().any(|d| d == "src/auth/two_factor.rs"),
+        "grouped `use crate::{{..., auth::two_factor::check}}` must resolve dep: {child_node:#?}"
+    );
     let report = engine::analyze(&ir, &spec, &map, &policy);
 
     assert!(
