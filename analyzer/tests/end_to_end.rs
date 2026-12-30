@@ -3329,6 +3329,61 @@ func (m Message) String() string {
     );
 }
 
+#[test]
+fn unexported_ts_class_constructor_is_live_when_class_is_instantiated() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("src/index.ts"),
+        r#"
+class ApiError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+class UnusedInternalError extends Error {
+  constructor(message: string) {
+    super(message);
+  }
+}
+
+export function handle(ok: boolean): string {
+  if (!ok) {
+    throw new ApiError(400, "bad request");
+  }
+  return "ok";
+}
+"#,
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.node_id == "src/index.ts::ApiError.constructor"),
+        "instantiated unexported class constructor must NOT be flagged as DeadSymbol: {report:#?}"
+    );
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::DeadSymbol && f.node_id == "src/index.ts::UnusedInternalError"
+        }),
+        "genuinely unused unexported class must still be flagged as DeadSymbol: {report:#?}"
+    );
+}
+
+
 
 
 

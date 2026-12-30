@@ -112,12 +112,18 @@ fn build_symbol_partition_graph(
                 }
             }
         }
-        // Bind class constructors to their owning class symbol (`Foo.constructor` <-> `Foo`).
-        if let Some(owner) = sym.name.strip_suffix(".constructor") {
+        // Bind class constructors to their owning class symbol (`Foo.constructor` / `Foo.__init__` <-> `Foo`)
+        // with non-zero structural weight so a class and its own constructor can never split into separate clusters.
+        if let Some(owner) = sym
+            .name
+            .strip_suffix(".constructor")
+            .or_else(|| sym.name.strip_suffix(".__init__"))
+        {
             if let Some(&owner_idx) = idx_by_name.get(owner) {
                 if u != owner_idx {
-                    edges.push((u, owner_idx, demand[u].saturating_mul(exposure[owner_idx])));
-                    edges.push((owner_idx, u, demand[owner_idx].saturating_mul(exposure[u])));
+                    let bind_w = MODULE_BOUNDARY_CEREMONY.saturating_add(1);
+                    edges.push((u, owner_idx, bind_w));
+                    edges.push((owner_idx, u, bind_w));
                 }
             }
         }

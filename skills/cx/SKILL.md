@@ -90,6 +90,11 @@ accepted: []                # explicit waivers with reason + optional ADR
 
 ## Standard Agent Workflow
 
+0. **Bootstrapping a repo without `.complexity/`:** Always check whether `.complexity/spec.yaml` and `.complexity/map.yaml` exist before refactoring. Do **not** skip straight to spec-free linting when adopting ComplexityGuard:
+   - Run `extract_spec_context` (or `cx extract-spec --write`) to discover entry points, flags, and boundaries.
+   - Define cohesive domain requirements in `.complexity/spec.yaml` (using dot-delimited hierarchies where natural) and map explicit entry symbols/modules in `.complexity/map.yaml`.
+   - Create `.complexity/policy.yaml` (use `policy_ratchet` if freezing an existing baseline, or `allowance: 0` for clean repos).
+   - Add `.complexity/cache.cx` to `.gitignore` — **never delete `.complexity/` or `.complexity/cache.cx`** to tidy `git status`.
 1. **Before editing:** Call `query_graph` (`--req` or `--target`) or `trace_target` to see which requirement(s) own the code you plan to touch and inspect `own` / `subtree` / `total` complexity rollups.
 2. **When adding a feature:** Add or refine the requirement in `.complexity/spec.yaml` first, implement the code cleanly, and map its entry symbol(s) or module(s) in `.complexity/map.yaml`.
 3. **When retiring a feature or experiment flag:** Remove the requirement from `spec.yaml` (or run `cx policy retire-requirement <id>`), then run `analyze_repo` to find every newly unused module, symbol, and flag branch to remove.

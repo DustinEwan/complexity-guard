@@ -200,13 +200,25 @@ fn collect_ts_class_symbols(
         return;
     };
     let class_name = node_text(name_node, src).to_string();
+    let ctor_sym = format!("{class_name}.constructor");
     let mut class_idents = BTreeSet::new();
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         if child.kind() == "class_heritage" {
             collect_identifiers(child, src, &mut class_idents);
         } else if child.kind() == "class_body" {
-            collect_ts_class_methods(child, src, &class_name, parent_exported, out);
+            let before = out.len();
+            collect_ts_class_methods(
+                child,
+                src,
+                &class_name,
+                parent_exported,
+                &mut class_idents,
+                out,
+            );
+            if out[before..].iter().any(|s| s.name == ctor_sym) {
+                class_idents.insert(ctor_sym.clone());
+            }
         }
     }
     out.push(RawSymbol {
@@ -216,7 +228,7 @@ fn collect_ts_class_symbols(
         cyclomatic: 1,
         cognitive: 0,
         identifiers: class_idents,
-        byte_range: None,
+        byte_range: Some((node.start_byte(), node.end_byte())),
     });
 }
 
@@ -225,12 +237,14 @@ fn collect_ts_class_methods(
     src: &[u8],
     class_name: &str,
     class_exported: bool,
+    class_idents: &mut BTreeSet<String>,
     out: &mut Vec<RawSymbol>,
 ) {
     let prefix = format!("{class_name}.");
     let mut cursor = body.walk();
     for member in body.children(&mut cursor) {
         if member.kind() != "method_definition" {
+            collect_identifiers(member, src, class_idents);
             continue;
         }
         let member_text = node_text(member, src).trim_start();

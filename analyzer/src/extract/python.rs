@@ -162,7 +162,12 @@ fn collect_python_class_symbols(
         collect_identifiers(supers, src, &mut class_idents);
     }
     if let Some(body) = node.child_by_field_name("body") {
-        collect_python_class_methods(body, src, &class_name, class_exported, out);
+        let before = out.len();
+        collect_python_class_methods(body, src, &class_name, class_exported, &mut class_idents, out);
+        let init_sym = format!("{class_name}.__init__");
+        if out[before..].iter().any(|s| s.name == init_sym) {
+            class_idents.insert(init_sym);
+        }
     }
     out.push(RawSymbol {
         name: class_name,
@@ -171,7 +176,7 @@ fn collect_python_class_symbols(
         cyclomatic: 1,
         cognitive: 0,
         identifiers: class_idents,
-        byte_range: None,
+        byte_range: Some((node.start_byte(), node.end_byte())),
     });
 }
 
@@ -180,6 +185,7 @@ fn collect_python_class_methods(
     src: &[u8],
     class_name: &str,
     class_exported: bool,
+    class_idents: &mut BTreeSet<String>,
     out: &mut Vec<RawSymbol>,
 ) {
     let prefix = format!("{class_name}.");
@@ -200,6 +206,8 @@ fn collect_python_class_methods(
             let is_dunder = mname.starts_with("__") && mname.ends_with("__");
             let exported = class_exported && (!mname.starts_with('_') || is_dunder);
             push_named_symbol(f, src, SymbolKind::Method, Some(&prefix), exported, out);
+        } else {
+            collect_identifiers(stmt, src, class_idents);
         }
     }
 }
