@@ -92,6 +92,10 @@ pub struct DelegatedRequirement {
 pub struct ComplexityMap {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entry_points: Vec<String>,
+    /// Additional custom framework/plugin entry points (supports scoped globs) merged
+    /// alongside auto-inferred roots without overriding them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_entry_points: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mappings: Vec<TraceMapping>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -101,6 +105,96 @@ pub struct ComplexityMap {
 impl ComplexityMap {
     pub fn delegated_ids(&self) -> HashSet<&str> {
         self.delegated.iter().map(|d| d.requirement.as_str()).collect()
+    }
+}
+
+/// Match a POSIX path against a glob pattern supporting `*` (within a segment) and `**`
+/// (zero or more path segments).
+pub fn glob_matches(pattern: &str, path: &str) -> bool {
+    let p_segs: Vec<&str> = pattern.split('/').collect();
+    let s_segs: Vec<&str> = path.split('/').collect();
+    match_segments(&p_segs, &s_segs)
+}
+
+fn match_segments(p: &[&str], s: &[&str]) -> bool {
+    if p.is_empty() {
+        return s.is_empty();
+    }
+    if p[0] == "**" {
+        return match_segments(&p[1..], s) || (!s.is_empty() && match_segments(p, &s[1..]));
+    }
+    if s.is_empty() {
+        return false;
+    }
+    match_single_segment(p[0], s[0]) && match_segments(&p[1..], &s[1..])
+}
+
+fn match_single_segment(pat: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pat.split('*').collect();
+    if parts.len() == 1 {
+        return pat == text;
+    }
+    let mut rest = text;
+    if !parts[0].is_empty() {
+        let Some(after) = rest.strip_prefix(parts[0]) else {
+            return false;
+        };
+        rest = after;
+    }
+    let last = parts[parts.len() - 1];
+    if !last.is_empty() {
+        let Some(before) = rest.strip_suffix(last) else {
+            return false;
+        };
+        rest = before;
+    }
+    for mid in &parts[1..parts.len() - 1] {
+        if mid.is_empty() {
+            continue;
+        }
+        let Some(pos) = rest.find(mid) else {
+            return false;
+        };
+        rest = &rest[pos + mid.len()..];
+    }
+    true
+}
+
+/// Anti-catch-all guard for glob patterns in `map.yaml` `mappings.target`:
+/// A glob is permitted iff it EITHER has at least 2 concrete leading directory segments
+/// before the first wildcard (e.g. `src/permissions/**`, `packages/mcp/**`) OR constrains
+/// the filename beyond a generic wildcard/extension (e.g. `src/app/api/**/contract*.ts`,
+/// `**/route.ts`). Blocks repo-wide catch-alls like `**`, `src/**`, `**/*.ts`.
+pub fn is_valid_mapping_glob(pattern: &str) -> bool {
+    if !pattern.contains('*') {
+        return true;
+    }
+    let file_pat = pattern.split_once("::").map_or(pattern, |(f, _)| f);
+    let segs: Vec<&str> = file_pat.split('/').collect();
+    let concrete_prefix = segs.iter().take_while(|s| !s.contains('*')).count();
+    if concrete_prefix >= 2 {
+        return true;
+    }
+    let last = segs.last().copied().unwrap_or("");
+    has_specific_filename_pattern(last)
+}
+
+fn has_specific_filename_pattern(last: &str) -> bool {
+    if last.is_empty() || last == "*" || last == "**" {
+        return false;
+    }
+    let stem = last.split('.').next().unwrap_or("");
+    !stem.is_empty() && stem != "*" && stem != "**"
+}
+
+/// Check whether a `map.yaml` target (exact file, `file::symbol`, or valid scoped glob)
+/// applies to a module `file_id`.
+pub fn target_matches_file(target: &str, file_id: &str) -> bool {
+    let file_pat = target.split_once("::").map_or(target, |(f, _)| f);
+    if file_pat.contains('*') {
+        is_valid_mapping_glob(file_pat) && glob_matches(file_pat, file_id)
+    } else {
+        file_pat == file_id
     }
 }
 

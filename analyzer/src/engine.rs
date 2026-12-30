@@ -1,5 +1,6 @@
 use crate::config::{
     ComplexityMap, ComplexityPolicy, ComplexitySpec, Requirement, ResolvedSpec, TraceMapping,
+    is_valid_mapping_glob, target_matches_file,
 };
 use crate::ir::{
     AnalysisReport, BoundaryExplanation, BoundaryVerdict, CertifiedFinding, ComplexityIr,
@@ -261,17 +262,18 @@ fn tarjan_pop_component<'a>(root: &'a str, t: &mut TarjanState<'a>) {
     }
 }
 
-/// Compute non-trivial strongly connected components (`len >= 2`) via Tarjan's algorithm
-/// in deterministic lexicographic order.
+/// Compute non-trivial strongly connected components (`len >= 2`) over runtime dependencies
+/// (excluding compile-time `type_only_deps`) via Tarjan's algorithm in lexicographic order.
 pub fn strongly_connected_components(ir: &ComplexityIr) -> Vec<Vec<String>> {
     let active: HashSet<&str> = ir.nodes.iter().map(|n| n.id.as_str()).collect();
     let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for n in &ir.nodes {
+        let type_only: HashSet<&str> = n.type_only_deps.iter().map(String::as_str).collect();
         let mut deps: Vec<&str> = n
             .deps
             .iter()
             .map(String::as_str)
-            .filter(|d| *d != n.id.as_str() && active.contains(d))
+            .filter(|d| *d != n.id.as_str() && active.contains(d) && !type_only.contains(d))
             .collect();
         deps.sort_unstable();
         deps.dedup();
@@ -657,6 +659,22 @@ fn detect_orphaned_mappings(
     let work_map: HashMap<&str, &IrNode> =
         working.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     for mapping in &map.mappings {
+        if !is_valid_mapping_glob(&mapping.target) {
+            let fid = format!("overbroad-glob:{}", mapping.target);
+            findings.push(CertifiedFinding {
+                accepted: accepted_ids.contains(fid.as_str()),
+                id: fid,
+                kind: FindingKind::OrphanedRequirement,
+                node_id: mapping.target.clone(),
+                savings: 1,
+                confidence,
+                reason: format!(
+                    "Target glob '{}' is too broad; scope to at least two path segments or a specific filename pattern.",
+                    mapping.target
+                ),
+            });
+            continue;
+        }
         if mapping.satisfies.is_empty() {
             continue;
         }
@@ -717,7 +735,10 @@ fn estimate_target_savings(target: &str, work_map: &HashMap<&str, &IrNode>) -> u
 }
 
 fn target_exists_in_ir(target: &str, ir: &ComplexityIr) -> bool {
-    if let Some((file_part, sym_name)) = target.split_once("::") {
+    if target.contains('*') {
+        is_valid_mapping_glob(target)
+            && ir.nodes.iter().any(|n| target_matches_file(target, &n.id))
+    } else if let Some((file_part, sym_name)) = target.split_once("::") {
         ir.nodes
             .iter()
             .find(|n| n.id == file_part)
@@ -785,6 +806,27 @@ fn detect_unmapped_requirements(
     }
 }
 
+fn seed_mapped_target_nodes(
+    target: &str,
+    working: &ComplexityIr,
+    node_map: &HashMap<&str, &IrNode>,
+    visited: &mut HashSet<String>,
+    queue: &mut VecDeque<String>,
+) {
+    if target.contains('*') {
+        for node in &working.nodes {
+            if target_matches_file(target, &node.id) && visited.insert(node.id.clone()) {
+                queue.push_back(node.id.clone());
+            }
+        }
+    } else {
+        let file_id = target.split_once("::").map_or(target, |(f, _)| f);
+        if node_map.contains_key(file_id) && visited.insert(file_id.to_string()) {
+            queue.push_back(file_id.to_string());
+        }
+    }
+}
+
 /// Compute modules reachable downward from locally active mapped targets in `map.yaml`.
 fn reachable_from_mapped_modules(
     working: &ComplexityIr,
@@ -802,12 +844,8 @@ fn reachable_from_mapped_modules(
             .satisfies
             .iter()
             .any(|r| is_locally_active(spec, &delegated_ids, r));
-        if !is_active {
-            continue;
-        }
-        let file_id = m.target.split_once("::").map_or(m.target.as_str(), |(f, _)| f);
-        if node_map.contains_key(file_id) && visited.insert(file_id.to_string()) {
-            queue.push_back(file_id.to_string());
+        if is_active && is_valid_mapping_glob(&m.target) {
+            seed_mapped_target_nodes(&m.target, working, &node_map, &mut visited, &mut queue);
         }
     }
 
@@ -878,14 +916,11 @@ fn detect_unmapped_targets_and_symbols(
     detect_unmapped_symbols_in_mapped_files(working, spec, map, accepted_ids, confidence, findings);
 }
 
-fn detect_unmapped_symbols_in_mapped_files(
-    working: &ComplexityIr,
+fn collect_symbol_mapping_sets<'a>(
+    working: &'a ComplexityIr,
     spec: &ResolvedSpec,
-    map: &ComplexityMap,
-    accepted_ids: &HashSet<&str>,
-    confidence: Confidence,
-    findings: &mut Vec<CertifiedFinding>,
-) {
+    map: &'a ComplexityMap,
+) -> (HashSet<&'a str>, HashMap<&'a str, HashSet<&'a str>>) {
     let delegated_ids = map.delegated_ids();
     let mut whole_file_mapped: HashSet<&str> = HashSet::new();
     let mut file_mapped_syms: HashMap<&str, HashSet<&str>> = HashMap::new();
@@ -895,15 +930,33 @@ fn detect_unmapped_symbols_in_mapped_files(
             .satisfies
             .iter()
             .any(|r| is_locally_active(spec, &delegated_ids, r));
-        if !is_active {
+        if !is_active || !is_valid_mapping_glob(&m.target) {
             continue;
         }
-        if let Some((f, sym)) = m.target.split_once("::") {
+        if m.target.contains('*') {
+            for node in &working.nodes {
+                if target_matches_file(&m.target, &node.id) {
+                    whole_file_mapped.insert(node.id.as_str());
+                }
+            }
+        } else if let Some((f, sym)) = m.target.split_once("::") {
             file_mapped_syms.entry(f).or_default().insert(sym);
         } else {
             whole_file_mapped.insert(m.target.as_str());
         }
     }
+    (whole_file_mapped, file_mapped_syms)
+}
+
+fn detect_unmapped_symbols_in_mapped_files(
+    working: &ComplexityIr,
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+    accepted_ids: &HashSet<&str>,
+    confidence: Confidence,
+    findings: &mut Vec<CertifiedFinding>,
+) {
+    let (whole_file_mapped, file_mapped_syms) = collect_symbol_mapping_sets(working, spec, map);
 
     for node in &working.nodes {
         if !node.protected_aspects.is_empty() || whole_file_mapped.contains(node.id.as_str()) {
@@ -1347,6 +1400,7 @@ pub fn extract_spec_context(ir: &ComplexityIr) -> SpecContext {
     };
     let draft_map = ComplexityMap {
         entry_points: ir.roots.clone(),
+        extra_entry_points: Vec::new(),
         mappings,
         delegated: Vec::new(),
     };

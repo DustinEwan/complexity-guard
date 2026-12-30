@@ -145,13 +145,27 @@ impl TsProject {
         if self.script_entrypoints.contains(rel_path) {
             return true;
         }
-        if is_root_config_ts(rel_path) {
+        if self.is_config_ts(rel_path) {
             return true;
         }
         if self.uses_nextjs && is_nextjs_entrypoint(rel_path) {
             return true;
         }
         false
+    }
+
+    fn is_config_ts(&self, rel_path: &str) -> bool {
+        if !rel_path.ends_with(".config.ts") {
+            return false;
+        }
+        if !rel_path.contains('/') {
+            return true;
+        }
+        self.workspace_pkgs.values().any(|dir| {
+            rel_path
+                .strip_prefix(&format!("{dir}/"))
+                .is_some_and(|rest| !rest.contains('/'))
+        })
     }
 }
 
@@ -194,10 +208,6 @@ fn extract_ts_paths_from_cmd(cmd: &str, out: &mut BTreeSet<String>) {
             out.insert(cleaned.to_string());
         }
     }
-}
-
-fn is_root_config_ts(rel_path: &str) -> bool {
-    !rel_path.contains('/') && rel_path.ends_with(".config.ts")
 }
 
 fn is_nextjs_entrypoint(rel_path: &str) -> bool {

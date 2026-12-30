@@ -112,6 +112,7 @@ export function main(h: IHelper) {
     };
     let map = ComplexityMap {
         entry_points: vec![],
+        extra_entry_points: vec![],
         mappings: vec![TraceMapping {
             target: "src/postgres.ts".to_string(),
             satisfies: vec!["storage.swappable".to_string()],
@@ -266,6 +267,7 @@ def run():
     };
     let map = ComplexityMap {
         entry_points: vec!["main.py".to_string()],
+        extra_entry_points: vec![],
         mappings: vec![TraceMapping {
             target: "main.py".to_string(),
             satisfies: vec!["checkout.core".to_string()],
@@ -353,6 +355,7 @@ export function main() {
 
     let map = ComplexityMap {
         entry_points: vec!["src/index.ts".to_string()],
+        extra_entry_points: vec![],
         mappings: vec![
             TraceMapping {
                 target: "src/index.ts".to_string(),
@@ -481,6 +484,7 @@ export function searchBooks(x: number): number {
     .unwrap();
     let map = ComplexityMap {
         entry_points: vec!["src/index.ts".to_string()],
+        extra_entry_points: vec![],
         mappings: vec![TraceMapping {
             target: "src/service.ts::searchBooks".to_string(),
             satisfies: vec!["catalog.search".to_string()],
@@ -610,6 +614,7 @@ fn cyclic_leaky_schemas_do_not_blow_up_volatility_and_flag_scc() {
                 volatility: 10,
                 leaky: true,
                 deps: vec!["b.ts".to_string()],
+                type_only_deps: vec![],
                 protected_aspects: vec![],
                 flag_refs: vec![],
                 symbols: vec![],
@@ -625,6 +630,7 @@ fn cyclic_leaky_schemas_do_not_blow_up_volatility_and_flag_scc() {
                 volatility: 7,
                 leaky: true,
                 deps: vec!["a.ts".to_string()],
+                type_only_deps: vec![],
                 protected_aspects: vec![],
                 flag_refs: vec![],
                 symbols: vec![],
@@ -913,6 +919,7 @@ export function main(h: IHelper) { if (h) { console.log(r1, r2, r3); } }
     };
     let map = ComplexityMap {
         entry_points: vec!["src/index.ts".to_string()],
+        extra_entry_points: vec![],
         mappings: vec![TraceMapping {
             target: "src/postgres.ts".to_string(),
             satisfies: vec!["storage.swappable".to_string()],
@@ -1013,6 +1020,7 @@ export function unusedExportedXml() { return "<xml/>"; }
     };
     let map = ComplexityMap {
         entry_points: vec!["src/index.ts".to_string()],
+        extra_entry_points: vec![],
         mappings: vec![TraceMapping {
             target: "src/catalog.ts::searchBooks".to_string(),
             satisfies: vec!["catalog.search".to_string()],
@@ -1113,6 +1121,7 @@ export function purgeExpired(days: number) { return days > 0; }
     // 1. Clean split: 6 app-level HIPAA controls mapped locally, 2 infra controls explicitly delegated -> PASS!
     let clean_map = ComplexityMap {
         entry_points: vec!["src/index.ts".to_string()],
+        extra_entry_points: vec![],
         mappings: vec![
             TraceMapping {
                 target: "src/index.ts".to_string(),
@@ -1333,6 +1342,166 @@ console.log(query());
             .iter()
             .any(|f| f.kind == FindingKind::DeadModule && f.node_id == "src/lib/trulyDead.ts"),
         "truly unreferenced module src/lib/trulyDead.ts MUST still be flagged dead: {report:#?}"
+    );
+}
+
+#[test]
+fn type_only_import_cycle_is_not_flagged_as_runtime_cyclic_coupling() {
+    let ir = ComplexityIr {
+        schema_version: "1.0.0".to_string(),
+        root: "/tmp/type-cycle".to_string(),
+        boundary_mode: BoundaryMode::ClosedWorld,
+        confidence: Confidence::ModuleGraph,
+        roots: vec!["date.ts".to_string()],
+        ops_cost: 0,
+        nodes: vec![
+            IrNode {
+                id: "date.ts".to_string(),
+                path: "date.ts".to_string(),
+                language: Language::Typescript,
+                role: NodeRole::Concrete,
+                impl_cost: 3,
+                surface: 3,
+                volatility: 5,
+                leaky: true,
+                deps: vec!["types.ts".to_string()],
+                type_only_deps: vec!["types.ts".to_string()],
+                protected_aspects: vec![],
+                flag_refs: vec![],
+                symbols: vec![],
+                top_level_refs: vec![],
+            },
+            IrNode {
+                id: "types.ts".to_string(),
+                path: "types.ts".to_string(),
+                language: Language::Typescript,
+                role: NodeRole::Schema,
+                impl_cost: 2,
+                surface: 3,
+                volatility: 5,
+                leaky: true,
+                deps: vec!["date.ts".to_string()],
+                type_only_deps: vec!["date.ts".to_string()],
+                protected_aspects: vec![],
+                flag_refs: vec![],
+                symbols: vec![],
+                top_level_refs: vec![],
+            },
+        ],
+    };
+
+    let report = engine::analyze(
+        &ir,
+        &ResolvedSpec::default(),
+        &ComplexityMap::default(),
+        &ComplexityPolicy::default(),
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::CyclicCoupling),
+        "compile-time import type cycle must NOT be flagged as runtime CyclicCoupling: {report:#?}"
+    );
+}
+
+#[test]
+fn scoped_map_globs_work_and_overbroad_catchall_globs_are_rejected() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/app/api/websites")).unwrap();
+    fs::create_dir_all(root.join("src/lib")).unwrap();
+
+    fs::write(
+        root.join("package.json"),
+        r#"{ "name": "glob-demo", "dependencies": { "next": "16.0.0" } }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib/store.ts"),
+        "export function loadSites() { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/app/api/websites/route.ts"),
+        "import { loadSites } from \"../../../lib/store\";\nexport function GET() { return loadSites(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/app/api/websites/contract.generated.ts"),
+        "export const schema = { ok: true };\n",
+    )
+    .unwrap();
+
+    let spec = resolve_spec(
+        root,
+        &ComplexitySpec {
+            requirements: vec![
+                Requirement {
+                    id: "api.websites".to_string(),
+                    summary: "Website CRUD API".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+                Requirement {
+                    id: "api.openapi-contracts".to_string(),
+                    summary: "Generated OpenAPI route contracts".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let policy = ComplexityPolicy::default();
+
+    // 1. Scoped globs + extra_entry_points -> PASS!
+    let good_map = ComplexityMap {
+        entry_points: vec![],
+        extra_entry_points: vec!["src/app/api/**/contract*.ts".to_string()],
+        mappings: vec![
+            TraceMapping {
+                target: "src/app/api/websites/**/route.ts".to_string(),
+                satisfies: vec!["api.websites".to_string()],
+            },
+            TraceMapping {
+                target: "src/app/api/**/contract*.ts".to_string(),
+                satisfies: vec!["api.openapi-contracts".to_string()],
+            },
+        ],
+        delegated: vec![],
+    };
+    let ir_good = extract_repo(root, &spec, &good_map).unwrap();
+    let rep_good = engine::analyze(&ir_good, &spec, &good_map, &policy);
+    assert!(
+        rep_good.passes_policy && rep_good.findings.is_empty(),
+        "scoped globs + extra_entry_points must pass cleanly: {rep_good:#?}"
+    );
+
+    // 2. Overbroad catch-all glob `src/**` MUST be rejected (cannot greenlight repo)!
+    let bad_map = ComplexityMap {
+        entry_points: vec![],
+        extra_entry_points: vec!["src/app/api/**/contract*.ts".to_string()],
+        mappings: vec![TraceMapping {
+            target: "src/**".to_string(),
+            satisfies: vec![
+                "api.websites".to_string(),
+                "api.openapi-contracts".to_string(),
+            ],
+        }],
+        delegated: vec![],
+    };
+    let ir_bad = extract_repo(root, &spec, &bad_map).unwrap();
+    let rep_bad = engine::analyze(&ir_bad, &spec, &bad_map, &policy);
+    assert!(!rep_bad.passes_policy);
+    assert!(
+        rep_bad.findings.iter().any(|f| f.id == "overbroad-glob:src/**"),
+        "overbroad glob `src/**` must be rejected: {rep_bad:#?}"
     );
 }
 

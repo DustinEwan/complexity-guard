@@ -8,7 +8,12 @@
     "entry_points": {
       "type": "array",
       "items": { "type": "string" },
-      "description": "Optional explicit entry-point module paths overriding auto-inference."
+      "description": "Optional explicit entry-point module paths or globs overriding auto-inference."
+    },
+    "extra_entry_points": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Optional additional custom framework/plugin entry-point paths or globs merged with auto-inferred roots."
     },
     "mappings": {
       "type": "array",
@@ -18,7 +23,7 @@
         "properties": {
           "target": {
             "type": "string",
-            "description": "Implementation artifact: symbol (`src/service.ts::searchBooks`), module (`src/audit.ts`), or infra path (`k8s/deploy.yaml`)."
+            "description": "Implementation artifact: symbol (`src/service.ts::searchBooks`), module (`src/audit.ts`), scoped glob (`src/app/api/websites/**/route.ts`), or infra path (`k8s/deploy.yaml`)."
           },
           "satisfies": {
             "type": "array",

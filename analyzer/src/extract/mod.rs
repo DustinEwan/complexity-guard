@@ -2,7 +2,7 @@ pub mod git;
 pub mod lang;
 pub mod ts_project;
 
-use crate::config::{ComplexityMap, ResolvedSpec};
+use crate::config::{ComplexityMap, ResolvedSpec, glob_matches, target_matches_file};
 use crate::extract::git::GitSignals;
 use crate::extract::lang::{ExtractedModule, parse_module};
 use crate::extract::ts_project::TsProject;
@@ -81,9 +81,8 @@ fn apply_spec_mappings(
     volatility: &mut u64,
 ) {
     let delegated_ids = map.delegated_ids();
-    let sym_prefix = format!("{id}::");
     for mapping in &map.mappings {
-        if mapping.target != id && !mapping.target.starts_with(&sym_prefix) {
+        if !target_matches_file(&mapping.target, id) {
             continue;
         }
         for req_id in &mapping.satisfies {
@@ -127,6 +126,21 @@ pub fn extract_repo(
             rust_crate_name.as_deref(),
             &ts_project,
         );
+        let runtime_deps: BTreeSet<String> = resolve_imports(
+            id,
+            m.language,
+            &m.raw_runtime_imports,
+            &all_ids,
+            rust_crate_name.as_deref(),
+            &ts_project,
+        )
+        .into_iter()
+        .collect();
+        let type_only_deps: Vec<String> = deps
+            .iter()
+            .filter(|d| !runtime_deps.contains(d.as_str()))
+            .cloned()
+            .collect();
         let mut volatility = git_signals.volatility_for(id);
         let leaky = git_signals.is_leaky(id, &deps);
         let mut protected: BTreeSet<ProtectedAspect> =
@@ -153,6 +167,7 @@ pub fn extract_repo(
             volatility,
             leaky,
             deps,
+            type_only_deps,
             protected_aspects: protected.into_iter().collect(),
             flag_refs: m.flag_refs.clone(),
             symbols: m.symbols.clone(),
@@ -294,6 +309,22 @@ fn zero_in_degree_roots(nodes: &[IrNode]) -> Vec<String> {
         .collect()
 }
 
+fn expand_entry_patterns(patterns: &[String], all_ids: &BTreeSet<&str>) -> BTreeSet<String> {
+    let mut matched = BTreeSet::new();
+    for pat in patterns {
+        if pat.contains('*') {
+            for &id in all_ids {
+                if glob_matches(pat, id) {
+                    matched.insert(id.to_string());
+                }
+            }
+        } else if all_ids.contains(pat.as_str()) {
+            matched.insert(pat.clone());
+        }
+    }
+    matched
+}
+
 fn infer_roots(
     extracted: &BTreeMap<String, ExtractedModule>,
     nodes: &[IrNode],
@@ -304,35 +335,32 @@ fn infer_roots(
     let all_ids: BTreeSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
 
     if !map.entry_points.is_empty() {
-        let mut explicit: Vec<String> = map
-            .entry_points
-            .iter()
-            .filter(|ep| all_ids.contains(ep.as_str()))
-            .cloned()
-            .collect();
+        let explicit = expand_entry_patterns(&map.entry_points, &all_ids);
         if !explicit.is_empty() {
-            explicit.sort();
-            explicit.dedup();
-            return explicit;
+            return explicit.into_iter().collect();
         }
     }
 
+    let extra = expand_entry_patterns(&map.extra_entry_points, &all_ids);
+
     if boundary_mode == BoundaryMode::OpenWorld {
-        let open_roots: BTreeSet<String> = nodes
+        let mut open_roots: BTreeSet<String> = nodes
             .iter()
             .filter(|n| is_open_world_root(n))
             .map(|n| n.id.clone())
             .collect();
+        open_roots.extend(extra.clone());
         if !open_roots.is_empty() {
             return open_roots.into_iter().collect();
         }
     }
 
-    let closed_roots: BTreeSet<String> = extracted
+    let mut closed_roots: BTreeSet<String> = extracted
         .iter()
         .filter(|(id, m)| is_closed_world_entrypoint(id, m, ts_project))
         .map(|(id, _)| id.clone())
         .collect();
+    closed_roots.extend(extra);
     if !closed_roots.is_empty() {
         return closed_roots.into_iter().collect();
     }

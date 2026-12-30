@@ -10,6 +10,7 @@ pub struct ExtractedModule {
     pub impl_cost: u64,
     pub surface: u64,
     pub raw_imports: Vec<String>,
+    pub raw_runtime_imports: Vec<String>,
     pub flag_refs: Vec<FlagRef>,
     pub protected_aspects: Vec<ProtectedAspect>,
     pub is_entrypoint_hint: bool,
@@ -103,6 +104,7 @@ pub fn parse_module(path: &str, source: &str) -> Result<Option<ExtractedModule>>
         impl_cost,
         surface,
         raw_imports: stats.imports.into_iter().collect(),
+        raw_runtime_imports: stats.runtime_imports.into_iter().collect(),
         flag_refs: stats.flag_refs,
         protected_aspects: stats.protected_aspects.into_iter().collect(),
         is_entrypoint_hint: stats.has_main_fn,
@@ -120,6 +122,7 @@ struct WalkStats {
     branch_points: u64,
     exported_surface: u64,
     imports: BTreeSet<String>,
+    runtime_imports: BTreeSet<String>,
     has_value_imports: bool,
     flag_refs: Vec<FlagRef>,
     protected_aspects: BTreeSet<ProtectedAspect>,
@@ -229,7 +232,8 @@ fn detect_dynamic_ts_import(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
     };
     if let Some(raw) = extract_first_quoted_literal(node_text(args, src)) {
         if !raw.is_empty() {
-            stats.imports.insert(raw);
+            stats.imports.insert(raw.clone());
+            stats.runtime_imports.insert(raw);
             stats.has_value_imports = true;
         }
     }
@@ -245,11 +249,15 @@ fn visit_ts_import_export(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
     if let Some(source_node) = node.child_by_field_name("source") {
         let raw = strip_quotes(node_text(source_node, src));
         if !raw.is_empty() {
-            stats.imports.insert(raw);
-            if node.kind() == "import_statement"
-                && !node_text(node, src).trim_start().starts_with("import type ")
-            {
-                stats.has_value_imports = true;
+            let trimmed = node_text(node, src).trim_start();
+            let is_type_only =
+                trimmed.starts_with("import type ") || trimmed.starts_with("export type ");
+            stats.imports.insert(raw.clone());
+            if !is_type_only {
+                stats.runtime_imports.insert(raw);
+                if node.kind() == "import_statement" {
+                    stats.has_value_imports = true;
+                }
             }
         }
     }
@@ -333,13 +341,16 @@ fn visit_rust_use(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
         .trim();
     if !cleaned.is_empty() {
         stats.imports.insert(cleaned.to_string());
+        stats.runtime_imports.insert(cleaned.to_string());
     }
 }
 
 fn visit_rust_mod(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
     if node_text(node, src).trim_end().ends_with(';') {
         if let Some(name) = node.child_by_field_name("name") {
-            stats.imports.insert(format!("mod::{}", node_text(name, src)));
+            let dep = format!("mod::{}", node_text(name, src));
+            stats.imports.insert(dep.clone());
+            stats.runtime_imports.insert(dep);
         }
     }
 }
@@ -377,26 +388,45 @@ fn visit_rust_type_id(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
     }
 }
 
-fn visit_python(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
-    match node.kind() {
-        "import_statement" | "import_from_statement" => {
-            let text = node_text(node, src);
-            stats.imports.insert(text.trim().to_string());
-        }
-        "class_definition" => {
-            let text = node_text(node, src);
-            if text.contains("(Protocol)") || text.contains("(ABC)") {
-                stats.port_decls += 1;
-                stats.exported_surface += 1;
-            } else {
-                stats.concrete_bodies += 1;
-                if let Some(name) = node.child_by_field_name("name") {
-                    if !node_text(name, src).starts_with('_') {
-                        stats.exported_surface += 1;
-                    }
+fn is_inside_python_type_checking(mut node: Node<'_>, src: &[u8]) -> bool {
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "if_statement" {
+            if let Some(cond) = parent.child_by_field_name("condition") {
+                if node_text(cond, src).contains("TYPE_CHECKING") {
+                    return true;
                 }
             }
         }
+        node = parent;
+    }
+    false
+}
+
+fn visit_python_class(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
+    let text = node_text(node, src);
+    if text.contains("(Protocol)") || text.contains("(ABC)") {
+        stats.port_decls += 1;
+        stats.exported_surface += 1;
+    } else {
+        stats.concrete_bodies += 1;
+        if let Some(name) = node.child_by_field_name("name") {
+            if !node_text(name, src).starts_with('_') {
+                stats.exported_surface += 1;
+            }
+        }
+    }
+}
+
+fn visit_python(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
+    match node.kind() {
+        "import_statement" | "import_from_statement" => {
+            let text = node_text(node, src).trim().to_string();
+            stats.imports.insert(text.clone());
+            if !is_inside_python_type_checking(node, src) {
+                stats.runtime_imports.insert(text);
+            }
+        }
+        "class_definition" => visit_python_class(node, src, stats),
         "function_definition" => {
             let name = node
                 .child_by_field_name("name")

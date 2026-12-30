@@ -84,6 +84,10 @@ pub struct IrNode {
     pub volatility: u64,
     pub leaky: bool,
     pub deps: Vec<String>,
+    /// Subset of `deps` imported strictly for compile/type checking (e.g. TS `import type`,
+    /// Python `TYPE_CHECKING`). Excluded from runtime `CyclicCoupling` SCC detection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_only_deps: Vec<String>,
     #[serde(default)]
     pub protected_aspects: Vec<ProtectedAspect>,
     #[serde(default)]
