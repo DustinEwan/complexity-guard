@@ -91,6 +91,9 @@ cargo run -- trace src/lib/two-factor/totp.ts::generateTotpSecret /path/to/repo
 # Draft .complexity/spec.yaml + .complexity/map.yaml from a repo without a spec
 cargo run -- extract-spec /path/to/repo --write
 
+# Install the fast cached pre-commit Git hook (.githooks/pre-commit)
+cargo run -- hooks install /path/to/repo
+
 # Start stdio MCP server for coding agents
 cargo run -- mcp
 ```

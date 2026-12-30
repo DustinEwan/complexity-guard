@@ -205,6 +205,8 @@ pub enum FindingKind {
     UnmappedRequirement,
     UnmappedTarget,
     UnmappedSymbol,
+    MixedResponsibilityModule,
+    MixedResponsibilityDirectory,
 }
 
 /// A single step in a composable `ReductionChain` (`formal/CodeComplexity/Policy.lean`).

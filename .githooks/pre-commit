@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if command -v cx >/dev/null 2>&1; then
+cx analyze "analyzer" --check
+elif [ -f "analyzer/Cargo.toml" ]; then
+(cd analyzer && cargo run --quiet -- analyze . --check)
+else
+echo "cx binary not found on PATH; skipping complexity pre-commit check" >&2
+fi

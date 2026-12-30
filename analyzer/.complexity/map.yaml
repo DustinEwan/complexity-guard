@@ -10,11 +10,11 @@ mappings:
     satisfies: [cx.spec-policy-config]
   - target: src/extract/mod.rs
     satisfies: [cx.extract-ir]
-  - target: src/extract/lang.rs
+  - target: src/extract/lang/mod.rs
     satisfies: [cx.extract-ir]
   - target: src/extract/git.rs
     satisfies: [cx.extract-ir]
-  - target: src/engine.rs
+  - target: src/engine/mod.rs
     satisfies: [cx.certified-engine]
   - target: src/lean_verify.rs
     satisfies: [cx.certified-engine]

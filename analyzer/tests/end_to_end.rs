@@ -2096,5 +2096,252 @@ fn rust_2018_child_module_layout_and_descendant_parent_private_refs_resolve() {
     );
 }
 
+#[test]
+fn responsibility_cohesion_catches_mixed_module_and_directory_without_punishing_cohesive_folder() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/adapters")).unwrap();
+    fs::create_dir_all(root.join("src/auth")).unwrap();
+
+    // Shared leaf utility inside `src/adapters/` (in_deg >= 4, should be factored out as glue!)
+    fs::write(
+        root.join("src/adapters/http.ts"),
+        "export function fetchJson(u: string) { return u; }\n",
+    )
+    .unwrap();
+
+    // Cluster 1 in `adapters/`: Billing (2 collaborating files with cog >= 15)
+    fs::write(
+        root.join("src/adapters/billingRepo.ts"),
+        r#"
+import { fetchJson } from "./http";
+export function loadInvoice(id: string, a: boolean, b: boolean, c: boolean) {
+    if (a) { if (b) { if (c) { return fetchJson(id); } } }
+    if (b) { if (c) { return "x"; } }
+    return "";
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/adapters/billingApi.ts"),
+        r#"
+import { fetchJson } from "./http";
+import { loadInvoice } from "./billingRepo";
+export function handleBilling(id: string, a: boolean, b: boolean, c: boolean) {
+    if (a) { if (b) { if (c) { return loadInvoice(id, a, b, c); } } }
+    return fetchJson(id);
+}
+"#,
+    )
+    .unwrap();
+
+    // Cluster 2 in `adapters/`: Automation (2 collaborating files with cog >= 15, disjoint from Billing!)
+    fs::write(
+        root.join("src/adapters/autoWorker.ts"),
+        r#"
+import { fetchJson } from "./http";
+export function runJob(id: string, a: boolean, b: boolean, c: boolean) {
+    if (a) { if (b) { if (c) { return fetchJson(id); } } }
+    if (b) { if (c) { return "y"; } }
+    return "";
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/adapters/autoApi.ts"),
+        r#"
+import { fetchJson } from "./http";
+import { runJob } from "./autoWorker";
+export function handleAuto(id: string, a: boolean, b: boolean, c: boolean) {
+    if (a) { if (b) { if (c) { return runJob(id, a, b, c); } } }
+    return fetchJson(id);
+}
+"#,
+    )
+    .unwrap();
+
+    // Cohesive folder `src/auth/` where ALL files serve the SAME single requirement `auth.2fa`!
+    fs::write(
+        root.join("src/auth/totp.ts"),
+        r#"
+export function checkTotp(a: boolean, b: boolean, c: boolean) {
+    if (a) { if (b) { if (c) { return 1; } } }
+    if (b) { if (c) { return 2; } }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/auth/totpRoute.ts"),
+        r#"
+import { checkTotp } from "./totp";
+export function totpEndpoint(a: boolean, b: boolean, c: boolean) {
+    if (a) { if (b) { if (c) { return checkTotp(a, b, c); } } }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/auth/webauthn.ts"),
+        r#"
+export function checkWebAuthn(a: boolean, b: boolean, c: boolean) {
+    if (a) { if (b) { if (c) { return 1; } } }
+    if (b) { if (c) { return 2; } }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/auth/webauthnRoute.ts"),
+        r#"
+import { checkWebAuthn } from "./webauthn";
+export function webauthnEndpoint(a: boolean, b: boolean, c: boolean) {
+    if (a) { if (b) { if (c) { return checkWebAuthn(a, b, c); } } }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    // Kitchen-sink module mixing Billing + Automation clusters inside ONE file!
+    fs::write(
+        root.join("src/kitchenSink.ts"),
+        r#"
+function billStep1(a: boolean, b: boolean, c: boolean) {
+    if (a) { if (b) { if (c) { return 1; } } }
+    return 0;
+}
+export function runBillingSink(a: boolean, b: boolean, c: boolean) {
+    if (a) { if (b) { if (c) { return billStep1(a, b, c); } } }
+    return 0;
+}
+function autoStep1(a: boolean, b: boolean, c: boolean) {
+    if (a) { if (b) { if (c) { return 2; } } }
+    return 0;
+}
+export function runAutoSink(a: boolean, b: boolean, c: boolean) {
+    if (a) { if (b) { if (c) { return autoStep1(a, b, c); } } }
+    return 0;
+}
+function unusedGlue(x: number) { return x; }
+export function keepGlue() { return unusedGlue(1); }
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("src/index.ts"),
+        r#"
+import { handleBilling } from "./adapters/billingApi";
+import { handleAuto } from "./adapters/autoApi";
+import { totpEndpoint } from "./auth/totpRoute";
+import { webauthnEndpoint } from "./auth/webauthnRoute";
+import { runBillingSink, runAutoSink, keepGlue } from "./kitchenSink";
+export function main() {
+    handleBilling("1", true, true, true);
+    handleAuto("1", true, true, true);
+    totpEndpoint(true, true, true);
+    webauthnEndpoint(true, true, true);
+    runBillingSink(true, true, true);
+    runAutoSink(true, true, true);
+    keepGlue();
+}
+"#,
+    )
+    .unwrap();
+
+    let spec = resolve_spec(
+        root,
+        &ComplexitySpec {
+            requirements: vec![
+                Requirement {
+                    id: "billing.invoices".to_string(),
+                    summary: "Billing invoices".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+                Requirement {
+                    id: "automation.jobs".to_string(),
+                    summary: "Automation runner".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+                Requirement {
+                    id: "auth.2fa".to_string(),
+                    summary: "Two-factor auth".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let map = ComplexityMap {
+        entry_points: vec!["src/index.ts".to_string()],
+        extra_entry_points: vec![],
+        mappings: vec![
+            TraceMapping {
+                target: "src/adapters/billingApi.ts".to_string(),
+                satisfies: vec!["billing.invoices".to_string()],
+            },
+            TraceMapping {
+                target: "src/adapters/autoApi.ts".to_string(),
+                satisfies: vec!["automation.jobs".to_string()],
+            },
+            TraceMapping {
+                target: "src/auth/totpRoute.ts".to_string(),
+                satisfies: vec!["auth.2fa".to_string()],
+            },
+            TraceMapping {
+                target: "src/auth/webauthnRoute.ts".to_string(),
+                satisfies: vec!["auth.2fa".to_string()],
+            },
+            TraceMapping {
+                target: "src/kitchenSink.ts::runBillingSink".to_string(),
+                satisfies: vec!["billing.invoices".to_string()],
+            },
+            TraceMapping {
+                target: "src/kitchenSink.ts::runAutoSink".to_string(),
+                satisfies: vec!["automation.jobs".to_string()],
+            },
+        ],
+        delegated: vec![],
+    };
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::MixedResponsibilityDirectory && f.node_id == "src/adapters"
+        }),
+        "expected src/adapters mixing billing + automation to be flagged: {report:#?}"
+    );
+    assert!(
+        !report.findings.iter().any(|f| {
+            f.kind == FindingKind::MixedResponsibilityDirectory && f.node_id == "src/auth"
+        }),
+        "cohesive src/auth folder serving one requirement auth.2fa must NOT be flagged: {report:#?}"
+    );
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::MixedResponsibilityModule && f.node_id == "src/kitchenSink.ts"
+        }),
+        "expected src/kitchenSink.ts mixing billing + automation clusters to be flagged: {report:#?}"
+    );
+}
+
 
 
