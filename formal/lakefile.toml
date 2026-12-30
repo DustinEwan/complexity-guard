@@ -1,7 +1,7 @@
 name = "CodeComplexity"
 version = "0.1.0"
 keywords = ["math"]
-defaultTargets = ["CodeComplexity", "Examples"]
+defaultTargets = ["CodeComplexity", "Examples", "cx-verify"]
 
 [leanOptions]
 pp.unicode.fun = true # pretty-prints `fun a ↦ b`
@@ -16,3 +16,7 @@ name = "CodeComplexity"
 
 [[lean_lib]]
 name = "Examples"
+
+[[lean_exe]]
+name = "cx-verify"
+root = "Verifier"

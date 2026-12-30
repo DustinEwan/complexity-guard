@@ -200,163 +200,159 @@ fn walk_node(node: Node<'_>, src: &[u8], lang: Language, stats: &mut WalkStats) 
 
 fn visit_ts(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
     match node.kind() {
-        "import_statement" | "export_statement" => {
-            if let Some(source_node) = node.child_by_field_name("source") {
-                let raw = strip_quotes(node_text(source_node, src));
-                if !raw.is_empty() {
-                    stats.imports.insert(raw);
-                    if node.kind() == "import_statement" {
-                        let stmt = node_text(node, src).trim_start();
-                        if !stmt.starts_with("import type ") {
-                            stats.has_value_imports = true;
-                        }
-                    }
-                }
-            }
-            if node.kind() == "export_statement" {
-                stats.exported_surface += 1;
-            }
-        }
-        "interface_declaration" => {
-            // Interfaces with method signatures are behavioral ports; property-only
-            // interfaces are domain data schemas.
-            let mut has_methods = false;
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if child.kind() == "interface_body" || child.kind() == "object_type" {
-                    stats.exported_surface += child.named_child_count() as u64;
-                    let mut mcur = child.walk();
-                    for member in child.children(&mut mcur) {
-                        if member.kind() == "method_signature" {
-                            has_methods = true;
-                        }
-                    }
-                }
-            }
-            if has_methods {
-                stats.port_decls += 1;
-            } else {
-                stats.schema_decls += 1;
-            }
-        }
-        "type_alias_declaration" => {
-            stats.schema_decls += 1;
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if child.kind() == "object_type" {
-                    stats.exported_surface += child.named_child_count() as u64;
-                }
-            }
-        }
-        "function_declaration" | "method_definition" => {
-            let name = node
-                .child_by_field_name("name")
-                .map(|n| node_text(n, src))
-                .unwrap_or("");
-            let text = node_text(node, src);
-            if name != "constructor" && is_tiny_forwarder(text) {
-                stats.forwarding_wrappers += 1;
-            } else {
-                stats.concrete_bodies += 1;
-            }
-            if let Some(params) = node.child_by_field_name("parameters") {
-                stats.exported_surface += params.named_child_count() as u64;
-            }
-        }
+        "import_statement" | "export_statement" => visit_ts_import_export(node, src, stats),
+        "interface_declaration" => visit_ts_interface(node, stats),
+        "type_alias_declaration" => visit_ts_type_alias(node, stats),
+        "function_declaration" | "method_definition" => visit_ts_fn_or_method(node, src, stats),
         "arrow_function" | "function_expression" => {
             stats.concrete_bodies += 1;
-            if let Some(params) = node.child_by_field_name("parameters") {
-                stats.exported_surface += params.named_child_count() as u64;
-            }
+            add_param_surface(node, stats);
         }
-        "class_declaration" => {
-            // Concrete classes (e.g. Error subclasses, domain entities) are not pure ports.
-            stats.concrete_bodies += 2;
-        }
-        "call_expression" => {
-            detect_flag_call(node, src, stats);
-        }
+        "class_declaration" => stats.concrete_bodies += 2,
+        "call_expression" => detect_flag_call(node, src, stats),
         _ => {}
     }
 }
 
+fn add_param_surface(node: Node<'_>, stats: &mut WalkStats) {
+    if let Some(params) = node.child_by_field_name("parameters") {
+        stats.exported_surface += params.named_child_count() as u64;
+    }
+}
+
+fn visit_ts_import_export(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
+    if let Some(source_node) = node.child_by_field_name("source") {
+        let raw = strip_quotes(node_text(source_node, src));
+        if !raw.is_empty() {
+            stats.imports.insert(raw);
+            if node.kind() == "import_statement"
+                && !node_text(node, src).trim_start().starts_with("import type ")
+            {
+                stats.has_value_imports = true;
+            }
+        }
+    }
+    if node.kind() == "export_statement" {
+        stats.exported_surface += 1;
+    }
+}
+
+fn visit_ts_interface(node: Node<'_>, stats: &mut WalkStats) {
+    let mut has_methods = false;
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if matches!(child.kind(), "interface_body" | "object_type") {
+            stats.exported_surface += child.named_child_count() as u64;
+            has_methods |= has_child_kind(child, "method_signature");
+        }
+    }
+    if has_methods {
+        stats.port_decls += 1;
+    } else {
+        stats.schema_decls += 1;
+    }
+}
+
+fn has_child_kind(node: Node<'_>, target: &str) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(|c| c.kind() == target)
+}
+
+fn visit_ts_type_alias(node: Node<'_>, stats: &mut WalkStats) {
+    stats.schema_decls += 1;
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "object_type" {
+            stats.exported_surface += child.named_child_count() as u64;
+        }
+    }
+}
+
+fn visit_ts_fn_or_method(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
+    let name = node
+        .child_by_field_name("name")
+        .map(|n| node_text(n, src))
+        .unwrap_or("");
+    if name != "constructor" && is_tiny_forwarder(node_text(node, src)) {
+        stats.forwarding_wrappers += 1;
+    } else {
+        stats.concrete_bodies += 1;
+    }
+    add_param_surface(node, stats);
+}
+
 fn visit_rust(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
     match node.kind() {
-        "use_declaration" => {
-            let text = node_text(node, src);
-            let cleaned = text
-                .trim_start_matches("pub ")
-                .trim_start_matches("pub(crate) ")
-                .trim_start_matches("use ")
-                .trim_end_matches(';')
-                .trim();
-            if !cleaned.is_empty() {
-                stats.imports.insert(cleaned.to_string());
-            }
-        }
-        "mod_item" => {
-            // `mod foo;` references a submodule file `foo.rs` or `foo/mod.rs`.
-            let text = node_text(node, src);
-            if text.trim_end().ends_with(';') {
-                if let Some(name) = node.child_by_field_name("name") {
-                    stats.imports.insert(format!("mod::{}", node_text(name, src)));
-                }
-            }
-        }
+        "use_declaration" => visit_rust_use(node, src, stats),
+        "mod_item" => visit_rust_mod(node, src, stats),
         "trait_item" => {
             stats.port_decls += 1;
-            if has_rust_pub(node, src) {
-                stats.exported_surface += 1;
-                if let Some(body) = node.child_by_field_name("body") {
-                    stats.exported_surface += body.named_child_count() as u64;
-                }
-            }
+            add_rust_pub_body_surface(node, src, stats);
         }
         "struct_item" | "enum_item" | "type_item" => {
-            if has_rust_pub(node, src) {
-                stats.exported_surface += 1;
-                if let Some(body) = node.child_by_field_name("body") {
-                    stats.exported_surface += body.named_child_count() as u64;
-                }
-            }
+            add_rust_pub_body_surface(node, src, stats);
             stats.schema_decls += 1;
         }
-        "function_item" => {
-            if let Some(name) = node.child_by_field_name("name") {
-                if node_text(name, src) == "main" {
-                    stats.has_main_fn = true;
-                }
-            }
-            let text = node_text(node, src);
-            if is_tiny_forwarder(text) {
-                stats.forwarding_wrappers += 1;
-            } else {
-                stats.concrete_bodies += 1;
-            }
-            if has_rust_pub(node, src) {
-                stats.exported_surface += 1;
-                if let Some(params) = node.child_by_field_name("parameters") {
-                    stats.exported_surface += params.named_child_count() as u64;
-                }
-            }
-        }
+        "function_item" => visit_rust_fn(node, src, stats),
         "unsafe_block" => {
             stats.protected_aspects.insert(ProtectedAspect::Perf);
         }
-        "call_expression" => {
-            detect_flag_call(node, src, stats);
-        }
-        "type_identifier" | "scoped_type_identifier" => {
-            let t = node_text(node, src);
-            if t.contains("Mutex")
-                || t.contains("RwLock")
-                || t.contains("Atomic")
-                || t.contains("Arc")
-            {
-                stats.protected_aspects.insert(ProtectedAspect::Concurrency);
-            }
-        }
+        "call_expression" => detect_flag_call(node, src, stats),
+        "type_identifier" | "scoped_type_identifier" => visit_rust_type_id(node, src, stats),
         _ => {}
+    }
+}
+
+fn visit_rust_use(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
+    let cleaned = node_text(node, src)
+        .trim_start_matches("pub ")
+        .trim_start_matches("pub(crate) ")
+        .trim_start_matches("use ")
+        .trim_end_matches(';')
+        .trim();
+    if !cleaned.is_empty() {
+        stats.imports.insert(cleaned.to_string());
+    }
+}
+
+fn visit_rust_mod(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
+    if node_text(node, src).trim_end().ends_with(';') {
+        if let Some(name) = node.child_by_field_name("name") {
+            stats.imports.insert(format!("mod::{}", node_text(name, src)));
+        }
+    }
+}
+
+fn add_rust_pub_body_surface(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
+    if has_rust_pub(node, src) {
+        stats.exported_surface += 1;
+        if let Some(body) = node.child_by_field_name("body") {
+            stats.exported_surface += body.named_child_count() as u64;
+        }
+    }
+}
+
+fn visit_rust_fn(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
+    if let Some(name) = node.child_by_field_name("name") {
+        if node_text(name, src) == "main" {
+            stats.has_main_fn = true;
+        }
+    }
+    if is_tiny_forwarder(node_text(node, src)) {
+        stats.forwarding_wrappers += 1;
+    } else {
+        stats.concrete_bodies += 1;
+    }
+    if has_rust_pub(node, src) {
+        stats.exported_surface += 1;
+        add_param_surface(node, stats);
+    }
+}
+
+fn visit_rust_type_id(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
+    let t = node_text(node, src);
+    if t.contains("Mutex") || t.contains("RwLock") || t.contains("Atomic") || t.contains("Arc") {
+        stats.protected_aspects.insert(ProtectedAspect::Concurrency);
     }
 }
 
@@ -674,6 +670,25 @@ fn collect_outside_ranges(
     }
 }
 
+fn push_named_symbol(node: Node<'_>, src: &[u8], exported: bool, out: &mut Vec<RawSymbol>) {
+    let Some(name_node) = node.child_by_field_name("name") else {
+        return;
+    };
+    let name = node_text(name_node, src).to_string();
+    let mut idents = BTreeSet::new();
+    if let Some(body) = node.child_by_field_name("body") {
+        collect_identifiers(body, src, &mut idents);
+    }
+    out.push(RawSymbol {
+        name,
+        exported,
+        cyclomatic: 1 + count_decisions(node),
+        cognitive: count_cognitive(node, 0),
+        identifiers: idents,
+        byte_range: (node.start_byte(), node.end_byte()),
+    });
+}
+
 fn collect_top_level_symbols(
     node: Node<'_>,
     src: &[u8],
@@ -682,140 +697,137 @@ fn collect_top_level_symbols(
     out: &mut Vec<RawSymbol>,
 ) {
     match lang {
-        Language::Typescript => match node.kind() {
-            "export_statement" => {
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    collect_top_level_symbols(child, src, lang, true, out);
+        Language::Typescript => collect_ts_symbols(node, src, parent_exported, out),
+        Language::Rust => collect_rust_symbols(node, src, out),
+        Language::Python => collect_python_symbols(node, src, parent_exported, out),
+    }
+}
+
+fn collect_ts_symbols(
+    node: Node<'_>,
+    src: &[u8],
+    parent_exported: bool,
+    out: &mut Vec<RawSymbol>,
+) {
+    match node.kind() {
+        "program" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                collect_ts_symbols(child, src, false, out);
+            }
+        }
+        "export_statement" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                collect_ts_symbols(child, src, true, out);
+            }
+        }
+        "function_declaration" => push_named_symbol(node, src, parent_exported, out),
+        "lexical_declaration" | "variable_declaration" => {
+            collect_ts_var_fns(node, src, parent_exported, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_ts_var_fns(
+    node: Node<'_>,
+    src: &[u8],
+    parent_exported: bool,
+    out: &mut Vec<RawSymbol>,
+) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() != "variable_declarator" {
+            continue;
+        }
+        let (Some(name_node), Some(val_node)) = (
+            child.child_by_field_name("name"),
+            child.child_by_field_name("value"),
+        ) else {
+            continue;
+        };
+        if !matches!(val_node.kind(), "arrow_function" | "function_expression") {
+            continue;
+        }
+        let mut idents = BTreeSet::new();
+        collect_identifiers(val_node, src, &mut idents);
+        out.push(RawSymbol {
+            name: node_text(name_node, src).to_string(),
+            exported: parent_exported,
+            cyclomatic: 1 + count_decisions(val_node),
+            cognitive: count_cognitive(val_node, 0),
+            identifiers: idents,
+            byte_range: (child.start_byte(), child.end_byte()),
+        });
+    }
+}
+
+fn is_rust_test_attr(attr: &str) -> bool {
+    attr.contains("cfg(test)") || attr.contains("#[test]") || attr.contains("::test]")
+}
+
+fn collect_rust_symbols(node: Node<'_>, src: &[u8], out: &mut Vec<RawSymbol>) {
+    match node.kind() {
+        "source_file" | "mod_item" | "declaration_list" => {
+            let mut cursor = node.walk();
+            let mut next_is_test = false;
+            for child in node.children(&mut cursor) {
+                if child.kind() == "attribute_item" {
+                    next_is_test |= is_rust_test_attr(node_text(child, src));
+                    continue;
+                }
+                if next_is_test && matches!(child.kind(), "mod_item" | "function_item") {
+                    next_is_test = false;
+                    continue;
+                }
+                if !matches!(child.kind(), "line_comment" | "block_comment") {
+                    next_is_test = false;
+                }
+                collect_rust_symbols(child, src, out);
+            }
+        }
+        "function_item" => {
+            let is_main = node
+                .child_by_field_name("name")
+                .is_some_and(|n| node_text(n, src) == "main");
+            let exported = has_rust_pub(node, src) || is_main;
+            push_named_symbol(node, src, exported, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_python_symbols(
+    node: Node<'_>,
+    src: &[u8],
+    parent_exported: bool,
+    out: &mut Vec<RawSymbol>,
+) {
+    match node.kind() {
+        "module" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                collect_python_symbols(child, src, false, out);
+            }
+        }
+        "decorated_definition" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if child.kind() == "function_definition" {
+                    collect_python_symbols(child, src, true, out);
                 }
             }
-            "function_declaration" => {
-                if let Some(name_node) = node.child_by_field_name("name") {
-                    let name = node_text(name_node, src).to_string();
-                    let mut idents = BTreeSet::new();
-                    if let Some(body) = node.child_by_field_name("body") {
-                        collect_identifiers(body, src, &mut idents);
-                    }
-                    out.push(RawSymbol {
-                        name,
-                        exported: parent_exported,
-                        cyclomatic: 1 + count_decisions(node),
-                        cognitive: count_cognitive(node, 0),
-                        identifiers: idents,
-                        byte_range: (node.start_byte(), node.end_byte()),
-                    });
-                }
-            }
-            "lexical_declaration" | "variable_declaration" => {
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    if child.kind() == "variable_declarator" {
-                        if let (Some(name_node), Some(val_node)) = (
-                            child.child_by_field_name("name"),
-                            child.child_by_field_name("value"),
-                        ) {
-                            if matches!(val_node.kind(), "arrow_function" | "function_expression") {
-                                let name = node_text(name_node, src).to_string();
-                                let mut idents = BTreeSet::new();
-                                collect_identifiers(val_node, src, &mut idents);
-                                out.push(RawSymbol {
-                                    name,
-                                    exported: parent_exported,
-                                    cyclomatic: 1 + count_decisions(val_node),
-                                    cognitive: count_cognitive(val_node, 0),
-                                    identifiers: idents,
-                                    byte_range: (child.start_byte(), child.end_byte()),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            "program" => {
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    collect_top_level_symbols(child, src, lang, false, out);
-                }
-            }
-            _ => {}
-        },
-        Language::Rust => match node.kind() {
-            "source_file" | "mod_item" | "declaration_list" => {
-                let mut cursor = node.walk();
-                let mut next_is_test = false;
-                for child in node.children(&mut cursor) {
-                    if child.kind() == "attribute_item" {
-                        let attr = node_text(child, src);
-                        if attr.contains("cfg(test)") || attr.contains("#[test]") || attr.contains("::test]") {
-                            next_is_test = true;
-                        }
-                        continue;
-                    }
-                    if next_is_test && matches!(child.kind(), "mod_item" | "function_item") {
-                        next_is_test = false;
-                        continue;
-                    }
-                    if !matches!(child.kind(), "line_comment" | "block_comment") {
-                        next_is_test = false;
-                    }
-                    collect_top_level_symbols(child, src, lang, false, out);
-                }
-            }
-            "function_item" => {
-                if let Some(name_node) = node.child_by_field_name("name") {
-                    let name = node_text(name_node, src).to_string();
-                    let exported = has_rust_pub(node, src) || name == "main";
-                    let mut idents = BTreeSet::new();
-                    if let Some(body) = node.child_by_field_name("body") {
-                        collect_identifiers(body, src, &mut idents);
-                    }
-                    out.push(RawSymbol {
-                        name,
-                        exported,
-                        cyclomatic: 1 + count_decisions(node),
-                        cognitive: count_cognitive(node, 0),
-                        identifiers: idents,
-                        byte_range: (node.start_byte(), node.end_byte()),
-                    });
-                }
-            }
-            _ => {}
-        },
-        Language::Python => match node.kind() {
-            "module" => {
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    collect_top_level_symbols(child, src, lang, false, out);
-                }
-            }
-            "decorated_definition" => {
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    if child.kind() == "function_definition" {
-                        collect_top_level_symbols(child, src, lang, true, out);
-                    }
-                }
-            }
-            "function_definition" => {
-                if let Some(name_node) = node.child_by_field_name("name") {
-                    let name = node_text(name_node, src).to_string();
-                    let is_dunder = name.starts_with("__") && name.ends_with("__");
-                    let exported = parent_exported || !name.starts_with('_') || is_dunder;
-                    let mut idents = BTreeSet::new();
-                    if let Some(body) = node.child_by_field_name("body") {
-                        collect_identifiers(body, src, &mut idents);
-                    }
-                    out.push(RawSymbol {
-                        name,
-                        exported,
-                        cyclomatic: 1 + count_decisions(node),
-                        cognitive: count_cognitive(node, 0),
-                        identifiers: idents,
-                        byte_range: (node.start_byte(), node.end_byte()),
-                    });
-                }
-            }
-            _ => {}
-        },
+        }
+        "function_definition" => {
+            let name = node
+                .child_by_field_name("name")
+                .map(|n| node_text(n, src))
+                .unwrap_or("");
+            let is_dunder = name.starts_with("__") && name.ends_with("__");
+            let exported = parent_exported || !name.starts_with('_') || is_dunder;
+            push_named_symbol(node, src, exported, out);
+        }
+        _ => {}
     }
 }

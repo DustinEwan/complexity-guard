@@ -1,0 +1,8 @@
+allowance: 0
+max_cognitive: 20
+max_cyclomatic: 35
+axis_weights:
+  code: 1
+  ops: 2
+  cognitive: 1
+accepted: []

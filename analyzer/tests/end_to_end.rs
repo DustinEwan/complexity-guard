@@ -551,7 +551,7 @@ fn mcp_server_handles_initialize_list_and_analyze() {
 
     let list = mcp::handle_request(json!(2), "tools/list", &json!({}));
     let tools = list.result.unwrap()["tools"].as_array().unwrap().len();
-    assert_eq!(tools, 6);
+    assert_eq!(tools, 7);
 
     let call = mcp::handle_request(
         json!(3),
@@ -814,4 +814,113 @@ fn main() {
         "giant flat match must be caught by HighCyclomatic ceiling: {report:#?}"
     );
 }
+
+#[test]
+fn rust_ir_verified_end_to_end_by_native_lean_cx_verify_binary() {
+    use code_complexity_analyzer::lean_verify::{find_verifier_bin, verify_ir_with_lean};
+
+    // Only run the subprocess verification if `formal/.lake/build/bin/cx-verify` has been built.
+    let Ok(verifier_bin) = find_verifier_bin(None) else {
+        return;
+    };
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    // Wide Postgres adapter + deep Hexagonal port (3 services) + shallow 1:1 mirror + dead module!
+    fs::write(
+        root.join("src/postgres.ts"),
+        r#"
+export interface PgCfg { a: string; b: number; c: boolean; d: string; e: number; f: boolean; }
+export function query(sql: string, p1: any, p2: any, p3: any, p4: any): any {
+    if (sql) { return p1; }
+    return p2;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/bookPort.ts"),
+        "import { query } from \"./postgres\";\nexport interface BookPort { find(id: string): void; }\n",
+    )
+    .unwrap();
+    for i in 1..=3 {
+        fs::write(
+            root.join(format!("src/service{i}.ts")),
+            "import { BookPort } from \"./bookPort\";\nexport function run(p: BookPort) { if (p) { p.find(\"1\"); } }\n",
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("src/helper.ts"),
+        "export function fmt(x: string): string { if (x) { return x; } return \"\"; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/shallowMirror.ts"),
+        "import { fmt } from \"./helper\";\nexport interface IHelper { a(x: string): string; b(x: string): string; c(x: string): string; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/deadLegacy.ts"),
+        "export function oldXml(x: string) { if (x) { return x; } return \"\"; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        r#"
+import { run as r1 } from "./service1";
+import { run as r2 } from "./service2";
+import { run as r3 } from "./service3";
+import { IHelper } from "./shallowMirror";
+export function main(h: IHelper) { if (h) { console.log(r1, r2, r3); } }
+"#,
+    )
+    .unwrap();
+
+    let raw_spec = ComplexitySpec {
+        requirements: vec![Requirement {
+            id: "storage.swappable".to_string(),
+            summary: "Swappable storage adapter".to_string(),
+            protects: vec![],
+            volatility: Some(8),
+            flag: None,
+            verify: None,
+        }],
+        ..Default::default()
+    };
+    let map = ComplexityMap {
+        entry_points: vec!["src/index.ts".to_string()],
+        mappings: vec![TraceMapping {
+            target: "src/postgres.ts".to_string(),
+            satisfies: vec!["storage.swappable".to_string()],
+        }],
+    };
+    let spec = resolve_spec(root, &raw_spec).unwrap();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+
+    let rust_arch_cost = engine::arch_cost(&ir);
+    let lean_report = verify_ir_with_lean(&ir, &verifier_bin).unwrap();
+
+    assert_eq!(lean_report.verifier, "lean4-cx-verify");
+    assert_eq!(lean_report.arch_cost, rust_arch_cost);
+    assert_eq!(lean_report.verified_dead_nodes, vec!["src/deadLegacy.ts"]);
+    assert!(lean_report.verified_dead_weight > 0);
+    assert!(
+        lean_report
+            .verified_shallow_ports
+            .iter()
+            .any(|p| p.node_id == "src/shallowMirror.ts" && p.savings > 0),
+        "Lean verifier must certify shallowMirror.ts as shallow port: {lean_report:#?}"
+    );
+    assert!(
+        lean_report
+            .verified_protected_ports
+            .iter()
+            .any(|p| p.node_id == "src/bookPort.ts"),
+        "Lean verifier must protect justified Hexagonal bookPort.ts: {lean_report:#?}"
+    );
+}
+
 

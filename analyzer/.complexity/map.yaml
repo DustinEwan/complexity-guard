@@ -1,0 +1,22 @@
+entry_points:
+  - src/lib.rs
+  - src/main.rs
+mappings:
+  - target: src/ir.rs
+    satisfies: [cx.extract-ir, cx.certified-engine]
+  - target: src/config.rs
+    satisfies: [cx.spec-policy-config]
+  - target: src/extract/mod.rs
+    satisfies: [cx.extract-ir]
+  - target: src/extract/lang.rs
+    satisfies: [cx.extract-ir]
+  - target: src/extract/git.rs
+    satisfies: [cx.extract-ir]
+  - target: src/engine.rs
+    satisfies: [cx.certified-engine]
+  - target: src/lean_verify.rs
+    satisfies: [cx.certified-engine]
+  - target: src/mcp.rs
+    satisfies: [cx.cli-mcp-surface]
+  - target: src/main.rs
+    satisfies: [cx.cli-mcp-surface]

@@ -1,6 +1,7 @@
 use crate::config::{AcceptedWaiver, load_map, load_policy, load_spec, resolve_spec, save_policy};
 use crate::engine;
 use crate::extract::extract_repo;
+use crate::lean_verify;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -205,6 +206,17 @@ fn tool_definitions() -> Value {
                     "path": { "type": "string" }
                 }
             }
+        },
+        {
+            "name": "verify_with_lean",
+            "description": "Extract ComplexityIR and pipe it directly into the compiled Lean 4 native verifier binary (cx-verify) for formally verified dead-code and Hexagonal port certification.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Repository path (defaults to '.')" },
+                    "verifier_bin": { "type": "string", "description": "Optional path to cx-verify binary" }
+                }
+            }
         }
     ])
 }
@@ -312,6 +324,15 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 "allowance": 0,
                 "frozen_waivers": policy.accepted.len()
             }))
+        }
+        "verify_with_lean" => {
+            let spec = resolve_spec(repo_root, &load_spec(repo_root)?)?;
+            let map = load_map(repo_root)?;
+            let ir = extract_repo(repo_root, &spec, &map)?;
+            let explicit = args.get("verifier_bin").and_then(Value::as_str).map(Path::new);
+            let bin = lean_verify::find_verifier_bin(explicit)?;
+            let report = lean_verify::verify_ir_with_lean(&ir, &bin)?;
+            Ok(serde_json::to_value(report)?)
         }
         other => anyhow::bail!("unknown tool: {other}"),
     }

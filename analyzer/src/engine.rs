@@ -33,6 +33,32 @@ pub fn reachable_nodes(ir: &ComplexityIr) -> HashSet<String> {
     visited
 }
 
+fn bfs_leaky_volatility(start: &IrNode, node_map: &HashMap<&str, &IrNode>) -> u64 {
+    if !start.leaky {
+        return start.volatility;
+    }
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut queue: VecDeque<&IrNode> = VecDeque::new();
+    visited.insert(start.id.as_str());
+    queue.push_back(start);
+
+    let mut total: u64 = 0;
+    while let Some(cur) = queue.pop_front() {
+        total = total.saturating_add(cur.volatility);
+        if !cur.leaky {
+            continue;
+        }
+        for dep in &cur.deps {
+            if let Some(&dep_node) = node_map.get(dep.as_str()) {
+                if visited.insert(dep_node.id.as_str()) {
+                    queue.push_back(dep_node);
+                }
+            }
+        }
+    }
+    total
+}
+
 /// Cycle-safe transitive volatility propagation (`Models/Architecture.lean`: `propagatedVolatility`).
 /// * Encapsulating node (`leaky == false`): firewall caps effective volatility at `node.volatility`.
 /// * Leaky node (`leaky == true`): traverses through leaky dependencies via BFS and sums each
@@ -40,34 +66,10 @@ pub fn reachable_nodes(ir: &ComplexityIr) -> HashSet<String> {
 pub fn propagated_volatility(ir: &ComplexityIr) -> HashMap<String, u64> {
     let node_map: HashMap<&str, &IrNode> =
         ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let mut result = HashMap::with_capacity(ir.nodes.len());
-
-    for start in &ir.nodes {
-        if !start.leaky {
-            result.insert(start.id.clone(), start.volatility);
-            continue;
-        }
-        let mut visited: HashSet<&str> = HashSet::new();
-        let mut queue: VecDeque<&IrNode> = VecDeque::new();
-        visited.insert(start.id.as_str());
-        queue.push_back(start);
-
-        let mut total: u64 = 0;
-        while let Some(cur) = queue.pop_front() {
-            total = total.saturating_add(cur.volatility);
-            if cur.leaky {
-                for dep in &cur.deps {
-                    if let Some(&dep_node) = node_map.get(dep.as_str()) {
-                        if visited.insert(dep_node.id.as_str()) {
-                            queue.push_back(dep_node);
-                        }
-                    }
-                }
-            }
-        }
-        result.insert(start.id.clone(), total);
-    }
-    result
+    ir.nodes
+        .iter()
+        .map(|start| (start.id.clone(), bfs_leaky_volatility(start, &node_map)))
+        .collect()
 }
 
 /// Architectural complexity cost (`ArchGraph.archCost` with propagated volatility):
@@ -191,6 +193,74 @@ pub fn inline_port(ir: &ComplexityIr, port_id: &str) -> ComplexityIr {
     next
 }
 
+struct TarjanState<'a> {
+    index: usize,
+    indices: HashMap<&'a str, usize>,
+    lowlink: HashMap<&'a str, usize>,
+    on_stack: HashSet<&'a str>,
+    stack: Vec<&'a str>,
+    sccs: Vec<Vec<String>>,
+}
+
+fn tarjan_strongconnect<'a>(
+    v: &'a str,
+    adj: &BTreeMap<&'a str, Vec<&'a str>>,
+    t: &mut TarjanState<'a>,
+) {
+    t.indices.insert(v, t.index);
+    t.lowlink.insert(v, t.index);
+    t.index += 1;
+    t.stack.push(v);
+    t.on_stack.insert(v);
+
+    if let Some(neighbors) = adj.get(v) {
+        for &w in neighbors {
+            tarjan_visit_edge(v, w, adj, t);
+        }
+    }
+
+    if t.lowlink[v] == t.indices[v] {
+        tarjan_pop_component(v, t);
+    }
+}
+
+fn tarjan_visit_edge<'a>(
+    v: &'a str,
+    w: &'a str,
+    adj: &BTreeMap<&'a str, Vec<&'a str>>,
+    t: &mut TarjanState<'a>,
+) {
+    if !t.indices.contains_key(w) {
+        tarjan_strongconnect(w, adj, t);
+        let lw = t.lowlink[w];
+        let lv = t.lowlink.get_mut(v).unwrap();
+        if lw < *lv {
+            *lv = lw;
+        }
+    } else if t.on_stack.contains(w) {
+        let iw = t.indices[w];
+        let lv = t.lowlink.get_mut(v).unwrap();
+        if iw < *lv {
+            *lv = iw;
+        }
+    }
+}
+
+fn tarjan_pop_component<'a>(root: &'a str, t: &mut TarjanState<'a>) {
+    let mut comp: Vec<String> = Vec::new();
+    while let Some(w) = t.stack.pop() {
+        t.on_stack.remove(w);
+        comp.push(w.to_string());
+        if w == root {
+            break;
+        }
+    }
+    if comp.len() >= 2 {
+        comp.sort();
+        t.sccs.push(comp);
+    }
+}
+
 /// Compute non-trivial strongly connected components (`len >= 2`) via Tarjan's algorithm
 /// in deterministic lexicographic order.
 pub fn strongly_connected_components(ir: &ComplexityIr) -> Vec<Vec<String>> {
@@ -208,58 +278,7 @@ pub fn strongly_connected_components(ir: &ComplexityIr) -> Vec<Vec<String>> {
         adj.insert(n.id.as_str(), deps);
     }
 
-    struct Tarjan<'a> {
-        index: usize,
-        indices: HashMap<&'a str, usize>,
-        lowlink: HashMap<&'a str, usize>,
-        on_stack: HashSet<&'a str>,
-        stack: Vec<&'a str>,
-        sccs: Vec<Vec<String>>,
-    }
-
-    fn strongconnect<'a>(v: &'a str, adj: &BTreeMap<&'a str, Vec<&'a str>>, t: &mut Tarjan<'a>) {
-        t.indices.insert(v, t.index);
-        t.lowlink.insert(v, t.index);
-        t.index += 1;
-        t.stack.push(v);
-        t.on_stack.insert(v);
-
-        if let Some(neighbors) = adj.get(v) {
-            for &w in neighbors {
-                if !t.indices.contains_key(w) {
-                    strongconnect(w, adj, t);
-                    let lw = t.lowlink[w];
-                    let lv = t.lowlink.get_mut(v).unwrap();
-                    if lw < *lv {
-                        *lv = lw;
-                    }
-                } else if t.on_stack.contains(w) {
-                    let iw = t.indices[w];
-                    let lv = t.lowlink.get_mut(v).unwrap();
-                    if iw < *lv {
-                        *lv = iw;
-                    }
-                }
-            }
-        }
-
-        if t.lowlink[v] == t.indices[v] {
-            let mut comp: Vec<String> = Vec::new();
-            while let Some(w) = t.stack.pop() {
-                t.on_stack.remove(w);
-                comp.push(w.to_string());
-                if w == v {
-                    break;
-                }
-            }
-            if comp.len() >= 2 {
-                comp.sort();
-                t.sccs.push(comp);
-            }
-        }
-    }
-
-    let mut state = Tarjan {
+    let mut state = TarjanState {
         index: 0,
         indices: HashMap::new(),
         lowlink: HashMap::new(),
@@ -270,7 +289,7 @@ pub fn strongly_connected_components(ir: &ComplexityIr) -> Vec<Vec<String>> {
 
     for &v in adj.keys() {
         if !state.indices.contains_key(v) {
-            strongconnect(v, &adj, &mut state);
+            tarjan_strongconnect(v, &adj, &mut state);
         }
     }
     state.sccs.sort();
@@ -285,6 +304,362 @@ fn remove_node(ir: &ComplexityIr, node_id: &str) -> ComplexityIr {
         n.deps.retain(|d| d != node_id);
     }
     next
+}
+
+fn detect_dead_modules(
+    working: &mut ComplexityIr,
+    initial_reachable: &HashSet<String>,
+    accepted_ids: &HashSet<&str>,
+    confidence: Confidence,
+    findings: &mut Vec<CertifiedFinding>,
+) {
+    let dead_candidates: Vec<String> = working
+        .nodes
+        .iter()
+        .filter(|n| {
+            !initial_reachable.contains(&n.id)
+                && n.protected_aspects.is_empty()
+                && n.impl_cost > 0
+        })
+        .map(|n| n.id.clone())
+        .collect();
+
+    for dead_id in dead_candidates {
+        let before = arch_cost(working);
+        let after_ir = remove_node(working, &dead_id);
+        let after = arch_cost(&after_ir);
+        if after < before {
+            let savings = before - after;
+            let fid = format!("dead:{dead_id}");
+            findings.push(CertifiedFinding {
+                accepted: accepted_ids.contains(fid.as_str()),
+                id: fid,
+                kind: FindingKind::DeadModule,
+                node_id: dead_id,
+                savings,
+                confidence,
+                reason: format!(
+                    "Unreachable from entry-point roots; pruning saves {savings} complexity units."
+                ),
+            });
+            *working = after_ir;
+        }
+    }
+}
+
+fn detect_shallow_ports(
+    working: &mut ComplexityIr,
+    accepted_ids: &HashSet<&str>,
+    confidence: Confidence,
+    findings: &mut Vec<CertifiedFinding>,
+    protected_ports: &mut Vec<String>,
+) {
+    let port_candidates: Vec<String> = working
+        .nodes
+        .iter()
+        .filter(|n| n.role == NodeRole::Port)
+        .map(|n| n.id.clone())
+        .collect();
+
+    for port_id in port_candidates {
+        if !is_inlineable_port(working, &port_id) {
+            protected_ports.push(port_id);
+            continue;
+        }
+        let before = arch_cost(working);
+        let inlined_ir = inline_port(working, &port_id);
+        let after = arch_cost(&inlined_ir);
+        if after < before {
+            let savings = before - after;
+            let fid = format!("shallow-port:{port_id}");
+            findings.push(CertifiedFinding {
+                accepted: accepted_ids.contains(fid.as_str()),
+                id: fid,
+                kind: FindingKind::ShallowPort,
+                node_id: port_id,
+                savings,
+                confidence,
+                reason: format!(
+                    "Shallow/unjustified port wrapper; inlining lowers arch_cost from {before} to {after} (saves {savings})."
+                ),
+            });
+            *working = inlined_ir;
+        } else {
+            protected_ports.push(port_id);
+        }
+    }
+}
+
+fn detect_cyclic_sccs(
+    working: &ComplexityIr,
+    accepted_ids: &HashSet<&str>,
+    confidence: Confidence,
+    findings: &mut Vec<CertifiedFinding>,
+) {
+    let eff_vol = propagated_volatility(working);
+    let node_map: HashMap<&str, &IrNode> =
+        working.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+    for scc in strongly_connected_components(working) {
+        let scc_set: HashSet<&str> = scc.iter().map(String::as_str).collect();
+        let any_leaky = scc
+            .iter()
+            .filter_map(|id| node_map.get(id.as_str()))
+            .any(|n| n.leaky);
+        if !any_leaky {
+            continue;
+        }
+        let internal_cyclic_cost = scc_internal_cost(&scc, &scc_set, &node_map, &eff_vol);
+        if internal_cyclic_cost > 0 {
+            let lead = scc[0].clone();
+            let fid = format!("cyclic-scc:{lead}");
+            findings.push(CertifiedFinding {
+                accepted: accepted_ids.contains(fid.as_str()),
+                id: fid,
+                kind: FindingKind::CyclicCoupling,
+                node_id: lead,
+                savings: internal_cyclic_cost,
+                confidence,
+                reason: format!(
+                    "Co-changing cyclic module cluster ({} modules: {}); consolidating removes {} units of internal cyclic coupling.",
+                    scc.len(),
+                    scc.join(", "),
+                    internal_cyclic_cost
+                ),
+            });
+        }
+    }
+}
+
+fn scc_internal_cost(
+    scc: &[String],
+    scc_set: &HashSet<&str>,
+    node_map: &HashMap<&str, &IrNode>,
+    eff_vol: &HashMap<String, u64>,
+) -> u64 {
+    scc.iter()
+        .filter_map(|id| node_map.get(id.as_str()))
+        .map(|u| {
+            u.deps
+                .iter()
+                .filter(|d| d.as_str() != u.id.as_str() && scc_set.contains(d.as_str()))
+                .filter_map(|d| node_map.get(d.as_str()))
+                .map(|t| {
+                    t.surface
+                        .saturating_add(eff_vol.get(&t.id).copied().unwrap_or(0))
+                })
+                .fold(0u64, |a, b| a.saturating_add(b))
+        })
+        .fold(0u64, |a, b| a.saturating_add(b))
+}
+
+fn enqueue_if_live<'a>(
+    name: &str,
+    sym_map: &HashMap<&'a str, &'a crate::ir::IrSymbol>,
+    live: &mut HashSet<&'a str>,
+    q: &mut VecDeque<&'a str>,
+) {
+    if let Some(&sym) = sym_map.get(name) {
+        if live.insert(sym.name.as_str()) {
+            q.push_back(sym.name.as_str());
+        }
+    }
+}
+
+fn live_symbols_in_node<'a>(
+    node: &'a IrNode,
+    mapped_targets: &HashSet<&str>,
+) -> HashSet<&'a str> {
+    let sym_map: HashMap<&'a str, &'a crate::ir::IrSymbol> = node
+        .symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
+    let mut live: HashSet<&'a str> = HashSet::new();
+    let mut q: VecDeque<&'a str> = VecDeque::new();
+
+    for s in &node.symbols {
+        if s.exported || mapped_targets.contains(s.id.as_str()) {
+            enqueue_if_live(s.name.as_str(), &sym_map, &mut live, &mut q);
+        }
+    }
+    for top in &node.top_level_refs {
+        enqueue_if_live(top.as_str(), &sym_map, &mut live, &mut q);
+    }
+    while let Some(cur) = q.pop_front() {
+        let Some(sym) = sym_map.get(cur) else {
+            continue;
+        };
+        for r in &sym.local_refs {
+            enqueue_if_live(r.as_str(), &sym_map, &mut live, &mut q);
+        }
+    }
+    live
+}
+
+fn detect_dead_symbols(
+    working: &ComplexityIr,
+    mapped_targets: &HashSet<&str>,
+    accepted_ids: &HashSet<&str>,
+    confidence: Confidence,
+    findings: &mut Vec<CertifiedFinding>,
+) {
+    for node in &working.nodes {
+        if !node.protected_aspects.is_empty() || node.symbols.is_empty() {
+            continue;
+        }
+        let live = live_symbols_in_node(node, mapped_targets);
+        for s in &node.symbols {
+            if !live.contains(s.name.as_str()) {
+                let fid = format!("dead-symbol:{}", s.id);
+                findings.push(CertifiedFinding {
+                    accepted: accepted_ids.contains(fid.as_str()),
+                    id: fid,
+                    kind: FindingKind::DeadSymbol,
+                    node_id: s.id.clone(),
+                    savings: s.cyclomatic,
+                    confidence,
+                    reason: format!(
+                        "Unexported helper '{}' inside '{}' is never referenced locally; removing saves {} complexity units.",
+                        s.name, node.id, s.cyclomatic
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn detect_complex_symbols(
+    working: &ComplexityIr,
+    policy: &ComplexityPolicy,
+    accepted_ids: &HashSet<&str>,
+    findings: &mut Vec<CertifiedFinding>,
+) {
+    for node in &working.nodes {
+        if !node.protected_aspects.is_empty() {
+            continue;
+        }
+        for s in &node.symbols {
+            if s.cognitive > policy.max_cognitive {
+                let excess = s.cognitive - policy.max_cognitive;
+                let fid = format!("cognitive:{}", s.id);
+                findings.push(CertifiedFinding {
+                    accepted: accepted_ids.contains(fid.as_str()),
+                    id: fid,
+                    kind: FindingKind::HighCognitive,
+                    node_id: s.id.clone(),
+                    savings: excess,
+                    confidence: Confidence::HeuristicSyntax,
+                    reason: format!(
+                        "Symbol '{}' has cognitive complexity {} (exceeds policy max_cognitive={}); deeply nested logic candidate for decomposition.",
+                        s.id, s.cognitive, policy.max_cognitive
+                    ),
+                });
+            }
+            if s.cyclomatic > policy.max_cyclomatic {
+                let excess = s.cyclomatic - policy.max_cyclomatic;
+                let fid = format!("cyclomatic:{}", s.id);
+                findings.push(CertifiedFinding {
+                    accepted: accepted_ids.contains(fid.as_str()),
+                    id: fid,
+                    kind: FindingKind::HighCyclomatic,
+                    node_id: s.id.clone(),
+                    savings: excess,
+                    confidence: Confidence::HeuristicSyntax,
+                    reason: format!(
+                        "Symbol '{}' has cyclomatic complexity {} (exceeds policy max_cyclomatic={}); flat-branch ceiling exceeded.",
+                        s.id, s.cyclomatic, policy.max_cyclomatic
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn detect_retired_flags(
+    working: &ComplexityIr,
+    spec: &ResolvedSpec,
+    accepted_ids: &HashSet<&str>,
+    confidence: Confidence,
+    findings: &mut Vec<CertifiedFinding>,
+) -> Vec<String> {
+    let active_spec_flags = spec.active_flags();
+    let mut active_flags_set: BTreeSet<String> = BTreeSet::new();
+    for node in &working.nodes {
+        for flag in &node.flag_refs {
+            if !spec.is_defined || active_spec_flags.contains(&flag.name) {
+                active_flags_set.insert(flag.name.clone());
+            } else {
+                let fid = format!("retired-flag:{}:{}", flag.name, node.id);
+                findings.push(CertifiedFinding {
+                    accepted: accepted_ids.contains(fid.as_str()),
+                    id: fid,
+                    kind: FindingKind::RetiredFeatureFlag,
+                    node_id: node.id.clone(),
+                    savings: flag.branch_cost,
+                    confidence,
+                    reason: format!(
+                        "Feature flag '{}' has no active requirement in spec.yaml; specializing removes {} units of extrinsic branching.",
+                        flag.name, flag.branch_cost
+                    ),
+                });
+            }
+        }
+    }
+    active_flags_set.into_iter().collect()
+}
+
+fn detect_orphaned_mappings(
+    working: &ComplexityIr,
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+    accepted_ids: &HashSet<&str>,
+    confidence: Confidence,
+    findings: &mut Vec<CertifiedFinding>,
+) {
+    if !spec.is_defined {
+        return;
+    }
+    let work_map: HashMap<&str, &IrNode> =
+        working.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    for mapping in &map.mappings {
+        let has_active_req = mapping
+            .satisfies
+            .iter()
+            .any(|req_id| spec.requirements.contains_key(req_id));
+        if has_active_req || mapping.satisfies.is_empty() {
+            continue;
+        }
+        let savings = estimate_target_savings(&mapping.target, &work_map);
+        let fid = format!("orphaned-req:{}", mapping.target);
+        findings.push(CertifiedFinding {
+            accepted: accepted_ids.contains(fid.as_str()),
+            id: fid,
+            kind: FindingKind::OrphanedRequirement,
+            node_id: mapping.target.clone(),
+            savings,
+            confidence,
+            reason: format!(
+                "Target '{}' maps only to retired/missing requirement(s) [{}]; complexity flipped from intrinsic to extrinsic.",
+                mapping.target,
+                mapping.satisfies.join(", ")
+            ),
+        });
+    }
+}
+
+fn estimate_target_savings(target: &str, work_map: &HashMap<&str, &IrNode>) -> u64 {
+    if let Some((file_part, sym_name)) = target.split_once("::") {
+        work_map
+            .get(file_part)
+            .and_then(|n| n.symbols.iter().find(|s| s.name == sym_name))
+            .map(|s| s.cyclomatic)
+            .unwrap_or(1)
+    } else if let Some(n) = work_map.get(target) {
+        n.impl_cost
+    } else {
+        5
+    }
 }
 
 /// Run the full certified analysis and evaluate `ComplexityPolicy` (`Policy.lean`).
@@ -309,299 +684,45 @@ pub fn analyze(
     let mut findings: Vec<CertifiedFinding> = Vec::new();
     let mut protected_ports: Vec<String> = Vec::new();
 
-    // Step 1: Certified Dead-Module Elimination (`Models/CallGraph.lean`).
-    let dead_candidates: Vec<String> = working
-        .nodes
-        .iter()
-        .filter(|n| {
-            !initial_reachable.contains(&n.id)
-                && n.protected_aspects.is_empty()
-                && n.impl_cost > 0
-        })
-        .map(|n| n.id.clone())
-        .collect();
+    detect_dead_modules(
+        &mut working,
+        &initial_reachable,
+        &accepted_ids,
+        ir.confidence,
+        &mut findings,
+    );
+    detect_shallow_ports(
+        &mut working,
+        &accepted_ids,
+        ir.confidence,
+        &mut findings,
+        &mut protected_ports,
+    );
+    detect_cyclic_sccs(&working, &accepted_ids, ir.confidence, &mut findings);
+    detect_dead_symbols(
+        &working,
+        &mapped_targets,
+        &accepted_ids,
+        ir.confidence,
+        &mut findings,
+    );
+    detect_complex_symbols(&working, policy, &accepted_ids, &mut findings);
+    let active_flags = detect_retired_flags(
+        &working,
+        spec,
+        &accepted_ids,
+        ir.confidence,
+        &mut findings,
+    );
+    detect_orphaned_mappings(
+        &working,
+        spec,
+        map,
+        &accepted_ids,
+        ir.confidence,
+        &mut findings,
+    );
 
-    for dead_id in dead_candidates {
-        let before = arch_cost(&working);
-        let after_ir = remove_node(&working, &dead_id);
-        let after = arch_cost(&after_ir);
-        if after < before {
-            let savings = before - after;
-            let fid = format!("dead:{dead_id}");
-            let is_accepted = accepted_ids.contains(fid.as_str());
-            findings.push(CertifiedFinding {
-                id: fid,
-                kind: FindingKind::DeadModule,
-                node_id: dead_id.clone(),
-                savings,
-                confidence: ir.confidence,
-                accepted: is_accepted,
-                reason: format!(
-                    "Unreachable from entry-point roots; pruning saves {savings} complexity units."
-                ),
-            });
-            working = after_ir;
-        }
-    }
-
-    // Step 2: Certified Port/Wrapper Inlining (`Models/Architecture.lean`).
-    // Automatically protects justified Hexagonal ports where inlining increases `arch_cost`.
-    let port_candidates: Vec<String> = working
-        .nodes
-        .iter()
-        .filter(|n| n.role == NodeRole::Port)
-        .map(|n| n.id.clone())
-        .collect();
-
-    for port_id in port_candidates {
-        if !is_inlineable_port(&working, &port_id) {
-            protected_ports.push(port_id);
-            continue;
-        }
-        let before = arch_cost(&working);
-        let inlined_ir = inline_port(&working, &port_id);
-        let after = arch_cost(&inlined_ir);
-        if after < before {
-            let savings = before - after;
-            let fid = format!("shallow-port:{port_id}");
-            let is_accepted = accepted_ids.contains(fid.as_str());
-            findings.push(CertifiedFinding {
-                id: fid,
-                kind: FindingKind::ShallowPort,
-                node_id: port_id.clone(),
-                savings,
-                confidence: ir.confidence,
-                accepted: is_accepted,
-                reason: format!(
-                    "Shallow/unjustified port wrapper; inlining lowers arch_cost from {before} to {after} (saves {savings})."
-                ),
-            });
-            working = inlined_ir;
-        } else {
-            // Formally protected by `inlinePortReduction_protects_justified`!
-            protected_ports.push(port_id);
-        }
-    }
-
-    // Step 3: Co-Changing Cyclic Module Clusters (Tarjan SCCs with `len >= 2` and empirical
-    // co-change coupling `leaky == true`). Consolidating a co-changing cycle removes all
-    // internal cyclic edges without deleting any domain types or logic.
-    let eff_vol = propagated_volatility(&working);
-    let node_map: HashMap<&str, &IrNode> =
-        working.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    for scc in strongly_connected_components(&working) {
-        let scc_set: HashSet<&str> = scc.iter().map(String::as_str).collect();
-        let any_leaky = scc
-            .iter()
-            .filter_map(|id| node_map.get(id.as_str()))
-            .any(|n| n.leaky);
-        if !any_leaky {
-            continue;
-        }
-        let internal_cyclic_cost: u64 = scc
-            .iter()
-            .filter_map(|id| node_map.get(id.as_str()))
-            .map(|u| {
-                u.deps
-                    .iter()
-                    .filter(|d| d.as_str() != u.id.as_str() && scc_set.contains(d.as_str()))
-                    .filter_map(|d| node_map.get(d.as_str()))
-                    .map(|t| {
-                        t.surface
-                            .saturating_add(eff_vol.get(&t.id).copied().unwrap_or(0))
-                    })
-                    .fold(0u64, |a, b| a.saturating_add(b))
-            })
-            .fold(0u64, |a, b| a.saturating_add(b));
-        if internal_cyclic_cost > 0 {
-            let lead = scc[0].clone();
-            let fid = format!("cyclic-scc:{lead}");
-            let is_accepted = accepted_ids.contains(fid.as_str());
-            findings.push(CertifiedFinding {
-                id: fid,
-                kind: FindingKind::CyclicCoupling,
-                node_id: lead,
-                savings: internal_cyclic_cost,
-                confidence: ir.confidence,
-                accepted: is_accepted,
-                reason: format!(
-                    "Co-changing cyclic module cluster ({} modules: {}); consolidating removes {} units of internal cyclic coupling.",
-                    scc.len(),
-                    scc.join(", "),
-                    internal_cyclic_cost
-                ),
-            });
-        }
-    }
-
-    // Step 4: Intra-File Dead Private Symbols (prevents God files from hiding unused helpers
-    // behind a single file mapping).
-    for node in &working.nodes {
-        if !node.protected_aspects.is_empty() || node.symbols.is_empty() {
-            continue;
-        }
-        let sym_map: HashMap<&str, &crate::ir::IrSymbol> = node
-            .symbols
-            .iter()
-            .map(|s| (s.name.as_str(), s))
-            .collect();
-        let mut live: HashSet<&str> = HashSet::new();
-        let mut q: VecDeque<&str> = VecDeque::new();
-        for s in &node.symbols {
-            if s.exported || mapped_targets.contains(s.id.as_str()) {
-                if live.insert(s.name.as_str()) {
-                    q.push_back(s.name.as_str());
-                }
-            }
-        }
-        for top in &node.top_level_refs {
-            if sym_map.contains_key(top.as_str()) && live.insert(top.as_str()) {
-                q.push_back(top.as_str());
-            }
-        }
-        while let Some(cur) = q.pop_front() {
-            if let Some(sym) = sym_map.get(cur) {
-                for r in &sym.local_refs {
-                    if sym_map.contains_key(r.as_str()) && live.insert(r.as_str()) {
-                        q.push_back(r.as_str());
-                    }
-                }
-            }
-        }
-        for s in &node.symbols {
-            if !live.contains(s.name.as_str()) {
-                let fid = format!("dead-symbol:{}", s.id);
-                let is_accepted = accepted_ids.contains(fid.as_str());
-                findings.push(CertifiedFinding {
-                    id: fid,
-                    kind: FindingKind::DeadSymbol,
-                    node_id: s.id.clone(),
-                    savings: s.cyclomatic,
-                    confidence: ir.confidence,
-                    accepted: is_accepted,
-                    reason: format!(
-                        "Unexported helper '{}' inside '{}' is never referenced locally; removing saves {} complexity units.",
-                        s.name, node.id, s.cyclomatic
-                    ),
-                });
-            }
-        }
-    }
-
-    // Step 5: Dual God-Function Check (`policy.max_cognitive` + `policy.max_cyclomatic`).
-    // * `max_cognitive` (tighter cap) catches deeply nested spaghetti without penalizing clean
-    //   flat dispatch tables.
-    // * `max_cyclomatic` (higher ceiling) prevents flat-match/switch gaming.
-    for node in &working.nodes {
-        if !node.protected_aspects.is_empty() {
-            continue;
-        }
-        for s in &node.symbols {
-            if s.cognitive > policy.max_cognitive {
-                let excess = s.cognitive - policy.max_cognitive;
-                let fid = format!("cognitive:{}", s.id);
-                let is_accepted = accepted_ids.contains(fid.as_str());
-                findings.push(CertifiedFinding {
-                    id: fid,
-                    kind: FindingKind::HighCognitive,
-                    node_id: s.id.clone(),
-                    savings: excess,
-                    confidence: Confidence::HeuristicSyntax,
-                    accepted: is_accepted,
-                    reason: format!(
-                        "Symbol '{}' has cognitive complexity {} (exceeds policy max_cognitive={}); deeply nested logic candidate for decomposition.",
-                        s.id, s.cognitive, policy.max_cognitive
-                    ),
-                });
-            }
-            if s.cyclomatic > policy.max_cyclomatic {
-                let excess = s.cyclomatic - policy.max_cyclomatic;
-                let fid = format!("cyclomatic:{}", s.id);
-                let is_accepted = accepted_ids.contains(fid.as_str());
-                findings.push(CertifiedFinding {
-                    id: fid,
-                    kind: FindingKind::HighCyclomatic,
-                    node_id: s.id.clone(),
-                    savings: excess,
-                    confidence: Confidence::HeuristicSyntax,
-                    accepted: is_accepted,
-                    reason: format!(
-                        "Symbol '{}' has cyclomatic complexity {} (exceeds policy max_cyclomatic={}); flat-branch ceiling exceeded.",
-                        s.id, s.cyclomatic, policy.max_cyclomatic
-                    ),
-                });
-            }
-        }
-    }
-
-    // Step 6: Spec-Driven Retirement & Orphaned Mappings (`Core.optimal_becomes_extrinsic_on_retirement`).
-    // Only evaluated in Mode A (`spec.is_defined`) when an explicit `.complexity/spec.yaml` exists.
-    let active_spec_flags = spec.active_flags();
-    let mut active_flags_set: BTreeSet<String> = BTreeSet::new();
-    for node in &working.nodes {
-        for flag in &node.flag_refs {
-            if !spec.is_defined || active_spec_flags.contains(&flag.name) {
-                active_flags_set.insert(flag.name.clone());
-            } else {
-                let fid = format!("retired-flag:{}:{}", flag.name, node.id);
-                let is_accepted = accepted_ids.contains(fid.as_str());
-                findings.push(CertifiedFinding {
-                    id: fid,
-                    kind: FindingKind::RetiredFeatureFlag,
-                    node_id: node.id.clone(),
-                    savings: flag.branch_cost,
-                    confidence: ir.confidence,
-                    accepted: is_accepted,
-                    reason: format!(
-                        "Feature flag '{}' has no active requirement in spec.yaml; specializing removes {} units of extrinsic branching.",
-                        flag.name, flag.branch_cost
-                    ),
-                });
-            }
-        }
-    }
-
-    if spec.is_defined {
-        let work_map: HashMap<&str, &IrNode> =
-            working.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-        for mapping in &map.mappings {
-            let has_active_req = mapping
-                .satisfies
-                .iter()
-                .any(|req_id| spec.requirements.contains_key(req_id));
-            if !has_active_req && !mapping.satisfies.is_empty() {
-                // Estimate savings from symbol cyclomatic cost, module impl_cost, or infra weight (5).
-                let savings = if let Some((file_part, sym_name)) = mapping.target.split_once("::") {
-                    work_map
-                        .get(file_part)
-                        .and_then(|n| n.symbols.iter().find(|s| s.name == sym_name))
-                        .map(|s| s.cyclomatic)
-                        .unwrap_or(1)
-                } else if let Some(n) = work_map.get(mapping.target.as_str()) {
-                    n.impl_cost
-                } else {
-                    5
-                };
-                let fid = format!("orphaned-req:{}", mapping.target);
-                let is_accepted = accepted_ids.contains(fid.as_str());
-                findings.push(CertifiedFinding {
-                    id: fid,
-                    kind: FindingKind::OrphanedRequirement,
-                    node_id: mapping.target.clone(),
-                    savings,
-                    confidence: ir.confidence,
-                    accepted: is_accepted,
-                    reason: format!(
-                        "Target '{}' maps only to retired/missing requirement(s) [{}]; complexity flipped from intrinsic to extrinsic.",
-                        mapping.target,
-                        mapping.satisfies.join(", ")
-                    ),
-                });
-            }
-        }
-    }
-
-    // Exact Debt Conservation (`acceptedSavings + actionableSavings == totalSavings`).
     let total_certified_savings: u64 = findings.iter().map(|f| f.savings).sum();
     let accepted_savings: u64 = findings
         .iter()
@@ -633,7 +754,7 @@ pub fn analyze(
         passes_policy,
         findings,
         protected_ports,
-        active_flags: active_flags_set.into_iter().collect(),
+        active_flags,
     }
 }
 

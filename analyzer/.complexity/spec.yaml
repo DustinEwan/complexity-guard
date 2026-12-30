@@ -1,0 +1,11 @@
+boundary_mode: closed_world
+requirements:
+  - id: cx.extract-ir
+    summary: "Extract language-agnostic ComplexityIR via Tree-sitter (TypeScript, Rust, Python) and Git signals"
+  - id: cx.certified-engine
+    summary: "Run certified complexity detectors, Hexagonal port protection, SCC cycles, and policy ratchets"
+  - id: cx.spec-policy-config
+    summary: "Load and resolve inverted .complexity/{spec,map,policy}.yaml and reusable requirement packs"
+  - id: cx.cli-mcp-surface
+    summary: "Expose CLI commands and JSON-RPC 2.0 stdio MCP server tools for coding agents"
+    verify: "cargo test"

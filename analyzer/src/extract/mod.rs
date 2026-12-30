@@ -13,6 +13,87 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+fn walk_and_extract_modules(
+    canonical_root: &Path,
+) -> Result<(BTreeMap<String, ExtractedModule>, u64)> {
+    let mut extracted: BTreeMap<String, ExtractedModule> = BTreeMap::new();
+    let mut ops_cost: u64 = 0;
+
+    let mut walker = WalkBuilder::new(canonical_root);
+    walker.hidden(false).filter_entry(|entry| {
+        let name = entry.file_name().to_string_lossy();
+        !matches!(
+            name.as_ref(),
+            ".git" | ".lake" | "target" | "node_modules" | "dist" | "__pycache__" | ".venv"
+        )
+    });
+
+    for entry in walker.build().flatten() {
+        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let abs_path = entry.path();
+        let Ok(rel) = abs_path.strip_prefix(canonical_root) else {
+            continue;
+        };
+        let rel_str = normalize_rel(rel);
+        ops_cost += ops_weight_for_path(&rel_str);
+
+        if is_test_file(&rel_str) || lang::detect_language(&rel_str).is_none() {
+            continue;
+        }
+        if let Ok(source) = fs::read_to_string(abs_path) {
+            if let Some(module) = parse_module(&rel_str, &source)? {
+                extracted.insert(rel_str, module);
+            }
+        }
+    }
+    Ok((extracted, ops_cost))
+}
+
+fn collect_python_imported_symbols(
+    extracted: &BTreeMap<String, ExtractedModule>,
+) -> BTreeSet<String> {
+    let mut syms: BTreeSet<String> = BTreeSet::new();
+    for m in extracted.values().filter(|m| m.language == Language::Python) {
+        for raw in &m.raw_imports {
+            let Some((_, rhs)) = raw.split_once(" import ") else {
+                continue;
+            };
+            for part in rhs.split([',', '(', ')', '\n']) {
+                let name = part.split(" as ").next().unwrap_or("").trim();
+                if !name.is_empty() && name != "*" {
+                    syms.insert(name.to_string());
+                }
+            }
+        }
+    }
+    syms
+}
+
+fn apply_spec_mappings(
+    id: &str,
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+    protected: &mut BTreeSet<ProtectedAspect>,
+    volatility: &mut u64,
+) {
+    let sym_prefix = format!("{id}::");
+    for mapping in &map.mappings {
+        if mapping.target != id && !mapping.target.starts_with(&sym_prefix) {
+            continue;
+        }
+        for req_id in &mapping.satisfies {
+            if let Some(req) = spec.requirements.get(req_id) {
+                protected.extend(req.protects.iter().copied());
+                if let Some(v) = req.volatility {
+                    *volatility = (*volatility).max(v);
+                }
+            }
+        }
+    }
+}
+
 /// Extract a language-agnostic `ComplexityIr` from `repo_root` using Tree-sitter + Git
 /// and applying resolved requirements from `.complexity/spec.yaml` via `.complexity/map.yaml`.
 pub fn extract_repo(
@@ -23,66 +104,11 @@ pub fn extract_repo(
     let canonical_root = repo_root
         .canonicalize()
         .unwrap_or_else(|_| repo_root.to_path_buf());
-
-    let mut extracted: BTreeMap<String, ExtractedModule> = BTreeMap::new();
-    let mut ops_cost: u64 = 0;
-
-    let mut walker = WalkBuilder::new(&canonical_root);
-    walker
-        .hidden(false)
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            !matches!(
-                name.as_ref(),
-                ".git" | ".lake" | "target" | "node_modules" | "dist" | "__pycache__" | ".venv"
-            )
-        });
-
-    for entry in walker.build().flatten() {
-        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
-            continue;
-        }
-        let abs_path = entry.path();
-        let Ok(rel) = abs_path.strip_prefix(&canonical_root) else {
-            continue;
-        };
-        let rel_str = normalize_rel(rel);
-
-        // Count operational / deployment topology complexity (`MultiAxis.ops`).
-        ops_cost += ops_weight_for_path(&rel_str);
-
-        if is_test_file(&rel_str) || lang::detect_language(&rel_str).is_none() {
-            continue;
-        }
-        let Ok(source) = fs::read_to_string(abs_path) else {
-            continue;
-        };
-        if let Some(module) = parse_module(&rel_str, &source)? {
-            extracted.insert(rel_str, module);
-        }
-    }
-
+    let (extracted, ops_cost) = walk_and_extract_modules(&canonical_root)?;
     let all_ids: BTreeSet<String> = extracted.keys().cloned().collect();
     let rust_crate_name = detect_rust_crate_name(&canonical_root);
     let git_signals = GitSignals::collect(&canonical_root, 200);
-
-    // Collect symbol names explicitly imported by sibling Python modules so package-internal
-    // `_helper` functions imported across files (e.g. `from .utils import _safecall`) are live.
-    let mut py_imported_syms: BTreeSet<String> = BTreeSet::new();
-    for m in extracted.values() {
-        if m.language == Language::Python {
-            for raw in &m.raw_imports {
-                if let Some((_, rhs)) = raw.split_once(" import ") {
-                    for part in rhs.split([',', '(', ')', '\n']) {
-                        let name = part.split(" as ").next().unwrap_or("").trim();
-                        if !name.is_empty() && name != "*" {
-                            py_imported_syms.insert(name.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let py_imported_syms = collect_python_imported_symbols(&extracted);
 
     let mut nodes: Vec<IrNode> = Vec::with_capacity(extracted.len());
     for (id, m) in &extracted {
@@ -93,35 +119,20 @@ pub fn extract_repo(
             &all_ids,
             rust_crate_name.as_deref(),
         );
-
         let mut volatility = git_signals.volatility_for(id);
         let leaky = git_signals.is_leaky(id, &deps);
-
-        // Merge Tree-sitter protection hints with any active requirements mapped to this
-        // module (or any symbol `id::*` inside it) via `.complexity/map.yaml`.
         let mut protected: BTreeSet<ProtectedAspect> =
             m.protected_aspects.iter().copied().collect();
-        let sym_prefix = format!("{id}::");
-        for mapping in &map.mappings {
-            if mapping.target == *id || mapping.target.starts_with(&sym_prefix) {
-                for req_id in &mapping.satisfies {
-                    if let Some(req) = spec.requirements.get(req_id) {
-                        protected.extend(req.protects.iter().copied());
-                        if let Some(v) = req.volatility {
-                            volatility = volatility.max(v);
-                        }
-                    }
-                }
-            }
-        }
+        apply_spec_mappings(id, spec, map, &mut protected, &mut volatility);
 
         let mut top_level_refs = m.top_level_refs.clone();
         if m.language == Language::Python {
-            for s in &m.symbols {
-                if py_imported_syms.contains(&s.name) {
-                    top_level_refs.push(s.name.clone());
-                }
-            }
+            top_level_refs.extend(
+                m.symbols
+                    .iter()
+                    .filter(|s| py_imported_syms.contains(&s.name))
+                    .map(|s| s.name.clone()),
+            );
         }
 
         nodes.push(IrNode {
@@ -227,6 +238,52 @@ fn infer_boundary_mode(
     BoundaryMode::ClosedWorld
 }
 
+fn is_open_world_root(n: &IrNode) -> bool {
+    let file = Path::new(&n.id)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    match n.language {
+        Language::Python => is_top_level_python_pkg_init(&n.id) || !file.starts_with('_'),
+        Language::Rust => matches!(file, "lib.rs" | "main.rs"),
+        Language::Typescript => matches!(file, "index.ts" | "index.tsx"),
+    }
+}
+
+fn is_closed_world_entrypoint(id: &str, m: &ExtractedModule) -> bool {
+    let file = Path::new(id)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    m.is_entrypoint_hint
+        || matches!(
+            file,
+            "main.rs"
+                | "lib.rs"
+                | "index.ts"
+                | "index.tsx"
+                | "main.ts"
+                | "app.ts"
+                | "server.ts"
+                | "main.py"
+                | "__main__.py"
+                | "app.py"
+        )
+        || is_top_level_python_pkg_init(id)
+}
+
+fn zero_in_degree_roots(nodes: &[IrNode]) -> Vec<String> {
+    let referenced: BTreeSet<&str> = nodes
+        .iter()
+        .flat_map(|n| n.deps.iter().map(String::as_str))
+        .collect();
+    nodes
+        .iter()
+        .filter(|n| !referenced.contains(n.id.as_str()))
+        .map(|n| n.id.clone())
+        .collect()
+}
+
 fn infer_roots(
     extracted: &BTreeMap<String, ExtractedModule>,
     nodes: &[IrNode],
@@ -235,100 +292,41 @@ fn infer_roots(
 ) -> Vec<String> {
     let all_ids: BTreeSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
 
-    // 1. Explicit entry points from `.complexity/map.yaml` always win.
     if !map.entry_points.is_empty() {
-        let mut roots: Vec<String> = map
+        let mut explicit: Vec<String> = map
             .entry_points
             .iter()
             .filter(|ep| all_ids.contains(ep.as_str()))
             .cloned()
             .collect();
-        if !roots.is_empty() {
-            roots.sort();
-            roots.dedup();
-            return roots;
+        if !explicit.is_empty() {
+            explicit.sort();
+            explicit.dedup();
+            return explicit;
         }
     }
 
-    let mut roots: BTreeSet<String> = BTreeSet::new();
-
-    // 2. Open-world library mode: distinguish PUBLIC library entry modules from PRIVATE
-    // internal modules (so dead private modules are still caught!).
     if boundary_mode == BoundaryMode::OpenWorld {
-        for n in nodes {
-            let file = Path::new(&n.id)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-            match n.language {
-                Language::Python => {
-                    // Public Python submodules (non-`_` prefixed) and package `__init__.py`
-                    // are part of the library's external observation boundary; `_foo.py` are private.
-                    if is_top_level_python_pkg_init(&n.id) || !file.starts_with('_') {
-                        roots.insert(n.id.clone());
-                    }
-                }
-                Language::Rust => {
-                    if matches!(file, "lib.rs" | "main.rs") {
-                        roots.insert(n.id.clone());
-                    }
-                }
-                Language::Typescript => {
-                    if matches!(file, "index.ts" | "index.tsx") {
-                        roots.insert(n.id.clone());
-                    }
-                }
-            }
-        }
-        if !roots.is_empty() {
-            return roots.into_iter().collect();
+        let open_roots: BTreeSet<String> = nodes
+            .iter()
+            .filter(|n| is_open_world_root(n))
+            .map(|n| n.id.clone())
+            .collect();
+        if !open_roots.is_empty() {
+            return open_roots.into_iter().collect();
         }
     }
 
-    // 3. Closed-world auto-inference: entry-point filenames (`main.*`, `lib.rs`, `index.ts`,
-    // `app.*`, `__main__.py`, or files defining `main()`).
-    for (id, m) in extracted {
-        let file = Path::new(id)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if m.is_entrypoint_hint
-            || matches!(
-                file,
-                "main.rs"
-                    | "lib.rs"
-                    | "index.ts"
-                    | "index.tsx"
-                    | "main.ts"
-                    | "app.ts"
-                    | "server.ts"
-                    | "main.py"
-                    | "__main__.py"
-                    | "app.py"
-            )
-            || is_top_level_python_pkg_init(id)
-        {
-            roots.insert(id.clone());
-        }
+    let closed_roots: BTreeSet<String> = extracted
+        .iter()
+        .filter(|(id, m)| is_closed_world_entrypoint(id, m))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !closed_roots.is_empty() {
+        return closed_roots.into_iter().collect();
     }
 
-    // 4. Fallback: if no conventional entry point exists, treat all nodes with in-degree 0
-    // that have outgoing dependencies (or all nodes if graph has no edges) as roots.
-    if roots.is_empty() {
-        let mut referenced: BTreeSet<&str> = BTreeSet::new();
-        for n in nodes {
-            for d in &n.deps {
-                referenced.insert(d.as_str());
-            }
-        }
-        for n in nodes {
-            if !referenced.contains(n.id.as_str()) {
-                roots.insert(n.id.clone());
-            }
-        }
-    }
-
-    roots.into_iter().collect()
+    zero_in_degree_roots(nodes)
 }
 
 fn is_top_level_python_pkg_init(rel: &str) -> bool {
@@ -388,6 +386,55 @@ fn detect_rust_crate_name(repo_root: &Path) -> Option<String> {
     None
 }
 
+fn resolve_ts_import(
+    from_id: &str,
+    parent: &Path,
+    raw: &str,
+    all_ids: &BTreeSet<String>,
+    resolved: &mut BTreeSet<String>,
+) {
+    if !raw.starts_with('.') {
+        return;
+    }
+    let stripped = raw
+        .strip_suffix(".js")
+        .or_else(|| raw.strip_suffix(".jsx"))
+        .or_else(|| raw.strip_suffix(".mjs"))
+        .or_else(|| raw.strip_suffix(".cjs"))
+        .unwrap_or(raw);
+    let base = clean_join(parent, stripped);
+    for candidate in [
+        format!("{base}.ts"),
+        format!("{base}.tsx"),
+        format!("{base}/index.ts"),
+        format!("{base}/index.tsx"),
+        base.clone(),
+    ] {
+        if all_ids.contains(&candidate) && candidate != from_id {
+            resolved.insert(candidate);
+            return;
+        }
+    }
+}
+
+fn resolve_rust_mod_decl(
+    from_id: &str,
+    parent: &Path,
+    mod_name: &str,
+    all_ids: &BTreeSet<String>,
+    resolved: &mut BTreeSet<String>,
+) {
+    for candidate in [
+        clean_join(parent, &format!("{mod_name}.rs")),
+        clean_join(parent, &format!("{mod_name}/mod.rs")),
+    ] {
+        if all_ids.contains(&candidate) && candidate != from_id {
+            resolved.insert(candidate);
+            return;
+        }
+    }
+}
+
 fn resolve_imports(
     from_id: &str,
     lang: Language,
@@ -400,41 +447,10 @@ fn resolve_imports(
 
     for raw in raw_imports {
         match lang {
-            Language::Typescript => {
-                if raw.starts_with('.') {
-                    // Handle TypeScript ESM imports that use `.js`/`.jsx`/`.mjs`/`.cjs` extensions.
-                    let stripped = raw
-                        .strip_suffix(".js")
-                        .or_else(|| raw.strip_suffix(".jsx"))
-                        .or_else(|| raw.strip_suffix(".mjs"))
-                        .or_else(|| raw.strip_suffix(".cjs"))
-                        .unwrap_or(raw);
-                    let base = clean_join(parent, stripped);
-                    for candidate in [
-                        format!("{base}.ts"),
-                        format!("{base}.tsx"),
-                        format!("{base}/index.ts"),
-                        format!("{base}/index.tsx"),
-                        base.clone(),
-                    ] {
-                        if all_ids.contains(&candidate) && candidate != from_id {
-                            resolved.insert(candidate);
-                            break;
-                        }
-                    }
-                }
-            }
+            Language::Typescript => resolve_ts_import(from_id, parent, raw, all_ids, &mut resolved),
             Language::Rust => {
                 if let Some(mod_name) = raw.strip_prefix("mod::") {
-                    for candidate in [
-                        clean_join(parent, &format!("{mod_name}.rs")),
-                        clean_join(parent, &format!("{mod_name}/mod.rs")),
-                    ] {
-                        if all_ids.contains(&candidate) && candidate != from_id {
-                            resolved.insert(candidate);
-                            break;
-                        }
-                    }
+                    resolve_rust_mod_decl(from_id, parent, mod_name, all_ids, &mut resolved);
                 } else {
                     resolve_rust_use(from_id, parent, raw, all_ids, rust_crate_name, &mut resolved);
                 }
