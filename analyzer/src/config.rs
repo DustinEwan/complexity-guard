@@ -11,7 +11,6 @@ pub const MAP_FILE: &str = "map.yaml";
 pub const POLICY_FILE: &str = "policy.yaml";
 
 const STD_HIPAA_YAML: &str = include_str!("../../packs/hipaa.yaml");
-const STD_SOC2_YAML: &str = include_str!("../../packs/soc2.yaml");
 const STD_MULTI_TENANT_YAML: &str = include_str!("../../packs/multi-tenant.yaml");
 const STD_HIGH_AVAILABILITY_YAML: &str = include_str!("../../packs/high-availability.yaml");
 
@@ -280,7 +279,6 @@ fn load_pack(repo_root: &Path, import_ref: &str) -> Result<RequirementPack> {
     let normalized = import_ref.split('@').next().unwrap_or(import_ref).trim();
     match normalized {
         "std/hipaa" => return Ok(serde_yaml::from_str(STD_HIPAA_YAML)?),
-        "std/soc2" => return Ok(serde_yaml::from_str(STD_SOC2_YAML)?),
         "std/multi-tenant" => return Ok(serde_yaml::from_str(STD_MULTI_TENANT_YAML)?),
         "std/high-availability" => return Ok(serde_yaml::from_str(STD_HIGH_AVAILABILITY_YAML)?),
         _ => {}

@@ -108,6 +108,32 @@ def toCodeGraph (ir : ParsedIR) : CodeGraph :=
     weight := weightFn
     roots := rootIndices }
 
+def effVolatility (ir : ParsedIR) (startIdx : ℕ) : ℕ := Id.run do
+  let some start := lookupNode ir.nodes startIdx | return 0
+  if !start.leaky then
+    return start.volatility
+  let mut visited : List ℕ := [startIdx]
+  let mut queue : List ℕ := [startIdx]
+  let mut total : ℕ := 0
+  for _ in [:ir.nodes.length + 1] do
+    match queue with
+    | [] => break
+    | curIdx :: rest =>
+      queue := rest
+      match lookupNode ir.nodes curIdx with
+      | none => pure ()
+      | some cur =>
+        total := total + cur.volatility
+        if cur.leaky then
+          for depId in cur.deps do
+            match lookupIdx ir.nodes depId with
+            | none => pure ()
+            | some depIdx =>
+              if !visited.contains depIdx then
+                visited := depIdx :: visited
+                queue := queue ++ [depIdx]
+  return total
+
 def toArchGraph (ir : ParsedIR) : ArchGraph :=
   let nodeIndices := listToFinset (ir.nodes.map (·.idx))
   let rootIndices := listToFinset (ir.roots.filterMap (lookupIdx ir.nodes))
@@ -127,10 +153,7 @@ def toArchGraph (ir : ParsedIR) : ArchGraph :=
     match lookupNode ir.nodes u with
     | some n => n.surface
     | none => 0
-  let volFn : ℕ → ℕ := fun u =>
-    match lookupNode ir.nodes u with
-    | some n => n.volatility
-    | none => 0
+  let volFn : ℕ → ℕ := fun u => effVolatility ir u
   { nodes := nodeIndices
     deps := depsFn
     role := roleFn

@@ -364,9 +364,12 @@ export function main() {
             TraceMapping {
                 target: "src/audit.ts".to_string(),
                 satisfies: vec![
-                    "soc2.audit-trail".to_string(),
-                    "soc2.access-control".to_string(),
-                    "soc2.encryption-at-rest".to_string(),
+                    "hipaa.audit-controls".to_string(),
+                    "hipaa.access-control".to_string(),
+                    "hipaa.minimum-necessary".to_string(),
+                    "hipaa.automatic-logoff".to_string(),
+                    "hipaa.phi-redaction".to_string(),
+                    "hipaa.retention-purge".to_string(),
                 ],
             },
             TraceMapping {
@@ -377,7 +380,16 @@ export function main() {
                 ],
             },
         ],
-        delegated: vec![],
+        delegated: vec![
+            DelegatedRequirement {
+                requirement: "hipaa.encryption-at-rest".to_string(),
+                layer: "AWS RDS KMS".to_string(),
+            },
+            DelegatedRequirement {
+                requirement: "hipaa.transmission-security".to_string(),
+                layer: "ALB TLS".to_string(),
+            },
+        ],
     };
     let policy = ComplexityPolicy::default();
 
@@ -385,7 +397,7 @@ export function main() {
     let spec_saas = resolve_spec(
         root,
         &ComplexitySpec {
-            imports: vec!["std/soc2@1.0".to_string(), "std/multi-tenant@1.0".to_string()],
+            imports: vec!["std/hipaa@1.0".to_string(), "std/multi-tenant@1.0".to_string()],
             ..Default::default()
         },
     )
@@ -398,7 +410,7 @@ export function main() {
     let spec_single = resolve_spec(
         root,
         &ComplexitySpec {
-            imports: vec!["std/soc2@1.0".to_string()],
+            imports: vec!["std/hipaa@1.0".to_string()],
             ..Default::default()
         },
     )
@@ -417,7 +429,7 @@ export function main() {
             .findings
             .iter()
             .any(|f| f.node_id == "src/audit.ts"),
-        "src/audit.ts should remain justified by std/soc2"
+        "src/audit.ts should remain justified by std/hipaa"
     );
 }
 
@@ -2014,6 +2026,64 @@ fn requirement_footprint_prunes_unrelated_barrel_reexports() {
     assert!(
         !mods.iter().any(|m| m == "src/queries/heatmap.ts"),
         "unrelated barrel sibling heatmap.ts must NOT leak into auth.login footprint: {rq:#?}"
+    );
+}
+
+#[test]
+fn rust_2018_child_module_layout_and_descendant_parent_private_refs_resolve() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/auth")).unwrap();
+    fs::create_dir_all(root.join("src/api")).unwrap();
+
+    fs::write(root.join("Cargo.toml"), "[package]\nname = \"vw_demo\"\n").unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        "mod auth;\nmod api;\nfn main() { auth::two_factor::check(); api::child::handle(); }\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/auth.rs"), "pub mod two_factor;\n").unwrap();
+    fs::write(
+        root.join("src/auth/two_factor.rs"),
+        "pub fn check() -> bool { true }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/api/mod.rs"),
+        "pub mod child;\nfn parent_private_helper() -> u32 { 7 }\nfn truly_dead_private() -> u32 { 9 }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/api/child.rs"),
+        "use super::parent_private_helper;\npub fn handle() -> u32 { parent_private_helper() }\n",
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.node_id == "src/auth/two_factor.rs"),
+        "Rust 2018 child module src/auth/two_factor.rs must be reachable from src/auth.rs: {report:#?}"
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.node_id == "src/api/mod.rs::parent_private_helper"),
+        "parent private fn called by descendant child.rs must NOT be flagged dead: {report:#?}"
+    );
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::DeadSymbol && f.node_id == "src/api/mod.rs::truly_dead_private"
+        }),
+        "truly unreferenced private fn must still be flagged dead: {report:#?}"
     );
 }
 

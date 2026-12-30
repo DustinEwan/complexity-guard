@@ -34,7 +34,7 @@ Separating these axes defines a sharp boundary across three distinct questions�
 ```text
 code_complexity/
 ├── formal/          # Lean 4 + Mathlib general specification (CodeComplexity/) & exercises (Examples/)
-├── packs/           # Reusable composable requirement packs (hipaa, soc2, multi-tenant, high-availability)
+├── packs/           # Reusable composable requirement packs (hipaa, multi-tenant, high-availability)
 ├── schema/          # Shared JSON schemas: ComplexityIR, spec.yaml, map.yaml, policy.yaml
 ├── analyzer/        # Rust CLI (`cx`) + stdio MCP server (`cx mcp`) for TypeScript, Rust, and Python
 └── README.md

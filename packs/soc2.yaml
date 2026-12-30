@@ -1,9 +1,0 @@
-requirements:
-  - id: soc2.audit-trail
-    summary: "Immutable audit logging of security-relevant state changes and access events"
-  - id: soc2.access-control
-    summary: "Role-based access control and least-privilege authorization checks"
-    protects: [crypto]
-  - id: soc2.encryption-at-rest
-    summary: "Cryptographic protection of sensitive persisted data"
-    protects: [crypto]

@@ -295,6 +295,8 @@ fn build_ir(
                     .filter(|s| py_imported_syms.contains(&s.name))
                     .map(|s| s.name.clone()),
             );
+        } else if m.language == Language::Rust {
+            top_level_refs.extend(collect_rust_descendant_refs(id, m, extracted));
         }
 
         nodes.push(IrNode {
@@ -536,6 +538,7 @@ fn is_test_file(rel: &str) -> bool {
         "benches/",
         "bench/",
         "fixtures/",
+        "playwright/",
     ];
     excluded_prefix
         .iter()
@@ -615,6 +618,45 @@ fn resolve_ts_import(
     }
 }
 
+fn rust_child_module_prefix(id: &str) -> Option<String> {
+    if let Some(dir) = id.strip_suffix("/mod.rs") {
+        return Some(format!("{dir}/"));
+    }
+    if id == "src/lib.rs" || id == "src/main.rs" || id == "lib.rs" || id == "main.rs" {
+        return None;
+    }
+    id.strip_suffix(".rs").map(|stem| format!("{stem}/"))
+}
+
+fn collect_rust_descendant_refs(
+    id: &str,
+    m: &ExtractedModule,
+    extracted: &BTreeMap<String, ExtractedModule>,
+) -> Vec<String> {
+    let Some(prefix) = rust_child_module_prefix(id) else {
+        return Vec::new();
+    };
+    let mut desc_idents: BTreeSet<&str> = BTreeSet::new();
+    for (other_id, om) in extracted {
+        if other_id == id || om.language != Language::Rust || !other_id.starts_with(&prefix) {
+            continue;
+        }
+        for r in &om.top_level_external_refs {
+            desc_idents.insert(r.as_str());
+        }
+        for sym in &om.symbols {
+            for r in &sym.external_refs {
+                desc_idents.insert(r.as_str());
+            }
+        }
+    }
+    m.symbols
+        .iter()
+        .filter(|s| desc_idents.contains(s.name.as_str()))
+        .map(|s| s.name.clone())
+        .collect()
+}
+
 fn resolve_rust_mod_decl(
     from_id: &str,
     parent: &Path,
@@ -622,10 +664,22 @@ fn resolve_rust_mod_decl(
     all_ids: &BTreeSet<String>,
     resolved: &mut BTreeSet<String>,
 ) {
-    for candidate in [
+    let mut candidates = vec![
         clean_join(parent, &format!("{mod_name}.rs")),
         clean_join(parent, &format!("{mod_name}/mod.rs")),
-    ] {
+    ];
+    // Rust 2018+ module layout: `src/auth.rs` declaring `mod two_factor;` resolves in `src/auth/`.
+    if let Some(stem) = from_id.strip_suffix(".rs") {
+        let file_name = Path::new(from_id)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if !matches!(file_name, "mod.rs" | "lib.rs" | "main.rs") {
+            candidates.push(format!("{stem}/{mod_name}.rs"));
+            candidates.push(format!("{stem}/{mod_name}/mod.rs"));
+        }
+    }
+    for candidate in candidates {
         if all_ids.contains(&candidate) && candidate != from_id {
             resolved.insert(candidate);
             return;
