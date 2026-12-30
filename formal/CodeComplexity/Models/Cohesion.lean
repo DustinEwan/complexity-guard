@@ -10,10 +10,10 @@ Why is a "kitchen-sink" module, flat catch-all folder, or coarse God Requirement
 **extrinsic complexity** rather than an arbitrary size-cap violation?
 
 In `ArchGraph`, every consumer depending on a container `m` pays its exposed interface
-surface plus volatility blast radius (`surface m + volatility m`). When a single
+surface plus volatility exposure (`surface m + volatility m`). When a single
 container merges `k ≥ 2` **independent responsibility clusters** `C = {r₁, …, r_k}`,
 every consumer of cluster `r` is forced to depend on the entire merged container—paying
-the surface and change blast radius of all `k - 1` *unrelated* clusters!
+the surface and change exposure of all `k - 1` *unrelated* clusters!
 
 Splitting the container along responsibility boundaries eliminates this cross-contamination
 term completely, leaving only per-cluster exposure plus any split ceremony `c_split`.
@@ -63,7 +63,7 @@ structure ContainerScenario (ι : Type*) [DecidableEq ι] where
   consumers : ι → ℕ
   /-- Cognitive surface area exposed by cluster `r`. -/
   surface : ι → ℕ
-  /-- Change volatility / blast radius of cluster `r`. -/
+  /-- Change volatility / churn exposure of cluster `r`. -/
   volatility : ι → ℕ
   /-- Base internal implementation cost of all clusters + consumers (unchanged by split). -/
   baseImplCost : ℕ

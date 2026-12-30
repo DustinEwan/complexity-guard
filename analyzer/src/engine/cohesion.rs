@@ -41,7 +41,7 @@ pub(crate) fn detect_mixed_responsibility_modules(
             savings,
             confidence: Confidence::HeuristicSyntax,
             reason: format!(
-                "Module '{}' admits a lower-cost {}-cluster partition (partitionCost {} -> {}): {}; splitting by responsibility reduces coupled surface and change blast radius.",
+                "Module '{}' admits a lower-cost {}-cluster partition (partitionCost {} -> {}): {}; splitting by responsibility reduces coupled surface and unrelated change propagation.",
                 node.id,
                 outcome.clusters.len(),
                 outcome.trivial_cost,

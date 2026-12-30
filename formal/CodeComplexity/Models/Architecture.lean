@@ -19,7 +19,7 @@ combines three measurable dimensions:
 1. **Internal / ceremony cost** (`implCost u`): size/boilerplate of each module or port.
 2. **Exposed interface surface** (`surface v`): cognitive cost paid by every consumer
    that depends on `v` (Parnas information hiding / Ousterhout deep vs. shallow modules).
-3. **Volatility / change blast radius** (`volatility v`): expected cost of breaking
+3. **Volatility / change exposure** (`volatility v`): expected cost of breaking
    changes in `v` rippling into every direct dependent (intrinsic evolution profile `Δ`).
 
 ## Master Architectural Boundary Theorem
@@ -73,7 +73,7 @@ inductive NodeRole
   deriving DecidableEq, Repr
 
 /-- An architectural dependency graph modeling ceremony, exposed interface surface,
-and volatility/change blast radius. -/
+and volatility/change propagation. -/
 structure ArchGraph where
   /-- Active modules/interfaces in the architecture. -/
   nodes : Finset ℕ
@@ -405,7 +405,7 @@ def shouldInlinePort (G : ArchGraph) (p : ℕ) : Bool :=
 
 /-- **Certified Port/Wrapper Inlining Detector (`inlinePortReduction p`):**
 For a candidate port `p`, fires iff `p` is an inlineable port whose removal strictly
-reduces `archCost` (ceremony + exposed surface + volatility blast radius).
+reduces `archCost` (ceremony + exposed surface + propagated volatility).
 * **Zero False Positives:** Every firing certifies positive extrinsic complexity across
   every capability-respecting specification `P`.
 * **Protects Justified Architecture:** If `p` is a justified Hexagonal port (deep module,
