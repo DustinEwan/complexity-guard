@@ -209,8 +209,29 @@ fn visit_ts(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
             add_param_surface(node, stats);
         }
         "class_declaration" => stats.concrete_bodies += 2,
-        "call_expression" => detect_flag_call(node, src, stats),
+        "call_expression" => {
+            detect_dynamic_ts_import(node, src, stats);
+            detect_flag_call(node, src, stats);
+        }
         _ => {}
+    }
+}
+
+fn detect_dynamic_ts_import(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
+    let Some(func) = node.child_by_field_name("function") else {
+        return;
+    };
+    if func.kind() != "import" {
+        return;
+    }
+    let Some(args) = node.child_by_field_name("arguments") else {
+        return;
+    };
+    if let Some(raw) = extract_first_quoted_literal(node_text(args, src)) {
+        if !raw.is_empty() {
+            stats.imports.insert(raw);
+            stats.has_value_imports = true;
+        }
     }
 }
 
@@ -555,7 +576,14 @@ fn count_cognitive(node: Node<'_>, nesting: u64) -> u64 {
 }
 
 fn collect_identifiers(node: Node<'_>, src: &[u8], out: &mut BTreeSet<String>) {
-    if matches!(node.kind(), "identifier" | "property_identifier" | "field_identifier") {
+    if matches!(
+        node.kind(),
+        "identifier"
+            | "property_identifier"
+            | "field_identifier"
+            | "shorthand_property_identifier"
+            | "jsx_identifier"
+    ) {
         let t = node_text(node, src);
         if !t.is_empty() {
             out.insert(t.to_string());
@@ -651,7 +679,14 @@ fn collect_outside_ranges(
     if ranges.iter().any(|&(rs, re)| start >= rs && end <= re) {
         return;
     }
-    if matches!(node.kind(), "identifier" | "property_identifier" | "field_identifier") {
+    if matches!(
+        node.kind(),
+        "identifier"
+            | "property_identifier"
+            | "field_identifier"
+            | "shorthand_property_identifier"
+            | "jsx_identifier"
+    ) {
         let t = node_text(node, src);
         if !t.is_empty() {
             out.insert(t.to_string());

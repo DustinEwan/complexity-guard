@@ -1,9 +1,11 @@
 pub mod git;
 pub mod lang;
+pub mod ts_project;
 
 use crate::config::{ComplexityMap, ResolvedSpec};
 use crate::extract::git::GitSignals;
 use crate::extract::lang::{ExtractedModule, parse_module};
+use crate::extract::ts_project::TsProject;
 use crate::ir::{
     BoundaryMode, ComplexityIr, Confidence, IR_SCHEMA_VERSION, IrNode, Language, ProtectedAspect,
 };
@@ -111,6 +113,7 @@ pub fn extract_repo(
     let (extracted, ops_cost) = walk_and_extract_modules(&canonical_root)?;
     let all_ids: BTreeSet<String> = extracted.keys().cloned().collect();
     let rust_crate_name = detect_rust_crate_name(&canonical_root);
+    let ts_project = TsProject::load(&canonical_root);
     let git_signals = GitSignals::collect(&canonical_root, 200);
     let py_imported_syms = collect_python_imported_symbols(&extracted);
 
@@ -122,6 +125,7 @@ pub fn extract_repo(
             &m.raw_imports,
             &all_ids,
             rust_crate_name.as_deref(),
+            &ts_project,
         );
         let mut volatility = git_signals.volatility_for(id);
         let leaky = git_signals.is_leaky(id, &deps);
@@ -157,7 +161,7 @@ pub fn extract_repo(
     }
 
     let boundary_mode = infer_boundary_mode(&canonical_root, &extracted, spec);
-    let roots = infer_roots(&extracted, &nodes, map, boundary_mode);
+    let roots = infer_roots(&extracted, &nodes, map, boundary_mode, &ts_project);
 
     Ok(ComplexityIr {
         schema_version: IR_SCHEMA_VERSION.to_string(),
@@ -254,12 +258,13 @@ fn is_open_world_root(n: &IrNode) -> bool {
     }
 }
 
-fn is_closed_world_entrypoint(id: &str, m: &ExtractedModule) -> bool {
+fn is_closed_world_entrypoint(id: &str, m: &ExtractedModule, ts_project: &TsProject) -> bool {
     let file = Path::new(id)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
     m.is_entrypoint_hint
+        || ts_project.is_framework_entrypoint(id)
         || matches!(
             file,
             "main.rs"
@@ -269,6 +274,7 @@ fn is_closed_world_entrypoint(id: &str, m: &ExtractedModule) -> bool {
                 | "main.ts"
                 | "app.ts"
                 | "server.ts"
+                | "cli.ts"
                 | "main.py"
                 | "__main__.py"
                 | "app.py"
@@ -293,6 +299,7 @@ fn infer_roots(
     nodes: &[IrNode],
     map: &ComplexityMap,
     boundary_mode: BoundaryMode,
+    ts_project: &TsProject,
 ) -> Vec<String> {
     let all_ids: BTreeSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
 
@@ -323,7 +330,7 @@ fn infer_roots(
 
     let closed_roots: BTreeSet<String> = extracted
         .iter()
-        .filter(|(id, m)| is_closed_world_entrypoint(id, m))
+        .filter(|(id, m)| is_closed_world_entrypoint(id, m, ts_project))
         .map(|(id, _)| id.clone())
         .collect();
     if !closed_roots.is_empty() {
@@ -390,32 +397,49 @@ fn detect_rust_crate_name(repo_root: &Path) -> Option<String> {
     None
 }
 
+fn try_insert_ts_base(
+    from_id: &str,
+    base: &str,
+    all_ids: &BTreeSet<String>,
+    resolved: &mut BTreeSet<String>,
+) -> bool {
+    let stripped = base
+        .strip_suffix(".js")
+        .or_else(|| base.strip_suffix(".jsx"))
+        .or_else(|| base.strip_suffix(".mjs"))
+        .or_else(|| base.strip_suffix(".cjs"))
+        .unwrap_or(base);
+    for candidate in [
+        format!("{stripped}.ts"),
+        format!("{stripped}.tsx"),
+        format!("{stripped}/index.ts"),
+        format!("{stripped}/index.tsx"),
+        stripped.to_string(),
+    ] {
+        if all_ids.contains(&candidate) && candidate != from_id {
+            resolved.insert(candidate);
+            return true;
+        }
+    }
+    false
+}
+
 fn resolve_ts_import(
     from_id: &str,
     parent: &Path,
     raw: &str,
     all_ids: &BTreeSet<String>,
+    ts_project: &TsProject,
     resolved: &mut BTreeSet<String>,
 ) {
-    if !raw.starts_with('.') {
+    if raw.starts_with('.') {
+        let base = clean_join(parent, raw);
+        try_insert_ts_base(from_id, &base, all_ids, resolved);
         return;
     }
-    let stripped = raw
-        .strip_suffix(".js")
-        .or_else(|| raw.strip_suffix(".jsx"))
-        .or_else(|| raw.strip_suffix(".mjs"))
-        .or_else(|| raw.strip_suffix(".cjs"))
-        .unwrap_or(raw);
-    let base = clean_join(parent, stripped);
-    for candidate in [
-        format!("{base}.ts"),
-        format!("{base}.tsx"),
-        format!("{base}/index.ts"),
-        format!("{base}/index.tsx"),
-        base.clone(),
-    ] {
-        if all_ids.contains(&candidate) && candidate != from_id {
-            resolved.insert(candidate);
+    for base in ts_project.resolve_non_relative_bases(raw) {
+        let normalized = clean_join(Path::new(""), &base);
+        if try_insert_ts_base(from_id, &normalized, all_ids, resolved) {
             return;
         }
     }
@@ -445,13 +469,16 @@ fn resolve_imports(
     raw_imports: &[String],
     all_ids: &BTreeSet<String>,
     rust_crate_name: Option<&str>,
+    ts_project: &TsProject,
 ) -> Vec<String> {
     let mut resolved = BTreeSet::new();
     let parent = Path::new(from_id).parent().unwrap_or_else(|| Path::new(""));
 
     for raw in raw_imports {
         match lang {
-            Language::Typescript => resolve_ts_import(from_id, parent, raw, all_ids, &mut resolved),
+            Language::Typescript => {
+                resolve_ts_import(from_id, parent, raw, all_ids, ts_project, &mut resolved)
+            }
             Language::Rust => {
                 if let Some(mod_name) = raw.strip_prefix("mod::") {
                     resolve_rust_mod_decl(from_id, parent, mod_name, all_ids, &mut resolved);

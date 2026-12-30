@@ -1217,5 +1217,124 @@ export function purgeExpired(days: number) { return days > 0; }
     );
 }
 
+#[test]
+fn nextjs_tsconfig_paths_workspace_packages_and_script_roots_resolve_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/app/api/health")).unwrap();
+    fs::create_dir_all(root.join("src/lib")).unwrap();
+    fs::create_dir_all(root.join("packages/sdk/src")).unwrap();
+    fs::create_dir_all(root.join("scripts")).unwrap();
+
+    // JSONC tsconfig with comments + trailing comma + `@/*` alias
+    fs::write(
+        root.join("tsconfig.json"),
+        r#"{
+  // Path alias pointing to src/
+  "compilerOptions": {
+    "paths": {
+      "@/*": ["./src/*"],
+    },
+  },
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{
+  "name": "demo-next-app",
+  "scripts": {
+    "seed": "tsx scripts/seed.ts"
+  },
+  "dependencies": {
+    "next": "16.0.0",
+    "@demo/sdk": "workspace:*"
+  }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("packages/sdk/package.json"),
+        r#"{ "name": "@demo/sdk", "main": "./dist/index.js" }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("packages/sdk/src/index.ts"),
+        "export function ping() { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib/db.ts"),
+        "function query() { return 42; }\nexport default { query };\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib/lazy.ts"),
+        "export function lazyLoad() { return 7; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/app/api/health/route.ts"),
+        r#"
+import db from "@/lib/db";
+import { ping } from "@demo/sdk";
+export async function GET() {
+    const { lazyLoad } = await import("@/lib/lazy");
+    return db.query() + ping() + lazyLoad();
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("scripts/seed.ts"),
+        r#"
+import { query } from "@/lib/db";
+console.log(query());
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib/trulyDead.ts"),
+        "export function obsolete(x: number) { if (x > 0) { return x; } return 0; }\n",
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+
+    assert!(
+        !report.findings.iter().any(|f| f.node_id == "src/lib/db.ts" || f.node_id == "src/lib/db.ts::query"),
+        "db.ts imported via @/ alias and exported via shorthand default object must be live: {report:#?}"
+    );
+    assert!(
+        !report.findings.iter().any(|f| f.node_id == "src/lib/lazy.ts"),
+        "dynamically imported lazy.ts must be reachable: {report:#?}"
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.node_id == "packages/sdk/src/index.ts"),
+        "workspace package @demo/sdk must be reachable: {report:#?}"
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.node_id == "scripts/seed.ts"),
+        "package.json script entry scripts/seed.ts must be reachable: {report:#?}"
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::DeadModule && f.node_id == "src/lib/trulyDead.ts"),
+        "truly unreferenced module src/lib/trulyDead.ts MUST still be flagged dead: {report:#?}"
+    );
+}
+
 
 
