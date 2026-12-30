@@ -1,4 +1,4 @@
-use crate::config::{AcceptedWaiver, load_policy, load_spec, save_policy};
+use crate::config::{AcceptedWaiver, load_map, load_policy, load_spec, resolve_spec, save_policy};
 use crate::engine;
 use crate::extract::extract_repo;
 use anyhow::Result;
@@ -215,10 +215,12 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
 
     match name {
         "analyze_repo" => {
-            let spec = load_spec(repo_root)?;
+            let raw_spec = load_spec(repo_root)?;
+            let spec = resolve_spec(repo_root, &raw_spec)?;
+            let map = load_map(repo_root)?;
             let policy = load_policy(repo_root)?;
-            let ir = extract_repo(repo_root, &spec)?;
-            let report = engine::analyze(&ir, &spec, &policy);
+            let ir = extract_repo(repo_root, &spec, &map)?;
+            let report = engine::analyze(&ir, &spec, &map, &policy);
             Ok(serde_json::to_value(report)?)
         }
         "explain_boundary" => {
@@ -226,15 +228,19 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 .get("node_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow::anyhow!("missing required argument: node_id"))?;
-            let spec = load_spec(repo_root)?;
-            let ir = extract_repo(repo_root, &spec)?;
+            let raw_spec = load_spec(repo_root)?;
+            let spec = resolve_spec(repo_root, &raw_spec)?;
+            let map = load_map(repo_root)?;
+            let ir = extract_repo(repo_root, &spec, &map)?;
             let exp = engine::explain_boundary(&ir, node_id)
                 .ok_or_else(|| anyhow::anyhow!("node not found in IR: {node_id}"))?;
             Ok(serde_json::to_value(exp)?)
         }
         "extract_spec_context" => {
-            let spec = load_spec(repo_root)?;
-            let ir = extract_repo(repo_root, &spec)?;
+            let raw_spec = load_spec(repo_root)?;
+            let spec = resolve_spec(repo_root, &raw_spec)?;
+            let map = load_map(repo_root)?;
+            let ir = extract_repo(repo_root, &spec, &map)?;
             let ctx = engine::extract_spec_context(&ir);
             Ok(serde_json::to_value(ctx)?)
         }
@@ -249,12 +255,16 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("missing head_path"))?,
             );
-            let base_spec = load_spec(base_p)?;
-            let head_spec = load_spec(head_p)?;
+            let base_spec = resolve_spec(base_p, &load_spec(base_p)?)?;
+            let head_spec = resolve_spec(head_p, &load_spec(head_p)?)?;
+            let base_map = load_map(base_p)?;
+            let head_map = load_map(head_p)?;
             let policy = load_policy(head_p)?;
-            let base_ir = extract_repo(base_p, &base_spec)?;
-            let head_ir = extract_repo(head_p, &head_spec)?;
-            let diff = engine::diff_irs(&base_ir, &head_ir, &base_spec, &head_spec, &policy);
+            let base_ir = extract_repo(base_p, &base_spec, &base_map)?;
+            let head_ir = extract_repo(head_p, &head_spec, &head_map)?;
+            let diff = engine::diff_irs(
+                &base_ir, &head_ir, &base_spec, &head_spec, &base_map, &head_map, &policy,
+            );
             Ok(serde_json::to_value(diff)?)
         }
         "policy_waive" => {
@@ -279,10 +289,11 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             Ok(json!({ "saved": saved.display().to_string(), "waived": finding_id }))
         }
         "policy_ratchet" => {
-            let spec = load_spec(repo_root)?;
+            let spec = resolve_spec(repo_root, &load_spec(repo_root)?)?;
+            let map = load_map(repo_root)?;
             let mut policy = load_policy(repo_root)?;
-            let ir = extract_repo(repo_root, &spec)?;
-            let report = engine::analyze(&ir, &spec, &policy);
+            let ir = extract_repo(repo_root, &spec, &map)?;
+            let report = engine::analyze(&ir, &spec, &map, &policy);
             policy.allowance = 0;
             for f in &report.findings {
                 if !f.accepted {

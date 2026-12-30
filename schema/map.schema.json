@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://code-complexity.local/schema/map.schema.json",
+  "title": "ComplexityMap",
+  "description": "Implementation-to-Spec traceability map (.complexity/map.yaml). Maps symbols (file::symbol), modules, or infra files upward to requirement IDs in spec.yaml.",
+  "type": "object",
+  "properties": {
+    "entry_points": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Optional explicit entry-point module paths overriding auto-inference."
+    },
+    "mappings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["target", "satisfies"],
+        "properties": {
+          "target": {
+            "type": "string",
+            "description": "Implementation artifact: symbol (`src/service.ts::searchBooks`), module (`src/audit.ts`), or infra path (`k8s/deploy.yaml`)."
+          },
+          "satisfies": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Requirement IDs from .complexity/spec.yaml (or imported packs) that justify this target."
+          }
+        }
+      }
+    }
+  }
+}

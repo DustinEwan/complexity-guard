@@ -9,7 +9,19 @@
       "type": "integer",
       "minimum": 0,
       "default": 0,
-      "description": "Maximum permitted unaccepted (actionable) certified complexity savings. 0 enables a strict CI ratchet."
+      "description": "Maximum permitted unaccepted (actionable) complexity savings. 0 enables a strict CI ratchet."
+    },
+    "max_cognitive": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 20,
+      "description": "Per-symbol nesting-weighted cognitive complexity cap (catches deeply nested God functions)."
+    },
+    "max_cyclomatic": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 35,
+      "description": "Per-symbol McCabe cyclomatic complexity ceiling (prevents flat-match gaming while allowing clean dispatch tables)."
     },
     "axis_weights": {
       "type": "object",

@@ -7,7 +7,8 @@ A Lean 4 + Mathlib formalization of **intrinsic vs. extrinsic software complexit
 ```text
 code_complexity/
 ├── formal/          # Lean 4 + Mathlib general specification (CodeComplexity/) & exercises (Examples/)
-├── schema/          # Shared JSON schemas: ComplexityIR, .complexity/spec.yaml, .complexity/policy.yaml
+├── packs/           # Reusable composable requirement packs (soc2, multi-tenant, high-availability)
+├── schema/          # Shared JSON schemas: ComplexityIR, spec.yaml, map.yaml, policy.yaml
 ├── analyzer/        # Rust CLI (`cx`) + stdio MCP server (`cx mcp`) for TypeScript, Rust, and Python
 └── README.md
 ```
@@ -29,21 +30,27 @@ code_complexity/
 cd formal && lake build
 ```
 
-## 2. Analyzer CLI & MCP Server (`analyzer/`)
+## 2. Inverted 3-File Repo Contract
 
-Implements the formal IR and certified detectors across **TypeScript, Rust, and Python** via Tree-sitter + Git churn/co-change analysis, with optional repo-local `.complexity/spec.yaml` and `.complexity/policy.yaml`.
+- **`.complexity/spec.yaml`** — Implementation-agnostic problem $P$ (zero file paths). Composes reusable packs via `imports: [std/soc2, std/multi-tenant]` and uniform `requirements`. Removing a requirement or pack automatically retires it, flipping bound code/flags from intrinsic to extrinsic.
+- **`.complexity/map.yaml`** — Traceability mapping symbols (`src/service.ts::searchBooks`), modules, or infra files upward to requirement IDs in `spec.yaml`. Mapping justifies *existence* (`E_excess`), never *internal bloat* (`E_int`).
+- **`.complexity/policy.yaml`** — Governance (`allowance` threshold / `0` ratchet, `max_cyclomatic` God-function threshold, positive `axis_weights`, and explicit `accepted` waivers).
+
+## 3. Analyzer CLI & MCP Server (`analyzer/`)
+
+Supports **TypeScript, Rust, and Python** via Tree-sitter + Git churn/co-change analysis, with symbol-level cyclomatic complexity, intra-file dead helpers, Hexagonal port protection, Tarjan co-changing SCC cycles, and orphaned requirement detection.
 
 ```bash
 cd analyzer
 cargo test
 
-# Analyze a repository (zero-config spec-free mode, or with .complexity/{spec,policy}.yaml)
+# Analyze a repository (zero-config spec-free mode, or with .complexity/{spec,map,policy}.yaml)
 cargo run -- analyze /path/to/repo
 
-# Explain whether a port/interface is a protected Hexagonal boundary or shallow wrapper
+# Explain whether a module/port is a protected Hexagonal boundary, domain schema, or shallow wrapper
 cargo run -- explain-boundary src/bookPort.ts /path/to/repo
 
-# Draft .complexity/spec.yaml from a repo without a spec
+# Draft .complexity/spec.yaml + .complexity/map.yaml from a repo without a spec
 cargo run -- extract-spec /path/to/repo --write
 
 # Start stdio MCP server for coding agents

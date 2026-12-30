@@ -2,58 +2,44 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://code-complexity.local/schema/spec.schema.json",
   "title": "ComplexitySpec",
-  "description": "Repo-local specification (.complexity/spec.yaml) defining intrinsic requirements, observation boundaries, active/retired feature flags, protected non-functional paths, and declared volatility axes.",
+  "description": "Implementation-agnostic problem specification (.complexity/spec.yaml). Contains zero file paths; composes reusable requirement packs via imports and uniform requirements.",
   "type": "object",
   "properties": {
     "boundary_mode": {
       "type": "string",
-      "enum": ["closed_world", "open_world"],
-      "default": "closed_world"
+      "enum": ["closed_world", "open_world"]
     },
-    "entry_points": {
+    "imports": {
       "type": "array",
       "items": { "type": "string" },
-      "description": "Explicit entry-point module paths (relative to repo root). Auto-inferred if omitted."
+      "description": "Reusable requirement packs (e.g., std/soc2, std/multi-tenant, std/high-availability, or relative YAML pack paths)."
     },
-    "protected_paths": {
+    "requirements": {
       "type": "array",
-      "description": "Modules carrying non-functional invariants (obsFunc x obsSLA) protected from functional-only simplification.",
+      "description": "Uniform intrinsic requirements (functional, compliance, SLA, evolvability, active experiments).",
       "items": {
         "type": "object",
-        "required": ["path", "aspects"],
+        "required": ["id", "summary"],
         "properties": {
-          "path": { "type": "string" },
-          "aspects": {
+          "id": { "type": "string" },
+          "summary": { "type": "string" },
+          "protects": {
             "type": "array",
             "items": { "type": "string", "enum": ["perf", "fault_tolerance", "crypto", "concurrency"] }
           },
-          "reason": { "type": "string" }
-        }
-      }
-    },
-    "feature_flags": {
-      "type": "object",
-      "description": "Feature flag lifecycle declarations. Active flags are intrinsic; retired flags flip to extrinsic.",
-      "additionalProperties": {
-        "type": "object",
-        "required": ["status"],
-        "properties": {
-          "status": { "type": "string", "enum": ["active_ab", "retired"] },
-          "active_value": { "type": "boolean" },
-          "owner": { "type": "string" },
-          "expires": { "type": "string" }
-        }
-      }
-    },
-    "volatility_axes": {
-      "type": "object",
-      "description": "Declared intrinsic volatility weights by module path prefix (supplements git churn).",
-      "additionalProperties": {
-        "type": "object",
-        "required": ["volatility"],
-        "properties": {
-          "volatility": { "type": "integer", "minimum": 0 },
-          "reason": { "type": "string" }
+          "volatility": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Intrinsic anticipated change/volatility weight for boundaries satisfying this requirement."
+          },
+          "flag": {
+            "type": "string",
+            "description": "Active runtime feature flag justified by this requirement. Deleting the requirement retires the flag."
+          },
+          "verify": {
+            "type": "string",
+            "description": "Optional executable verification command checking Satisfies(i, P)."
+          }
         }
       }
     }

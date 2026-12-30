@@ -1,15 +1,15 @@
 use code_complexity_analyzer::config::{
-    AcceptedWaiver, ComplexityPolicy, ComplexitySpec, FeatureFlagSpec, FlagStatus,
-    VolatilityAxisSpec, save_policy, save_spec,
+    AcceptedWaiver, ComplexityMap, ComplexityPolicy, ComplexitySpec, Requirement, ResolvedSpec,
+    TraceMapping, resolve_spec, save_policy, save_spec,
 };
 use code_complexity_analyzer::engine;
 use code_complexity_analyzer::extract::extract_repo;
 use code_complexity_analyzer::ir::{
-    BoundaryVerdict, FindingKind, ParetoDiffVerdict,
+    BoundaryMode, BoundaryVerdict, ComplexityIr, Confidence, FindingKind, IrNode, Language,
+    NodeRole, ParetoDiffVerdict,
 };
 use code_complexity_analyzer::mcp;
 use serde_json::json;
-use std::collections::BTreeMap;
 use std::fs;
 use tempfile::TempDir;
 
@@ -97,25 +97,32 @@ export function main(h: IHelper) {
     )
     .unwrap();
 
-    // Declare postgres as a volatile infrastructure axis in spec.yaml
-    let mut volatility_axes = BTreeMap::new();
-    volatility_axes.insert(
-        "src/postgres.ts".to_string(),
-        VolatilityAxisSpec {
-            volatility: 8,
-            reason: Some("External DB driver / schema churn".to_string()),
-        },
-    );
-    let spec = ComplexitySpec {
-        volatility_axes,
+    // Implementation-agnostic spec declares `storage.swappable` with volatility 8,
+    // and map.yaml maps `src/postgres.ts` -> `storage.swappable`.
+    let raw_spec = ComplexitySpec {
+        requirements: vec![Requirement {
+            id: "storage.swappable".to_string(),
+            summary: "Support swapping external DB drivers".to_string(),
+            protects: vec![],
+            volatility: Some(8),
+            flag: None,
+            verify: None,
+        }],
         ..Default::default()
     };
+    let map = ComplexityMap {
+        entry_points: vec![],
+        mappings: vec![TraceMapping {
+            target: "src/postgres.ts".to_string(),
+            satisfies: vec!["storage.swappable".to_string()],
+        }],
+    };
+    let spec = resolve_spec(root, &raw_spec).unwrap();
     let policy = ComplexityPolicy::default();
 
-    let ir = extract_repo(root, &spec).unwrap();
-    let report = engine::analyze(&ir, &spec, &policy);
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
 
-    // Justified Hexagonal port MUST be protected!
     assert!(
         report.protected_ports.iter().any(|p| p == "src/bookPort.ts"),
         "expected src/bookPort.ts to be protected, got report: {report:#?}"
@@ -124,7 +131,6 @@ export function main(h: IHelper) {
     assert_eq!(exp_good.verdict, BoundaryVerdict::ProtectedHexagonalPort);
     assert_eq!(exp_good.consumers_n, 3);
 
-    // Shallow 1:1 mirror interface MUST be flagged!
     assert!(
         report
             .findings
@@ -164,7 +170,6 @@ pub fn work(x: i32) -> i32 {
     )
     .unwrap();
 
-    // Unreachable dead legacy module
     fs::write(
         root.join("src/dead_legacy.rs"),
         r#"
@@ -175,7 +180,6 @@ pub fn old_xml_parse(x: i32) -> i32 {
     )
     .unwrap();
 
-    // Unreachable-looking failover module explicitly protected by @cx-protect: fault_tolerance
     fs::write(
         root.join("src/failover_tmr.rs"),
         r#"
@@ -187,10 +191,11 @@ pub fn backup_controller(x: i32) -> i32 {
     )
     .unwrap();
 
-    let spec = ComplexitySpec::default();
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
     let policy = ComplexityPolicy::default();
-    let ir = extract_repo(root, &spec).unwrap();
-    let report = engine::analyze(&ir, &spec, &policy);
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
 
     assert!(
         report
@@ -210,7 +215,7 @@ pub fn backup_controller(x: i32) -> i32 {
 }
 
 #[test]
-fn python_feature_flag_lifecycle_and_policy_ratchet() {
+fn python_feature_flag_lifecycle_by_removing_requirement_and_policy_ratchet() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
 
@@ -236,30 +241,57 @@ def run():
     )
     .unwrap();
 
-    // Phase 1: Active A/B experiment -> 100% intrinsic (0 findings, policy passes)
-    let mut spec = ComplexitySpec::default();
-    spec.feature_flags.insert(
-        "ab-new-checkout".to_string(),
-        FeatureFlagSpec {
-            status: FlagStatus::ActiveAb,
-            active_value: None,
-            owner: Some("growth".to_string()),
-            expires: None,
-        },
-    );
-    let mut policy = ComplexityPolicy::default(); // allowance = 0
+    // Phase 1: Requirement `checkout.ab-test` is present in spec -> 100% intrinsic!
+    let raw_spec_active = ComplexitySpec {
+        requirements: vec![
+            Requirement {
+                id: "checkout.core".to_string(),
+                summary: "Run checkout flow".to_string(),
+                protects: vec![],
+                volatility: None,
+                flag: None,
+                verify: None,
+            },
+            Requirement {
+                id: "checkout.ab-test".to_string(),
+                summary: "A/B test new checkout flow".to_string(),
+                protects: vec![],
+                volatility: None,
+                flag: Some("ab-new-checkout".to_string()),
+                verify: None,
+            },
+        ],
+        ..Default::default()
+    };
+    let map = ComplexityMap::default();
+    let mut policy = ComplexityPolicy::default();
 
-    let ir = extract_repo(root, &spec).unwrap();
-    let report_active = engine::analyze(&ir, &spec, &policy);
+    let spec_active = resolve_spec(root, &raw_spec_active).unwrap();
+    let ir = extract_repo(root, &spec_active, &map).unwrap();
+    let report_active = engine::analyze(&ir, &spec_active, &map, &policy);
     assert!(report_active.findings.is_empty());
     assert_eq!(report_active.active_flags, vec!["ab-new-checkout"]);
     assert!(report_active.passes_policy);
 
-    // Phase 2: Flag retired -> flips to extrinsic, strict ratchet FAILS!
-    spec.feature_flags.get_mut("ab-new-checkout").unwrap().status = FlagStatus::Retired;
-    let report_retired = engine::analyze(&ir, &spec, &policy);
+    // Phase 2: Delete `checkout.ab-test` from spec -> flag automatically flips to extrinsic!
+    let raw_spec_retired = ComplexitySpec {
+        requirements: vec![Requirement {
+            id: "checkout.core".to_string(),
+            summary: "Run checkout flow".to_string(),
+            protects: vec![],
+            volatility: None,
+            flag: None,
+            verify: None,
+        }],
+        ..Default::default()
+    };
+    let spec_retired = resolve_spec(root, &raw_spec_retired).unwrap();
+    let report_retired = engine::analyze(&ir, &spec_retired, &map, &policy);
     assert_eq!(report_retired.findings.len(), 1);
-    assert_eq!(report_retired.findings[0].kind, FindingKind::RetiredFeatureFlag);
+    assert_eq!(
+        report_retired.findings[0].kind,
+        FindingKind::RetiredFeatureFlag
+    );
     assert!(!report_retired.passes_policy);
     assert_eq!(report_retired.actionable_savings, 3);
     assert_eq!(report_retired.accepted_savings, 0);
@@ -272,7 +304,7 @@ def run():
         owner: None,
         expires: None,
     });
-    let report_waived = engine::analyze(&ir, &spec, &policy);
+    let report_waived = engine::analyze(&ir, &spec_retired, &map, &policy);
     assert!(report_waived.passes_policy);
     assert_eq!(report_waived.accepted_savings, 3);
     assert_eq!(report_waived.actionable_savings, 0);
@@ -283,11 +315,191 @@ def run():
 }
 
 #[test]
+fn composable_pack_import_and_retirement_detects_orphaned_spec_excess() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("src/index.ts"),
+        r#"
+import { logAudit } from "./audit";
+import { isolateTenant } from "./tenant";
+export function main() {
+    logAudit("ok");
+    isolateTenant("t1");
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/audit.ts"),
+        "export function logAudit(msg: string) { if (msg) { console.log(msg); } }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/tenant.ts"),
+        "export function isolateTenant(t: string) { if (t) { console.log(t); } }\n",
+    )
+    .unwrap();
+
+    let map = ComplexityMap {
+        entry_points: vec!["src/index.ts".to_string()],
+        mappings: vec![
+            TraceMapping {
+                target: "src/audit.ts".to_string(),
+                satisfies: vec!["soc2.audit-trail".to_string()],
+            },
+            TraceMapping {
+                target: "src/tenant.ts".to_string(),
+                satisfies: vec!["multi-tenant.isolation".to_string()],
+            },
+        ],
+    };
+    let policy = ComplexityPolicy::default();
+
+    // Both reusable packs imported -> everything is justified and passes!
+    let spec_saas = resolve_spec(
+        root,
+        &ComplexitySpec {
+            imports: vec!["std/soc2@1.0".to_string(), "std/multi-tenant@1.0".to_string()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ir_saas = extract_repo(root, &spec_saas, &map).unwrap();
+    let rep_saas = engine::analyze(&ir_saas, &spec_saas, &map, &policy);
+    assert!(rep_saas.passes_policy, "expected PASS with both packs: {rep_saas:#?}");
+
+    // Drop `std/multi-tenant` from spec (downgrade to single-tenant) -> `src/tenant.ts` flips to OrphanedRequirement!
+    let spec_single = resolve_spec(
+        root,
+        &ComplexitySpec {
+            imports: vec!["std/soc2@1.0".to_string()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ir_single = extract_repo(root, &spec_single, &map).unwrap();
+    let rep_single = engine::analyze(&ir_single, &spec_single, &map, &policy);
+    assert!(
+        rep_single
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::OrphanedRequirement && f.node_id == "src/tenant.ts"),
+        "expected src/tenant.ts to flip to OrphanedRequirement: {rep_single:#?}"
+    );
+    assert!(
+        !rep_single
+            .findings
+            .iter()
+            .any(|f| f.node_id == "src/audit.ts"),
+        "src/audit.ts should remain justified by std/soc2"
+    );
+}
+
+#[test]
+fn god_file_dead_helper_and_god_function_cyclomatic_caught_despite_mapping() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("src/index.ts"),
+        r#"
+import { searchBooks } from "./service";
+export function main() { return searchBooks(1); }
+"#,
+    )
+    .unwrap();
+
+    // A "God file" mapped to `catalog.search` containing:
+    // 1. A bloated God function (`searchBooks`) with cyclomatic complexity 8 (> max_cyclomatic=5)
+    // 2. A live private helper (`liveHelper`) used by `searchBooks` (must NOT be flagged!)
+    // 3. A dead private helper (`deadHelper`) never referenced anywhere (MUST be flagged!)
+    fs::write(
+        root.join("src/service.ts"),
+        r#"
+function liveHelper(x: number): number {
+    return x + 1;
+}
+
+function deadHelper(x: number): number {
+    if (x > 0) { return x * 2; }
+    return 0;
+}
+
+export function searchBooks(x: number): number {
+    let acc = liveHelper(x);
+    if (x === 1) { acc += 1; }
+    if (x === 2) { acc += 2; }
+    if (x === 3) { acc += 3; }
+    if (x === 4) { acc += 4; }
+    if (x === 5) { acc += 5; }
+    if (x === 6) { acc += 6; }
+    if (x === 7) { acc += 7; }
+    return acc;
+}
+"#,
+    )
+    .unwrap();
+
+    let spec = resolve_spec(
+        root,
+        &ComplexitySpec {
+            requirements: vec![Requirement {
+                id: "catalog.search".to_string(),
+                summary: "Search catalog".to_string(),
+                protects: vec![],
+                volatility: None,
+                flag: None,
+                verify: None,
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let map = ComplexityMap {
+        entry_points: vec!["src/index.ts".to_string()],
+        mappings: vec![TraceMapping {
+            target: "src/service.ts::searchBooks".to_string(),
+            satisfies: vec!["catalog.search".to_string()],
+        }],
+    };
+    let policy = ComplexityPolicy {
+        max_cyclomatic: 5,
+        ..Default::default()
+    };
+
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::DeadSymbol && f.node_id == "src/service.ts::deadHelper"
+        }),
+        "expected deadHelper inside mapped file to be caught: {report:#?}"
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.node_id == "src/service.ts::liveHelper"),
+        "liveHelper is used and must NOT be flagged: {report:#?}"
+    );
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::HighCyclomatic && f.node_id == "src/service.ts::searchBooks"
+        }),
+        "expected God function searchBooks to be flagged for HighCyclomatic: {report:#?}"
+    );
+}
+
+#[test]
 fn diff_detects_complexity_shifting_from_code_to_ops() {
     let base = TempDir::new().unwrap();
     let head = TempDir::new().unwrap();
 
-    // Base: more code, zero ops config
     fs::write(
         base.path().join("main.py"),
         r#"
@@ -303,18 +515,25 @@ def main(x):
     )
     .unwrap();
 
-    // Head: slightly less code, but added Dockerfile + Terraform (complexity shifted to Ops!)
     fs::write(head.path().join("main.py"), "def main(x):\n    return x\n").unwrap();
     fs::write(head.path().join("Dockerfile"), "FROM python:3.12\n").unwrap();
-    fs::write(head.path().join("infra.tf"), "resource \"aws_s3_bucket\" \"b\" {}\n").unwrap();
+    fs::write(
+        head.path().join("infra.tf"),
+        "resource \"aws_s3_bucket\" \"b\" {}\n",
+    )
+    .unwrap();
 
-    let spec = ComplexitySpec::default();
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
     let policy = ComplexityPolicy::default();
-    let base_ir = extract_repo(base.path(), &spec).unwrap();
-    let head_ir = extract_repo(head.path(), &spec).unwrap();
+    let base_ir = extract_repo(base.path(), &spec, &map).unwrap();
+    let head_ir = extract_repo(head.path(), &spec, &map).unwrap();
 
-    let diff = engine::diff_irs(&base_ir, &head_ir, &spec, &spec, &policy);
-    assert_eq!(diff.pareto_verdict, ParetoDiffVerdict::ComplexityShiftingTradeoff);
+    let diff = engine::diff_irs(&base_ir, &head_ir, &spec, &spec, &map, &map, &policy);
+    assert_eq!(
+        diff.pareto_verdict,
+        ParetoDiffVerdict::ComplexityShiftingTradeoff
+    );
     assert!(diff.head_axes.code < diff.base_axes.code);
     assert!(diff.head_axes.ops > diff.base_axes.ops);
 }
@@ -351,8 +570,7 @@ fn mcp_server_handles_initialize_list_and_analyze() {
 }
 
 #[test]
-fn cyclic_leaky_ports_do_not_blow_up_volatility() {
-    use code_complexity_analyzer::ir::{BoundaryMode, ComplexityIr, Confidence, IrNode, Language, NodeRole};
+fn cyclic_leaky_schemas_do_not_blow_up_volatility_and_flag_scc() {
     let ir = ComplexityIr {
         schema_version: "1.0.0".to_string(),
         root: "/tmp/cycle".to_string(),
@@ -373,6 +591,8 @@ fn cyclic_leaky_ports_do_not_blow_up_volatility() {
                 deps: vec!["b.ts".to_string()],
                 protected_aspects: vec![],
                 flag_refs: vec![],
+                symbols: vec![],
+                top_level_refs: vec![],
             },
             IrNode {
                 id: "b.ts".to_string(),
@@ -386,17 +606,22 @@ fn cyclic_leaky_ports_do_not_blow_up_volatility() {
                 deps: vec!["a.ts".to_string()],
                 protected_aspects: vec![],
                 flag_refs: vec![],
+                symbols: vec![],
+                top_level_refs: vec![],
             },
         ],
     };
 
     let vol = engine::propagated_volatility(&ir);
-    // Each node in the 2-cycle is counted exactly once: 10 + 7 = 17 (no exponential blowup).
     assert_eq!(vol.get("a.ts"), Some(&17));
     assert_eq!(vol.get("b.ts"), Some(&17));
 
-    // And the co-changing 2-cycle is surfaced as `CyclicCoupling`!
-    let report = engine::analyze(&ir, &ComplexitySpec::default(), &ComplexityPolicy::default());
+    let report = engine::analyze(
+        &ir,
+        &ResolvedSpec::default(),
+        &ComplexityMap::default(),
+        &ComplexityPolicy::default(),
+    );
     assert!(
         report
             .findings
@@ -417,7 +642,6 @@ fn typescript_type_only_schema_is_not_flagged_as_shallow_port() {
         "export type RequestId = string;\n",
     )
     .unwrap();
-    // Pure type schema module using `import type` (NOT a forwarding runtime wrapper!)
     fs::write(
         root.join("src/hooks.ts"),
         r#"
@@ -437,10 +661,11 @@ export function init(h: Hooks) {
     )
     .unwrap();
 
-    let spec = ComplexitySpec::default();
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
     let policy = ComplexityPolicy::default();
-    let ir = extract_repo(root, &spec).unwrap();
-    let report = engine::analyze(&ir, &spec, &policy);
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
 
     assert!(
         !report
@@ -459,7 +684,11 @@ fn open_world_python_library_protects_public_submodules_and_catches_dead_private
     let root = dir.path();
     fs::create_dir_all(root.join("src/mylib")).unwrap();
 
-    fs::write(root.join("pyproject.toml"), "[project]\nname = \"mylib\"\n").unwrap();
+    fs::write(
+        root.join("pyproject.toml"),
+        "[project]\nname = \"mylib\"\n",
+    )
+    .unwrap();
     fs::write(
         root.join("src/mylib/__init__.py"),
         "from .core import run\n",
@@ -470,25 +699,24 @@ fn open_world_python_library_protects_public_submodules_and_catches_dead_private
         "def run(x):\n    if x:\n        return x\n    return 0\n",
     )
     .unwrap();
-    // Public library submodule (not imported by __init__.py, but part of public API!)
     fs::write(
         root.join("src/mylib/testing.py"),
         "def fake_runner():\n    return 1\n",
     )
     .unwrap();
-    // Dead PRIVATE submodule (underscore-prefixed, unreachable from any public module!)
     fs::write(
         root.join("src/mylib/_dead_compat.py"),
         "def old_py2_shim(x):\n    if x:\n        return x\n    return None\n",
     )
     .unwrap();
 
-    let spec = ComplexitySpec::default();
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
     let policy = ComplexityPolicy::default();
-    let ir = extract_repo(root, &spec).unwrap();
-    assert_eq!(ir.boundary_mode, code_complexity_analyzer::ir::BoundaryMode::OpenWorld);
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    assert_eq!(ir.boundary_mode, BoundaryMode::OpenWorld);
 
-    let report = engine::analyze(&ir, &spec, &policy);
+    let report = engine::analyze(&ir, &spec, &map, &policy);
     assert!(
         !report
             .findings
@@ -505,4 +733,85 @@ fn open_world_python_library_protects_public_submodules_and_catches_dead_private
     );
 }
 
+#[test]
+fn dual_cognitive_and_cyclomatic_caps_block_both_spaghetti_and_flat_switch_gaming() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    // 1. Clean 6-arm flat match -> cognitive=1, cyclomatic=7 -> PASSES (max_cognitive=6, max_cyclomatic=10)
+    // 2. Deeply nested 4-level spaghetti -> cyclomatic=5 (under 10!) BUT cognitive=1+2+3+4=10 (>6) -> HighCognitive!
+    // 3. Giant 12-arm flat match -> cognitive=1 (under 6!) BUT cyclomatic=13 (>10) -> HighCyclomatic!
+    fs::write(
+        root.join("src/main.rs"),
+        r#"
+pub fn clean_dispatch(k: u32) -> u32 {
+    match k {
+        1 => 10,
+        2 => 20,
+        3 => 30,
+        4 => 40,
+        5 => 50,
+        _ => 0,
+    }
+}
+
+pub fn nested_spaghetti(a: bool, b: bool, c: bool, d: bool) -> u32 {
+    if a {
+        if b {
+            if c {
+                if d {
+                    return 1;
+                }
+            }
+        }
+    }
+    0
+}
+
+pub fn giant_flat_match(k: u32) -> u32 {
+    match k {
+        1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 5, 6 => 6,
+        7 => 7, 8 => 8, 9 => 9, 10 => 10, 11 => 11, _ => 0,
+    }
+}
+
+fn main() {
+    let _ = clean_dispatch(1) + nested_spaghetti(true, true, true, true) + giant_flat_match(1);
+}
+"#,
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy {
+        max_cognitive: 6,
+        max_cyclomatic: 10,
+        ..Default::default()
+    };
+
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.node_id == "src/main.rs::clean_dispatch"),
+        "clean 6-arm flat match must NOT be flagged: {report:#?}"
+    );
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::HighCognitive && f.node_id == "src/main.rs::nested_spaghetti"
+        }),
+        "nested spaghetti must be caught by HighCognitive: {report:#?}"
+    );
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::HighCyclomatic && f.node_id == "src/main.rs::giant_flat_match"
+        }),
+        "giant flat match must be caught by HighCyclomatic ceiling: {report:#?}"
+    );
+}
 

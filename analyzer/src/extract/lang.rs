@@ -1,6 +1,6 @@
-use crate::ir::{FlagRef, Language, NodeRole, ProtectedAspect};
+use crate::ir::{FlagRef, IrSymbol, Language, NodeRole, ProtectedAspect};
 use anyhow::{Context, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Node, Parser};
 
 #[derive(Debug, Clone)]
@@ -13,6 +13,8 @@ pub struct ExtractedModule {
     pub flag_refs: Vec<FlagRef>,
     pub protected_aspects: Vec<ProtectedAspect>,
     pub is_entrypoint_hint: bool,
+    pub symbols: Vec<IrSymbol>,
+    pub top_level_refs: Vec<String>,
 }
 
 pub fn detect_language(path: &str) -> Option<Language> {
@@ -65,6 +67,9 @@ pub fn parse_module(path: &str, source: &str) -> Result<Option<ExtractedModule>>
     let mut stats = WalkStats::default();
     walk_node(tree.root_node(), source.as_bytes(), lang, &mut stats);
 
+    // Extract symbol-level cyclomatic complexity and intra-file symbol references.
+    let (symbols, top_level_refs) = extract_symbols(path, tree.root_node(), source.as_bytes(), lang);
+
     // Classify architectural role:
     // * `Port`: behavioral interface/trait/Protocol or pure forwarding wrapper (inlineable).
     // * `Schema`: pure domain data/type definitions with no runtime forwarding (NOT inlineable).
@@ -101,6 +106,8 @@ pub fn parse_module(path: &str, source: &str) -> Result<Option<ExtractedModule>>
         flag_refs: stats.flag_refs,
         protected_aspects: stats.protected_aspects.into_iter().collect(),
         is_entrypoint_hint: stats.has_main_fn,
+        symbols,
+        top_level_refs,
     }))
 }
 
@@ -474,4 +481,341 @@ fn extract_first_quoted_literal(s: &str) -> Option<String> {
         }
     }
     None
+}
+
+/* ---------- Symbol-Level Extraction (Cyclomatic Complexity + Intra-File Graph) ---------- */
+
+fn is_decision_node(kind: &str) -> bool {
+    matches!(
+        kind,
+        "if_statement"
+            | "if_expression"
+            | "for_statement"
+            | "for_in_statement"
+            | "for_expression"
+            | "while_statement"
+            | "while_expression"
+            | "loop_expression"
+            | "switch_case"
+            | "match_arm"
+            | "case_clause"
+            | "catch_clause"
+            | "except_clause"
+            | "ternary_expression"
+            | "conditional_expression"
+    )
+}
+
+fn count_decisions(node: Node<'_>) -> u64 {
+    let mut total = if is_decision_node(node.kind()) { 1 } else { 0 };
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        total += count_decisions(child);
+    }
+    total
+}
+
+/// Nesting-weighted cognitive complexity:
+/// * Control-flow structures (`if`, loops, `catch`/`except`, ternaries, and `match`/`switch`
+///   as a single dispatch unit) add `1 + nesting` and increment nesting for their bodies.
+/// * `else if` / `elif` chains add `+1` without compounding nesting depth.
+fn count_cognitive(node: Node<'_>, nesting: u64) -> u64 {
+    let kind = node.kind();
+    let (added, next_nesting) = match kind {
+        "elif_clause" => (1, nesting + 1),
+        "if_statement" | "if_expression" => {
+            // Avoid double-nesting `else if` chains (parent is `else_clause`).
+            let is_else_if = node
+                .parent()
+                .is_some_and(|p| p.kind() == "else_clause");
+            if is_else_if {
+                (1, nesting)
+            } else {
+                (1 + nesting, nesting + 1)
+            }
+        }
+        "for_statement"
+        | "for_in_statement"
+        | "for_expression"
+        | "while_statement"
+        | "while_expression"
+        | "loop_expression"
+        | "catch_clause"
+        | "except_clause"
+        | "ternary_expression"
+        | "conditional_expression"
+        | "switch_statement"
+        | "match_expression"
+        | "match_statement" => (1 + nesting, nesting + 1),
+        _ => (0, nesting),
+    };
+
+    let mut total = added;
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        total += count_cognitive(child, next_nesting);
+    }
+    total
+}
+
+fn collect_identifiers(node: Node<'_>, src: &[u8], out: &mut BTreeSet<String>) {
+    if matches!(node.kind(), "identifier" | "property_identifier" | "field_identifier") {
+        let t = node_text(node, src);
+        if !t.is_empty() {
+            out.insert(t.to_string());
+        }
+    } else if node.kind() == "attribute_item" {
+        // Recognize Rust attribute function references like `#[serde(default = "default_code_weight")]`.
+        if let Some(lit) = extract_first_quoted_literal(node_text(node, src)) {
+            if !lit.is_empty() {
+                out.insert(lit);
+            }
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_identifiers(child, src, out);
+    }
+}
+
+struct RawSymbol {
+    name: String,
+    exported: bool,
+    cyclomatic: u64,
+    cognitive: u64,
+    identifiers: BTreeSet<String>,
+    byte_range: (usize, usize),
+}
+
+fn extract_symbols(
+    path: &str,
+    root: Node<'_>,
+    src: &[u8],
+    lang: Language,
+) -> (Vec<IrSymbol>, Vec<String>) {
+    let mut raw_syms: Vec<RawSymbol> = Vec::new();
+    collect_top_level_symbols(root, src, lang, false, &mut raw_syms);
+
+    // Deduplicate by symbol name (keeping max complexity if overloaded/duplicated).
+    let mut by_name: BTreeMap<String, RawSymbol> = BTreeMap::new();
+    for s in raw_syms {
+        by_name
+            .entry(s.name.clone())
+            .and_modify(|existing| {
+                existing.exported |= s.exported;
+                existing.cyclomatic = existing.cyclomatic.max(s.cyclomatic);
+                existing.cognitive = existing.cognitive.max(s.cognitive);
+                existing.identifiers.extend(s.identifiers.iter().cloned());
+            })
+            .or_insert(s);
+    }
+
+    let known_names: BTreeSet<String> = by_name.keys().cloned().collect();
+    let ranges: Vec<(usize, usize)> = by_name.values().map(|s| s.byte_range).collect();
+
+    // Collect identifiers referenced outside all top-level function bodies (e.g., module init,
+    // exports, dispatch tables, decorators) so callbacks/exports are never falsely marked dead.
+    let mut top_idents = BTreeSet::new();
+    collect_outside_ranges(root, src, &ranges, &mut top_idents);
+    let top_level_refs: Vec<String> = top_idents
+        .into_iter()
+        .filter(|id| known_names.contains(id))
+        .collect();
+
+    let symbols: Vec<IrSymbol> = by_name
+        .into_values()
+        .map(|s| {
+            let local_refs: Vec<String> = s
+                .identifiers
+                .into_iter()
+                .filter(|id| id != &s.name && known_names.contains(id))
+                .collect();
+            IrSymbol {
+                id: format!("{path}::{}", s.name),
+                name: s.name,
+                exported: s.exported,
+                cyclomatic: s.cyclomatic,
+                cognitive: s.cognitive,
+                local_refs,
+            }
+        })
+        .collect();
+
+    (symbols, top_level_refs)
+}
+
+fn collect_outside_ranges(
+    node: Node<'_>,
+    src: &[u8],
+    ranges: &[(usize, usize)],
+    out: &mut BTreeSet<String>,
+) {
+    let start = node.start_byte();
+    let end = node.end_byte();
+    if ranges.iter().any(|&(rs, re)| start >= rs && end <= re) {
+        return;
+    }
+    if matches!(node.kind(), "identifier" | "property_identifier" | "field_identifier") {
+        let t = node_text(node, src);
+        if !t.is_empty() {
+            out.insert(t.to_string());
+        }
+    } else if node.kind() == "attribute_item" {
+        // Recognize Rust attribute function references like `#[serde(default = "default_code_weight")]`.
+        if let Some(lit) = extract_first_quoted_literal(node_text(node, src)) {
+            if !lit.is_empty() {
+                out.insert(lit);
+            }
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_outside_ranges(child, src, ranges, out);
+    }
+}
+
+fn collect_top_level_symbols(
+    node: Node<'_>,
+    src: &[u8],
+    lang: Language,
+    parent_exported: bool,
+    out: &mut Vec<RawSymbol>,
+) {
+    match lang {
+        Language::Typescript => match node.kind() {
+            "export_statement" => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    collect_top_level_symbols(child, src, lang, true, out);
+                }
+            }
+            "function_declaration" => {
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    let name = node_text(name_node, src).to_string();
+                    let mut idents = BTreeSet::new();
+                    if let Some(body) = node.child_by_field_name("body") {
+                        collect_identifiers(body, src, &mut idents);
+                    }
+                    out.push(RawSymbol {
+                        name,
+                        exported: parent_exported,
+                        cyclomatic: 1 + count_decisions(node),
+                        cognitive: count_cognitive(node, 0),
+                        identifiers: idents,
+                        byte_range: (node.start_byte(), node.end_byte()),
+                    });
+                }
+            }
+            "lexical_declaration" | "variable_declaration" => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if child.kind() == "variable_declarator" {
+                        if let (Some(name_node), Some(val_node)) = (
+                            child.child_by_field_name("name"),
+                            child.child_by_field_name("value"),
+                        ) {
+                            if matches!(val_node.kind(), "arrow_function" | "function_expression") {
+                                let name = node_text(name_node, src).to_string();
+                                let mut idents = BTreeSet::new();
+                                collect_identifiers(val_node, src, &mut idents);
+                                out.push(RawSymbol {
+                                    name,
+                                    exported: parent_exported,
+                                    cyclomatic: 1 + count_decisions(val_node),
+                                    cognitive: count_cognitive(val_node, 0),
+                                    identifiers: idents,
+                                    byte_range: (child.start_byte(), child.end_byte()),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            "program" => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    collect_top_level_symbols(child, src, lang, false, out);
+                }
+            }
+            _ => {}
+        },
+        Language::Rust => match node.kind() {
+            "source_file" | "mod_item" | "declaration_list" => {
+                let mut cursor = node.walk();
+                let mut next_is_test = false;
+                for child in node.children(&mut cursor) {
+                    if child.kind() == "attribute_item" {
+                        let attr = node_text(child, src);
+                        if attr.contains("cfg(test)") || attr.contains("#[test]") || attr.contains("::test]") {
+                            next_is_test = true;
+                        }
+                        continue;
+                    }
+                    if next_is_test && matches!(child.kind(), "mod_item" | "function_item") {
+                        next_is_test = false;
+                        continue;
+                    }
+                    if !matches!(child.kind(), "line_comment" | "block_comment") {
+                        next_is_test = false;
+                    }
+                    collect_top_level_symbols(child, src, lang, false, out);
+                }
+            }
+            "function_item" => {
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    let name = node_text(name_node, src).to_string();
+                    let exported = has_rust_pub(node, src) || name == "main";
+                    let mut idents = BTreeSet::new();
+                    if let Some(body) = node.child_by_field_name("body") {
+                        collect_identifiers(body, src, &mut idents);
+                    }
+                    out.push(RawSymbol {
+                        name,
+                        exported,
+                        cyclomatic: 1 + count_decisions(node),
+                        cognitive: count_cognitive(node, 0),
+                        identifiers: idents,
+                        byte_range: (node.start_byte(), node.end_byte()),
+                    });
+                }
+            }
+            _ => {}
+        },
+        Language::Python => match node.kind() {
+            "module" => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    collect_top_level_symbols(child, src, lang, false, out);
+                }
+            }
+            "decorated_definition" => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if child.kind() == "function_definition" {
+                        collect_top_level_symbols(child, src, lang, true, out);
+                    }
+                }
+            }
+            "function_definition" => {
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    let name = node_text(name_node, src).to_string();
+                    let is_dunder = name.starts_with("__") && name.ends_with("__");
+                    let exported = parent_exported || !name.starts_with('_') || is_dunder;
+                    let mut idents = BTreeSet::new();
+                    if let Some(body) = node.child_by_field_name("body") {
+                        collect_identifiers(body, src, &mut idents);
+                    }
+                    out.push(RawSymbol {
+                        name,
+                        exported,
+                        cyclomatic: 1 + count_decisions(node),
+                        cognitive: count_cognitive(node, 0),
+                        identifiers: idents,
+                        byte_range: (node.start_byte(), node.end_byte()),
+                    });
+                }
+            }
+            _ => {}
+        },
+    }
 }

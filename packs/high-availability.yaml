@@ -1,0 +1,8 @@
+requirements:
+  - id: ha.failover
+    summary: "Automated failover across redundant instances without single point of failure"
+    protects: [fault_tolerance]
+  - id: ha.health-checks
+    summary: "Liveness and readiness probes for orchestrated recovery"
+  - id: ha.zero-downtime-deploy
+    summary: "Rolling or blue-green deployment topology without dropping active traffic"

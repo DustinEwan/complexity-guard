@@ -1,7 +1,10 @@
-use crate::config::{ComplexityPolicy, ComplexitySpec, FlagStatus};
+use crate::config::{
+    ComplexityMap, ComplexityPolicy, ComplexitySpec, Requirement, ResolvedSpec, TraceMapping,
+};
 use crate::ir::{
     AnalysisReport, BoundaryExplanation, BoundaryVerdict, CertifiedFinding, ComplexityIr,
-    DiffReport, FindingKind, IrNode, MultiAxisCost, NodeRole, ParetoDiffVerdict, SpecContext,
+    Confidence, DiffReport, FindingKind, IrNode, MultiAxisCost, NodeRole, ParetoDiffVerdict,
+    SpecContext,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -291,7 +294,8 @@ fn remove_node(ir: &ComplexityIr, node_id: &str) -> ComplexityIr {
 /// `accepted_savings + actionable_savings == total_certified_savings`.
 pub fn analyze(
     ir: &ComplexityIr,
-    spec: &ComplexitySpec,
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
     policy: &ComplexityPolicy,
 ) -> AnalysisReport {
     let initial_arch_cost = arch_cost(ir);
@@ -299,6 +303,7 @@ pub fn analyze(
     let initial_scalar = initial_axes.scalarize(&policy.axis_weights);
     let initial_reachable = reachable_nodes(ir);
     let accepted_ids = policy.accepted_ids();
+    let mapped_targets: HashSet<&str> = map.mappings.iter().map(|m| m.target.as_str()).collect();
 
     let mut working = ir.clone();
     let mut findings: Vec<CertifiedFinding> = Vec::new();
@@ -429,33 +434,169 @@ pub fn analyze(
         }
     }
 
-    // Step 4: Retired Feature-Flag Specialization (`Core.optimal_becomes_extrinsic_on_retirement`
-    // + `Boundary.specialization_savings_le_internalExtrinsic`).
+    // Step 4: Intra-File Dead Private Symbols (prevents God files from hiding unused helpers
+    // behind a single file mapping).
+    for node in &working.nodes {
+        if !node.protected_aspects.is_empty() || node.symbols.is_empty() {
+            continue;
+        }
+        let sym_map: HashMap<&str, &crate::ir::IrSymbol> = node
+            .symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s))
+            .collect();
+        let mut live: HashSet<&str> = HashSet::new();
+        let mut q: VecDeque<&str> = VecDeque::new();
+        for s in &node.symbols {
+            if s.exported || mapped_targets.contains(s.id.as_str()) {
+                if live.insert(s.name.as_str()) {
+                    q.push_back(s.name.as_str());
+                }
+            }
+        }
+        for top in &node.top_level_refs {
+            if sym_map.contains_key(top.as_str()) && live.insert(top.as_str()) {
+                q.push_back(top.as_str());
+            }
+        }
+        while let Some(cur) = q.pop_front() {
+            if let Some(sym) = sym_map.get(cur) {
+                for r in &sym.local_refs {
+                    if sym_map.contains_key(r.as_str()) && live.insert(r.as_str()) {
+                        q.push_back(r.as_str());
+                    }
+                }
+            }
+        }
+        for s in &node.symbols {
+            if !live.contains(s.name.as_str()) {
+                let fid = format!("dead-symbol:{}", s.id);
+                let is_accepted = accepted_ids.contains(fid.as_str());
+                findings.push(CertifiedFinding {
+                    id: fid,
+                    kind: FindingKind::DeadSymbol,
+                    node_id: s.id.clone(),
+                    savings: s.cyclomatic,
+                    confidence: ir.confidence,
+                    accepted: is_accepted,
+                    reason: format!(
+                        "Unexported helper '{}' inside '{}' is never referenced locally; removing saves {} complexity units.",
+                        s.name, node.id, s.cyclomatic
+                    ),
+                });
+            }
+        }
+    }
+
+    // Step 5: Dual God-Function Check (`policy.max_cognitive` + `policy.max_cyclomatic`).
+    // * `max_cognitive` (tighter cap) catches deeply nested spaghetti without penalizing clean
+    //   flat dispatch tables.
+    // * `max_cyclomatic` (higher ceiling) prevents flat-match/switch gaming.
+    for node in &working.nodes {
+        if !node.protected_aspects.is_empty() {
+            continue;
+        }
+        for s in &node.symbols {
+            if s.cognitive > policy.max_cognitive {
+                let excess = s.cognitive - policy.max_cognitive;
+                let fid = format!("cognitive:{}", s.id);
+                let is_accepted = accepted_ids.contains(fid.as_str());
+                findings.push(CertifiedFinding {
+                    id: fid,
+                    kind: FindingKind::HighCognitive,
+                    node_id: s.id.clone(),
+                    savings: excess,
+                    confidence: Confidence::HeuristicSyntax,
+                    accepted: is_accepted,
+                    reason: format!(
+                        "Symbol '{}' has cognitive complexity {} (exceeds policy max_cognitive={}); deeply nested logic candidate for decomposition.",
+                        s.id, s.cognitive, policy.max_cognitive
+                    ),
+                });
+            }
+            if s.cyclomatic > policy.max_cyclomatic {
+                let excess = s.cyclomatic - policy.max_cyclomatic;
+                let fid = format!("cyclomatic:{}", s.id);
+                let is_accepted = accepted_ids.contains(fid.as_str());
+                findings.push(CertifiedFinding {
+                    id: fid,
+                    kind: FindingKind::HighCyclomatic,
+                    node_id: s.id.clone(),
+                    savings: excess,
+                    confidence: Confidence::HeuristicSyntax,
+                    accepted: is_accepted,
+                    reason: format!(
+                        "Symbol '{}' has cyclomatic complexity {} (exceeds policy max_cyclomatic={}); flat-branch ceiling exceeded.",
+                        s.id, s.cyclomatic, policy.max_cyclomatic
+                    ),
+                });
+            }
+        }
+    }
+
+    // Step 6: Spec-Driven Retirement & Orphaned Mappings (`Core.optimal_becomes_extrinsic_on_retirement`).
+    // Only evaluated in Mode A (`spec.is_defined`) when an explicit `.complexity/spec.yaml` exists.
+    let active_spec_flags = spec.active_flags();
     let mut active_flags_set: BTreeSet<String> = BTreeSet::new();
     for node in &working.nodes {
         for flag in &node.flag_refs {
-            if let Some(flag_spec) = spec.feature_flags.get(&flag.name) {
-                match flag_spec.status {
-                    FlagStatus::ActiveAb => {
-                        active_flags_set.insert(flag.name.clone());
-                    }
-                    FlagStatus::Retired => {
-                        let fid = format!("retired-flag:{}:{}", flag.name, node.id);
-                        let is_accepted = accepted_ids.contains(fid.as_str());
-                        findings.push(CertifiedFinding {
-                            id: fid,
-                            kind: FindingKind::RetiredFeatureFlag,
-                            node_id: node.id.clone(),
-                            savings: flag.branch_cost,
-                            confidence: ir.confidence,
-                            accepted: is_accepted,
-                            reason: format!(
-                                "Feature flag '{}' is marked retired in spec.yaml; specializing removes {} units of extrinsic branching.",
-                                flag.name, flag.branch_cost
-                            ),
-                        });
-                    }
-                }
+            if !spec.is_defined || active_spec_flags.contains(&flag.name) {
+                active_flags_set.insert(flag.name.clone());
+            } else {
+                let fid = format!("retired-flag:{}:{}", flag.name, node.id);
+                let is_accepted = accepted_ids.contains(fid.as_str());
+                findings.push(CertifiedFinding {
+                    id: fid,
+                    kind: FindingKind::RetiredFeatureFlag,
+                    node_id: node.id.clone(),
+                    savings: flag.branch_cost,
+                    confidence: ir.confidence,
+                    accepted: is_accepted,
+                    reason: format!(
+                        "Feature flag '{}' has no active requirement in spec.yaml; specializing removes {} units of extrinsic branching.",
+                        flag.name, flag.branch_cost
+                    ),
+                });
+            }
+        }
+    }
+
+    if spec.is_defined {
+        let work_map: HashMap<&str, &IrNode> =
+            working.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        for mapping in &map.mappings {
+            let has_active_req = mapping
+                .satisfies
+                .iter()
+                .any(|req_id| spec.requirements.contains_key(req_id));
+            if !has_active_req && !mapping.satisfies.is_empty() {
+                // Estimate savings from symbol cyclomatic cost, module impl_cost, or infra weight (5).
+                let savings = if let Some((file_part, sym_name)) = mapping.target.split_once("::") {
+                    work_map
+                        .get(file_part)
+                        .and_then(|n| n.symbols.iter().find(|s| s.name == sym_name))
+                        .map(|s| s.cyclomatic)
+                        .unwrap_or(1)
+                } else if let Some(n) = work_map.get(mapping.target.as_str()) {
+                    n.impl_cost
+                } else {
+                    5
+                };
+                let fid = format!("orphaned-req:{}", mapping.target);
+                let is_accepted = accepted_ids.contains(fid.as_str());
+                findings.push(CertifiedFinding {
+                    id: fid,
+                    kind: FindingKind::OrphanedRequirement,
+                    node_id: mapping.target.clone(),
+                    savings,
+                    confidence: ir.confidence,
+                    accepted: is_accepted,
+                    reason: format!(
+                        "Target '{}' maps only to retired/missing requirement(s) [{}]; complexity flipped from intrinsic to extrinsic.",
+                        mapping.target,
+                        mapping.satisfies.join(", ")
+                    ),
+                });
             }
         }
     }
@@ -649,12 +790,14 @@ pub fn explain_boundary(ir: &ComplexityIr, node_id: &str) -> Option<BoundaryExpl
 pub fn diff_irs(
     base_ir: &ComplexityIr,
     head_ir: &ComplexityIr,
-    base_spec: &ComplexitySpec,
-    head_spec: &ComplexitySpec,
+    base_spec: &ResolvedSpec,
+    head_spec: &ResolvedSpec,
+    base_map: &ComplexityMap,
+    head_map: &ComplexityMap,
     policy: &ComplexityPolicy,
 ) -> DiffReport {
-    let base_report = analyze(base_ir, base_spec, policy);
-    let head_report = analyze(head_ir, head_spec, policy);
+    let base_report = analyze(base_ir, base_spec, base_map, policy);
+    let head_report = analyze(head_ir, head_spec, head_map, policy);
 
     let pareto_verdict = if head_report.axes == base_report.axes {
         ParetoDiffVerdict::NoChange
@@ -707,8 +850,8 @@ pub fn diff_irs(
     }
 }
 
-/// Direction B helper: extract structured spec context & draft `.complexity/spec.yaml`
-/// from a codebase without an existing spec.
+/// Direction B helper: extract structured spec context, a clean implementation-agnostic
+/// draft `.complexity/spec.yaml` (zero file paths!), and a companion `.complexity/map.yaml`.
 pub fn extract_spec_context(ir: &ComplexityIr) -> SpecContext {
     let mut detected_flags = BTreeSet::new();
     let mut detected_ports = Vec::new();
@@ -730,36 +873,50 @@ pub fn extract_spec_context(ir: &ComplexityIr) -> SpecContext {
         }
     }
 
-    let mut feature_flags = BTreeMap::new();
+    let mut requirements: Vec<Requirement> = Vec::new();
+    let mut mappings: Vec<TraceMapping> = Vec::new();
+
+    // Draft pure requirements for detected flags (delete a requirement to retire its flag!)
     for f in &detected_flags {
-        feature_flags.insert(
-            f.clone(),
-            crate::config::FeatureFlagSpec {
-                status: FlagStatus::ActiveAb,
-                active_value: None,
-                owner: None,
-                expires: None,
-            },
-        );
+        let req_id = format!("experiment.{f}");
+        requirements.push(Requirement {
+            id: req_id,
+            summary: format!("Support runtime toggling for feature flag '{f}'"),
+            protects: Vec::new(),
+            volatility: None,
+            flag: Some(f.clone()),
+            verify: None,
+        });
     }
 
-    let protected_paths = protected_candidates
-        .iter()
-        .map(|(p, aspects)| crate::config::ProtectedPathSpec {
-            path: p.clone(),
-            aspects: aspects.clone(),
-            reason: Some("Auto-detected non-functional invariant".to_string()),
-        })
-        .collect();
+    // Draft pure requirements for protected non-functional modules, mapped via map.yaml
+    for (idx, (path, aspects)) in protected_candidates.iter().enumerate() {
+        let req_id = format!("constraint.nonfunctional.{}", idx + 1);
+        requirements.push(Requirement {
+            id: req_id.clone(),
+            summary: format!("Non-functional invariant ({aspects:?})"),
+            protects: aspects.clone(),
+            volatility: None,
+            flag: None,
+            verify: None,
+        });
+        mappings.push(TraceMapping {
+            target: path.clone(),
+            satisfies: vec![req_id],
+        });
+    }
 
     let draft_spec = ComplexitySpec {
         boundary_mode: Some(ir.boundary_mode),
+        imports: Vec::new(),
+        requirements,
+    };
+    let draft_map = ComplexityMap {
         entry_points: ir.roots.clone(),
-        protected_paths,
-        feature_flags,
-        volatility_axes: BTreeMap::new(),
+        mappings,
     };
     let draft_spec_yaml = serde_yaml::to_string(&draft_spec).unwrap_or_default();
+    let draft_map_yaml = serde_yaml::to_string(&draft_map).unwrap_or_default();
 
     SpecContext {
         boundary_mode: ir.boundary_mode,
@@ -769,5 +926,6 @@ pub fn extract_spec_context(ir: &ComplexityIr) -> SpecContext {
         high_volatility_modules,
         protected_candidates,
         draft_spec_yaml,
+        draft_map_yaml,
     }
 }

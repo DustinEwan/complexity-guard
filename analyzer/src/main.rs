@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use code_complexity_analyzer::config::{
-    AcceptedWaiver, FeatureFlagSpec, FlagStatus, load_policy, load_spec, save_policy, save_spec,
+    AcceptedWaiver, load_map, load_policy, load_spec, resolve_spec, save_policy, save_spec,
 };
 use code_complexity_analyzer::engine;
 use code_complexity_analyzer::extract::extract_repo;
@@ -93,11 +93,9 @@ enum PolicyAction {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
-    /// Mark a feature flag as retired in .complexity/spec.yaml (flips it from intrinsic to extrinsic).
-    RetireFlag {
-        flag_name: String,
-        #[arg(long)]
-        value: bool,
+    /// Remove a requirement ID from .complexity/spec.yaml (flips bound code/flags from intrinsic to extrinsic).
+    RetireRequirement {
+        req_id: String,
         #[arg(default_value = ".")]
         path: PathBuf,
     },
@@ -113,14 +111,15 @@ fn main() -> Result<ExitCode> {
             emit_ir,
             check,
         } => {
-            let spec = load_spec(&path)?;
+            let spec = resolve_spec(&path, &load_spec(&path)?)?;
+            let map = load_map(&path)?;
             let policy = load_policy(&path)?;
-            let ir = extract_repo(&path, &spec)?;
+            let ir = extract_repo(&path, &spec, &map)?;
             if emit_ir {
                 println!("{}", serde_json::to_string_pretty(&ir)?);
                 return Ok(ExitCode::SUCCESS);
             }
-            let report = engine::analyze(&ir, &spec, &policy);
+            let report = engine::analyze(&ir, &spec, &map, &policy);
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -171,8 +170,9 @@ fn main() -> Result<ExitCode> {
             path,
             json,
         } => {
-            let spec = load_spec(&path)?;
-            let ir = extract_repo(&path, &spec)?;
+            let spec = resolve_spec(&path, &load_spec(&path)?)?;
+            let map = load_map(&path)?;
+            let ir = extract_repo(&path, &spec, &map)?;
             let Some(exp) = engine::explain_boundary(&ir, &node_id) else {
                 anyhow::bail!("node '{node_id}' not found in repository IR");
             };
@@ -195,21 +195,27 @@ fn main() -> Result<ExitCode> {
             }
         }
         Commands::ExtractSpec { path, write, json } => {
-            let spec = load_spec(&path)?;
-            let ir = extract_repo(&path, &spec)?;
+            let spec = resolve_spec(&path, &load_spec(&path)?)?;
+            let map = load_map(&path)?;
+            let ir = extract_repo(&path, &spec, &map)?;
             let ctx = engine::extract_spec_context(&ir);
             if write {
-                let target = path.join(".complexity").join("spec.yaml");
-                if let Some(p) = target.parent() {
-                    std::fs::create_dir_all(p)?;
-                }
-                std::fs::write(&target, &ctx.draft_spec_yaml)?;
-                eprintln!("Wrote draft spec to {}", target.display());
+                let dir = path.join(".complexity");
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(dir.join("spec.yaml"), &ctx.draft_spec_yaml)?;
+                std::fs::write(dir.join("map.yaml"), &ctx.draft_map_yaml)?;
+                eprintln!(
+                    "Wrote draft spec.yaml and map.yaml to {}",
+                    dir.display()
+                );
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&ctx)?);
             } else {
+                println!("# --- .complexity/spec.yaml ---");
                 print!("{}", ctx.draft_spec_yaml);
+                println!("# --- .complexity/map.yaml ---");
+                print!("{}", ctx.draft_map_yaml);
             }
         }
         Commands::Diff {
@@ -217,12 +223,16 @@ fn main() -> Result<ExitCode> {
             head_path,
             json,
         } => {
-            let base_spec = load_spec(&base_path)?;
-            let head_spec = load_spec(&head_path)?;
+            let base_spec = resolve_spec(&base_path, &load_spec(&base_path)?)?;
+            let head_spec = resolve_spec(&head_path, &load_spec(&head_path)?)?;
+            let base_map = load_map(&base_path)?;
+            let head_map = load_map(&head_path)?;
             let policy = load_policy(&head_path)?;
-            let base_ir = extract_repo(&base_path, &base_spec)?;
-            let head_ir = extract_repo(&head_path, &head_spec)?;
-            let diff = engine::diff_irs(&base_ir, &head_ir, &base_spec, &head_spec, &policy);
+            let base_ir = extract_repo(&base_path, &base_spec, &base_map)?;
+            let head_ir = extract_repo(&head_path, &head_spec, &head_map)?;
+            let diff = engine::diff_irs(
+                &base_ir, &head_ir, &base_spec, &head_spec, &base_map, &head_map, &policy,
+            );
             if json {
                 println!("{}", serde_json::to_string_pretty(&diff)?);
             } else {
@@ -262,10 +272,11 @@ fn main() -> Result<ExitCode> {
                 println!("Recorded waiver for '{finding_id}' in {}", saved.display());
             }
             PolicyAction::Ratchet { path } => {
-                let spec = load_spec(&path)?;
+                let spec = resolve_spec(&path, &load_spec(&path)?)?;
+                let map = load_map(&path)?;
                 let mut policy = load_policy(&path)?;
-                let ir = extract_repo(&path, &spec)?;
-                let report = engine::analyze(&ir, &spec, &policy);
+                let ir = extract_repo(&path, &spec, &map)?;
+                let report = engine::analyze(&ir, &spec, &map, &policy);
                 policy.allowance = 0;
                 for f in &report.findings {
                     if !f.accepted {
@@ -285,24 +296,16 @@ fn main() -> Result<ExitCode> {
                     saved.display()
                 );
             }
-            PolicyAction::RetireFlag {
-                flag_name,
-                value,
-                path,
-            } => {
+            PolicyAction::RetireRequirement { req_id, path } => {
                 let mut spec = load_spec(&path)?;
-                spec.feature_flags.insert(
-                    flag_name.clone(),
-                    FeatureFlagSpec {
-                        status: FlagStatus::Retired,
-                        active_value: Some(value),
-                        owner: None,
-                        expires: None,
-                    },
-                );
+                let before = spec.requirements.len();
+                spec.requirements.retain(|r| r.id != req_id);
+                if spec.requirements.len() == before {
+                    anyhow::bail!("requirement '{req_id}' not found in .complexity/spec.yaml");
+                }
                 let saved = save_spec(&path, &spec)?;
                 println!(
-                    "Marked feature flag '{flag_name}' as retired (value={value}) in {}",
+                    "Retired requirement '{req_id}' from {} (mapped artifacts now flip to extrinsic)",
                     saved.display()
                 );
             }

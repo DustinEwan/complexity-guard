@@ -1,0 +1,8 @@
+requirements:
+  - id: multi-tenant.isolation
+    summary: "Strict logical or physical data isolation between tenants"
+  - id: multi-tenant.quotas
+    summary: "Per-tenant rate limiting and resource quota enforcement"
+  - id: multi-tenant.routing
+    summary: "Tenant-scoped request routing and configuration resolution"
+    volatility: 5

@@ -1,7 +1,7 @@
 pub mod git;
 pub mod lang;
 
-use crate::config::ComplexitySpec;
+use crate::config::{ComplexityMap, ResolvedSpec};
 use crate::extract::git::GitSignals;
 use crate::extract::lang::{ExtractedModule, parse_module};
 use crate::ir::{
@@ -14,8 +14,12 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 /// Extract a language-agnostic `ComplexityIr` from `repo_root` using Tree-sitter + Git
-/// and applying optional overrides from `.complexity/spec.yaml`.
-pub fn extract_repo(repo_root: &Path, spec: &ComplexitySpec) -> Result<ComplexityIr> {
+/// and applying resolved requirements from `.complexity/spec.yaml` via `.complexity/map.yaml`.
+pub fn extract_repo(
+    repo_root: &Path,
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+) -> Result<ComplexityIr> {
     let canonical_root = repo_root
         .canonicalize()
         .unwrap_or_else(|_| repo_root.to_path_buf());
@@ -62,6 +66,24 @@ pub fn extract_repo(repo_root: &Path, spec: &ComplexitySpec) -> Result<Complexit
     let rust_crate_name = detect_rust_crate_name(&canonical_root);
     let git_signals = GitSignals::collect(&canonical_root, 200);
 
+    // Collect symbol names explicitly imported by sibling Python modules so package-internal
+    // `_helper` functions imported across files (e.g. `from .utils import _safecall`) are live.
+    let mut py_imported_syms: BTreeSet<String> = BTreeSet::new();
+    for m in extracted.values() {
+        if m.language == Language::Python {
+            for raw in &m.raw_imports {
+                if let Some((_, rhs)) = raw.split_once(" import ") {
+                    for part in rhs.split([',', '(', ')', '\n']) {
+                        let name = part.split(" as ").next().unwrap_or("").trim();
+                        if !name.is_empty() && name != "*" {
+                            py_imported_syms.insert(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut nodes: Vec<IrNode> = Vec::with_capacity(extracted.len());
     for (id, m) in &extracted {
         let deps = resolve_imports(
@@ -72,22 +94,33 @@ pub fn extract_repo(repo_root: &Path, spec: &ComplexitySpec) -> Result<Complexit
             rust_crate_name.as_deref(),
         );
 
-        // Combine git churn volatility with any spec-declared volatility axis.
         let mut volatility = git_signals.volatility_for(id);
-        for (prefix, axis) in &spec.volatility_axes {
-            if id == prefix || id.starts_with(prefix) {
-                volatility = volatility.max(axis.volatility);
+        let leaky = git_signals.is_leaky(id, &deps);
+
+        // Merge Tree-sitter protection hints with any active requirements mapped to this
+        // module (or any symbol `id::*` inside it) via `.complexity/map.yaml`.
+        let mut protected: BTreeSet<ProtectedAspect> =
+            m.protected_aspects.iter().copied().collect();
+        let sym_prefix = format!("{id}::");
+        for mapping in &map.mappings {
+            if mapping.target == *id || mapping.target.starts_with(&sym_prefix) {
+                for req_id in &mapping.satisfies {
+                    if let Some(req) = spec.requirements.get(req_id) {
+                        protected.extend(req.protects.iter().copied());
+                        if let Some(v) = req.volatility {
+                            volatility = volatility.max(v);
+                        }
+                    }
+                }
             }
         }
 
-        let leaky = git_signals.is_leaky(id, &deps);
-
-        // Merge tree-sitter protection hints with spec-declared `protected_paths`.
-        let mut protected: BTreeSet<ProtectedAspect> =
-            m.protected_aspects.iter().copied().collect();
-        for p in &spec.protected_paths {
-            if id == &p.path || id.starts_with(&p.path) {
-                protected.extend(p.aspects.iter().copied());
+        let mut top_level_refs = m.top_level_refs.clone();
+        if m.language == Language::Python {
+            for s in &m.symbols {
+                if py_imported_syms.contains(&s.name) {
+                    top_level_refs.push(s.name.clone());
+                }
             }
         }
 
@@ -103,11 +136,13 @@ pub fn extract_repo(repo_root: &Path, spec: &ComplexitySpec) -> Result<Complexit
             deps,
             protected_aspects: protected.into_iter().collect(),
             flag_refs: m.flag_refs.clone(),
+            symbols: m.symbols.clone(),
+            top_level_refs,
         });
     }
 
     let boundary_mode = infer_boundary_mode(&canonical_root, &extracted, spec);
-    let roots = infer_roots(&extracted, &nodes, spec, boundary_mode);
+    let roots = infer_roots(&extracted, &nodes, map, boundary_mode);
 
     Ok(ComplexityIr {
         schema_version: IR_SCHEMA_VERSION.to_string(),
@@ -150,7 +185,7 @@ fn ops_weight_for_path(rel: &str) -> u64 {
 fn infer_boundary_mode(
     repo_root: &Path,
     extracted: &BTreeMap<String, ExtractedModule>,
-    spec: &ComplexitySpec,
+    spec: &ResolvedSpec,
 ) -> BoundaryMode {
     if let Some(explicit) = spec.boundary_mode {
         return explicit;
@@ -195,14 +230,14 @@ fn infer_boundary_mode(
 fn infer_roots(
     extracted: &BTreeMap<String, ExtractedModule>,
     nodes: &[IrNode],
-    spec: &ComplexitySpec,
+    map: &ComplexityMap,
     boundary_mode: BoundaryMode,
 ) -> Vec<String> {
     let all_ids: BTreeSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
 
-    // 1. Explicit entry points from `.complexity/spec.yaml` always win.
-    if !spec.entry_points.is_empty() {
-        let mut roots: Vec<String> = spec
+    // 1. Explicit entry points from `.complexity/map.yaml` always win.
+    if !map.entry_points.is_empty() {
+        let mut roots: Vec<String> = map
             .entry_points
             .iter()
             .filter(|ep| all_ids.contains(ep.as_str()))

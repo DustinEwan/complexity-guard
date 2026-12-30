@@ -56,6 +56,21 @@
                 "branch_cost": { "type": "integer", "minimum": 1 }
               }
             }
+          },
+          "symbols": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "name", "exported", "cyclomatic", "cognitive"],
+              "properties": {
+                "id": { "type": "string" },
+                "name": { "type": "string" },
+                "exported": { "type": "boolean" },
+                "cyclomatic": { "type": "integer", "minimum": 1 },
+                "cognitive": { "type": "integer", "minimum": 0 },
+                "local_refs": { "type": "array", "items": { "type": "string" } }
+              }
+            }
           }
         }
       }

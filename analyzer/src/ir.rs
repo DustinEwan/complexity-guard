@@ -56,6 +56,23 @@ pub struct FlagRef {
     pub branch_cost: u64,
 }
 
+/// Symbol-level (function/method) metrics inside a module (`file::symbol`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrSymbol {
+    pub id: String,
+    pub name: String,
+    pub exported: bool,
+    /// McCabe cyclomatic complexity (`1 + decision points`).
+    pub cyclomatic: u64,
+    /// Nesting-weighted cognitive complexity (`+(1 + nesting)` per nested control structure;
+    /// flat `match`/`switch` charges `1 + nesting` once rather than per arm).
+    #[serde(default)]
+    pub cognitive: u64,
+    /// Other symbol names in the same file referenced from this symbol's body.
+    #[serde(default)]
+    pub local_refs: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrNode {
     pub id: String,
@@ -71,6 +88,11 @@ pub struct IrNode {
     pub protected_aspects: Vec<ProtectedAspect>,
     #[serde(default)]
     pub flag_refs: Vec<FlagRef>,
+    #[serde(default)]
+    pub symbols: Vec<IrSymbol>,
+    /// Symbol names referenced at top-level module scope (outside function bodies).
+    #[serde(default)]
+    pub top_level_refs: Vec<String>,
 }
 
 /// Language-agnostic IR mirroring `CodeGraph` and `ArchGraph` in `formal/CodeComplexity/`.
@@ -149,9 +171,13 @@ impl MultiAxisCost {
 #[serde(rename_all = "snake_case")]
 pub enum FindingKind {
     DeadModule,
+    DeadSymbol,
     ShallowPort,
     RetiredFeatureFlag,
     CyclicCoupling,
+    HighCognitive,
+    HighCyclomatic,
+    OrphanedRequirement,
 }
 
 /// A single step in a composable `ReductionChain` (`formal/CodeComplexity/Policy.lean`).
@@ -252,4 +278,5 @@ pub struct SpecContext {
     pub high_volatility_modules: Vec<(String, u64)>,
     pub protected_candidates: Vec<(String, Vec<ProtectedAspect>)>,
     pub draft_spec_yaml: String,
+    pub draft_map_yaml: String,
 }
