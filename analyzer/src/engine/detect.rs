@@ -23,28 +23,93 @@ pub(crate) fn detect_dead_modules(
         })
         .map(|n| n.id.clone())
         .collect();
+    if dead_candidates.is_empty() {
+        return;
+    }
 
+    let mut eff_vol = propagated_volatility(working);
+    let mut alive: HashSet<String> = working.nodes.iter().map(|n| n.id.clone()).collect();
+    let mut rev_deps: HashMap<String, Vec<String>> = HashMap::new();
+    for n in &working.nodes {
+        for dep in &n.deps {
+            rev_deps.entry(dep.clone()).or_default().push(n.id.clone());
+        }
+    }
+
+    let mut removed: HashSet<String> = HashSet::new();
     for dead_id in dead_candidates {
-        let before = arch_cost(working);
-        let after_ir = remove_node(working, &dead_id);
-        let after = arch_cost(&after_ir);
-        if after < before {
-            let savings = before - after;
+        let has_live_caller = rev_deps
+            .get(&dead_id)
+            .is_some_and(|cs| cs.iter().any(|c| c != &dead_id && alive.contains(c)));
+        let savings = if !has_live_caller {
+            exact_zero_indeg_removal_savings(working, &dead_id, &alive, &eff_vol)
+        } else {
+            flush_removed_nodes(working, &mut removed);
+            let before = arch_cost(working);
+            let after_ir = remove_node(working, &dead_id);
+            let after = arch_cost(&after_ir);
+            if after < before {
+                *working = after_ir;
+                eff_vol = propagated_volatility(working);
+            }
+            before.saturating_sub(after)
+        };
+        if savings > 0 {
             let fid = format!("dead:{dead_id}");
             findings.push(CertifiedFinding {
                 accepted: accepted_ids.contains(fid.as_str()),
                 id: fid,
                 kind: FindingKind::DeadModule,
-                node_id: dead_id,
+                node_id: dead_id.clone(),
                 savings,
                 confidence,
                 reason: format!(
                     "Unreachable from entry-point roots; pruning saves {savings} complexity units."
                 ),
             });
-            *working = after_ir;
+            alive.remove(&dead_id);
+            if !has_live_caller {
+                removed.insert(dead_id);
+            }
         }
     }
+    flush_removed_nodes(working, &mut removed);
+}
+
+fn flush_removed_nodes(working: &mut ComplexityIr, removed: &mut HashSet<String>) {
+    if removed.is_empty() {
+        return;
+    }
+    working.nodes.retain(|n| !removed.contains(&n.id));
+    for n in &mut working.nodes {
+        n.deps.retain(|d| !removed.contains(d));
+        n.type_only_deps.retain(|d| !removed.contains(d));
+    }
+    removed.clear();
+}
+
+fn exact_zero_indeg_removal_savings(
+    working: &ComplexityIr,
+    dead_id: &str,
+    alive: &HashSet<String>,
+    eff_vol: &HashMap<String, u64>,
+) -> u64 {
+    let Some(node) = working.nodes.iter().find(|n| n.id == dead_id) else {
+        return 0;
+    };
+    let node_map: HashMap<&str, &IrNode> =
+        working.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let outgoing: u64 = node
+        .deps
+        .iter()
+        .filter(|d| d.as_str() != dead_id && alive.contains(d.as_str()))
+        .filter_map(|d| node_map.get(d.as_str()))
+        .map(|t| {
+            t.surface
+                .saturating_add(eff_vol.get(&t.id).copied().unwrap_or(0))
+        })
+        .fold(0u64, |a, b| a.saturating_add(b));
+    node.impl_cost.saturating_add(outgoing)
 }
 
 pub(crate) fn detect_shallow_ports(

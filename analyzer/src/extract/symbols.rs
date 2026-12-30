@@ -27,7 +27,12 @@ pub(crate) fn count_cognitive(node: Node<'_>, nesting: u64) -> u64 {
     let (added, next_nesting) = match kind {
         "elif_clause" => (1, nesting + 1),
         "if_statement" | "if_expression" => {
-            let is_else_if = node.parent().is_some_and(|p| p.kind() == "else_clause");
+            let is_else_if = node.parent().is_some_and(|p| {
+                p.kind() == "else_clause"
+                    || (p.kind() == "if_statement"
+                        && p.child_by_field_name("alternative")
+                            .is_some_and(|alt| alt.id() == node.id()))
+            });
             if is_else_if {
                 (1, nesting)
             } else {
@@ -45,6 +50,9 @@ pub(crate) fn count_cognitive(node: Node<'_>, nesting: u64) -> u64 {
         | "ternary_expression"
         | "conditional_expression"
         | "switch_statement"
+        | "expression_switch_statement"
+        | "type_switch_statement"
+        | "select_statement"
         | "match_expression"
         | "match_statement" => (1 + nesting, nesting + 1),
         _ => (0, nesting),
@@ -66,6 +74,7 @@ pub(crate) fn collect_identifiers(node: Node<'_>, src: &[u8], out: &mut BTreeSet
             | "field_identifier"
             | "shorthand_property_identifier"
             | "jsx_identifier"
+            | "type_identifier"
     ) {
         let t = node_text(node, src);
         if !t.is_empty() {
@@ -139,6 +148,7 @@ fn collect_outside_ranges(
             | "field_identifier"
             | "shorthand_property_identifier"
             | "jsx_identifier"
+            | "type_identifier"
     ) {
         let t = node_text(node, src);
         if !t.is_empty() {

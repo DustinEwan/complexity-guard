@@ -2903,5 +2903,433 @@ export function deepNested(a: boolean, b: boolean, c: boolean, d: boolean, e: bo
     assert!(!report.passes_policy);
 }
 
+#[test]
+fn go_module_and_workspace_imports_same_package_siblings_and_dead_detection() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("cmd/app")).unwrap();
+    fs::create_dir_all(root.join("internal/auth")).unwrap();
+    fs::create_dir_all(root.join("internal/legacy")).unwrap();
+    fs::create_dir_all(root.join("pkg/initonly")).unwrap();
+    fs::create_dir_all(root.join("sdk")).unwrap();
+    fs::create_dir_all(root.join("internal/auth/testdata")).unwrap();
+
+    fs::write(root.join("go.mod"), "module example.com/demo\n\ngo 1.24\n").unwrap();
+    fs::write(
+        root.join("go.work"),
+        "go 1.24\n\nuse (\n\t.\n\t./sdk\n)\n",
+    )
+    .unwrap();
+    fs::write(root.join("sdk/go.mod"), "module example.com/demo/sdk\n\ngo 1.24\n").unwrap();
+
+    fs::write(
+        root.join("cmd/app/main.go"),
+        r#"package main
+
+import (
+	"example.com/demo/internal/auth"
+	"example.com/demo/sdk"
+	_ "example.com/demo/pkg/initonly"
+)
+
+func main() {
+	svc := auth.NewService()
+	_ = svc.Verify("tok")
+	_ = sdk.Version()
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("internal/auth/auth.go"),
+        r#"package auth
+
+type Service struct{}
+
+func NewService() *Service {
+	return &Service{}
+}
+
+func (s *Service) Verify(tok string) bool {
+	return normalizeToken(tok) != ""
+}
+
+func unusedLocal() int {
+	return 99
+}
+"#,
+    )
+    .unwrap();
+    // Same-package sibling file defining unexported helper called from auth.go (no import needed!)
+    fs::write(
+        root.join("internal/auth/helper.go"),
+        r#"package auth
+
+func normalizeToken(s string) string {
+	if s == "" {
+		return ""
+	}
+	return s
+}
+"#,
+    )
+    .unwrap();
+    // Blank-imported package with init() — must be reachable and init() must NOT be DeadSymbol
+    fs::write(
+        root.join("pkg/initonly/reg.go"),
+        r#"package initonly
+
+var registered bool
+
+func init() {
+	registered = true
+}
+"#,
+    )
+    .unwrap();
+    // Workspace sub-module
+    fs::write(
+        root.join("sdk/sdk.go"),
+        r#"package sdk
+
+func Version() string {
+	return "1.0.0"
+}
+"#,
+    )
+    .unwrap();
+    // Genuinely unreachable Go module
+    fs::write(
+        root.join("internal/legacy/dead.go"),
+        r#"package legacy
+
+func Obsolete() int {
+	return 42
+}
+"#,
+    )
+    .unwrap();
+    // Ignored files: *_test.go, testdata/, and //go:build ignore
+    fs::write(
+        root.join("internal/auth/auth_test.go"),
+        "package auth\nfunc TestVerify() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("internal/auth/testdata/fixture.go"),
+        "package fixture\nfunc Fixture() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("cmd/app/gen.go"),
+        "//go:build ignore\n\npackage main\nfunc main() {}\n",
+    )
+    .unwrap();
+
+    let raw_spec = ComplexitySpec {
+        requirements: vec![
+            Requirement {
+                id: "auth.verify".to_string(),
+                summary: "Verify auth tokens".to_string(),
+                protects: vec![],
+                volatility: None,
+                flag: None,
+                verify: None,
+            },
+            Requirement {
+                id: "sdk.version".to_string(),
+                summary: "Expose SDK version".to_string(),
+                protects: vec![],
+                volatility: None,
+                flag: None,
+                verify: None,
+            },
+        ],
+        ..Default::default()
+    };
+    let map = ComplexityMap {
+        entry_points: vec![],
+        extra_entry_points: vec![],
+        mappings: vec![
+            TraceMapping {
+                target: "cmd/app/main.go".to_string(),
+                satisfies: vec!["auth.verify".to_string()],
+            },
+            TraceMapping {
+                target: "sdk/sdk.go::Version".to_string(),
+                satisfies: vec!["sdk.version".to_string()],
+            },
+        ],
+        delegated: vec![],
+    };
+    let spec = resolve_spec(root, &raw_spec).unwrap();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+
+    assert_eq!(ir.boundary_mode, BoundaryMode::ClosedWorld);
+    assert_eq!(ir.roots, vec!["cmd/app/main.go"]);
+    // Ignored files must not appear in IR
+    assert!(!ir.nodes.iter().any(|n| n.id.ends_with("_test.go")));
+    assert!(!ir.nodes.iter().any(|n| n.id.contains("testdata/")));
+    assert!(!ir.nodes.iter().any(|n| n.id == "cmd/app/gen.go"));
+
+    // Dead Go module & dead unexported helper caught
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::DeadModule && f.node_id == "internal/legacy/dead.go"
+        }),
+        "expected DeadModule for internal/legacy/dead.go: {report:#?}"
+    );
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::DeadSymbol && f.node_id == "internal/auth/auth.go::unusedLocal"
+        }),
+        "expected DeadSymbol for unusedLocal: {report:#?}"
+    );
+
+    // Same-package sibling helper, workspace sdk, and blank-imported init() must NOT be dead
+    assert!(!report.findings.iter().any(|f| f.node_id.contains("helper.go")));
+    assert!(!report.findings.iter().any(|f| f.node_id.contains("initonly")));
+    assert!(!report.findings.iter().any(|f| f.node_id.contains("sdk/sdk.go")));
+
+    // Reverse trace on sibling helper traces upward through auth.go -> main.go -> auth.verify
+    let tr = engine::trace_target(&ir, &spec, &map, "internal/auth/helper.go::normalizeToken");
+    assert!(tr.exists && tr.reachable_from_roots);
+    assert!(
+        tr.requirements
+            .iter()
+            .any(|r| r.requirement_id == "auth.verify"),
+        "expected normalizeToken to trace to auth.verify: {tr:#?}"
+    );
+}
+
+#[test]
+fn go_else_if_switch_complexity_and_generic_method_receivers() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(root.join("go.mod"), "module example.com/cx\n\ngo 1.24\n").unwrap();
+    fs::write(
+        root.join("main.go"),
+        r#"package main
+
+type Box[T any] struct{ val T }
+
+func (b *Box[T]) FlatDispatch(k int) int {
+	switch k {
+	case 1:
+		return 1
+	case 2:
+		return 2
+	case 3:
+		return 3
+	case 4:
+		return 4
+	case 5:
+		return 5
+	default:
+		return 0
+	}
+}
+
+func ElseIfChain(x int) int {
+	if x == 1 {
+		return 1
+	} else if x == 2 {
+		return 2
+	} else if x == 3 {
+		return 3
+	} else if x == 4 {
+		return 4
+	}
+	return 0
+}
+
+func main() {
+	b := &Box[int]{val: 1}
+	_ = b.FlatDispatch(ElseIfChain(2))
+}
+"#,
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let main_node = ir.nodes.iter().find(|n| n.id == "main.go").unwrap();
+
+    let flat = main_node
+        .symbols
+        .iter()
+        .find(|s| s.name == "Box.FlatDispatch")
+        .expect("expected generic receiver method Box.FlatDispatch");
+    assert!(flat.exported);
+    assert_eq!(flat.cognitive, 1, "flat Go switch should have cognitive=1");
+    assert_eq!(flat.cyclomatic, 6, "5 cases + base 1 = cyclomatic 6");
+
+    let chain = main_node
+        .symbols
+        .iter()
+        .find(|s| s.name == "ElseIfChain")
+        .expect("expected ElseIfChain");
+    assert_eq!(
+        chain.cognitive, 4,
+        "4-branch else-if chain should have linear cognitive=4, not quadratic nesting"
+    );
+}
+
+#[test]
+fn go_open_world_library_protects_public_packages_and_flags_unused_internal() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("pkg")).unwrap();
+    fs::create_dir_all(root.join("internal/used")).unwrap();
+    fs::create_dir_all(root.join("internal/unused")).unwrap();
+
+    fs::write(root.join("go.mod"), "module example.com/lib\n\ngo 1.24\n").unwrap();
+    fs::write(
+        root.join("pkg/api.go"),
+        r#"package pkg
+
+import "example.com/lib/internal/used"
+
+func Run() string {
+	return used.Do()
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("internal/used/used.go"),
+        "package used\n\nfunc Do() string { return \"ok\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("internal/unused/unused.go"),
+        "package unused\n\nfunc Orphan() string { return \"nope\" }\n",
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+
+    assert_eq!(ir.boundary_mode, BoundaryMode::OpenWorld);
+    assert_eq!(ir.roots, vec!["pkg/api.go"]);
+    assert!(!report.findings.iter().any(|f| f.node_id == "internal/used/used.go"));
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::DeadModule && f.node_id == "internal/unused/unused.go"
+        }),
+        "expected DeadModule for internal/unused/unused.go: {report:#?}"
+    );
+}
+
+#[test]
+fn go_method_set_attachment_doc_file_and_interface_schema_vs_wrapper_port() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("cmd/app")).unwrap();
+    fs::create_dir_all(root.join("pkg/msg")).unwrap();
+    fs::create_dir_all(root.join("pkg/all")).unwrap();
+    fs::create_dir_all(root.join("pkg/driver")).unwrap();
+
+    fs::write(root.join("go.mod"), "module example.com/iface\n\ngo 1.24\n").unwrap();
+    fs::write(
+        root.join("cmd/app/main.go"),
+        r#"package main
+
+import (
+	_ "example.com/iface/pkg/all"
+	"example.com/iface/pkg/msg"
+)
+
+func main() {
+	m := msg.NewMessage("hi")
+	var _ msg.Formatter = m
+	_ = m.Text
+}
+"#,
+    )
+    .unwrap();
+    // Blank-import-only registration bridge (zero decls, has import) -> MUST stay live and link driver!
+    fs::write(
+        root.join("pkg/all/all.go"),
+        "package all\n\nimport _ \"example.com/iface/pkg/driver\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pkg/driver/driver.go"),
+        "package driver\n\nvar loaded bool\n\nfunc init() { loaded = true }\n",
+    )
+    .unwrap();
+    // Package doc-only file (zero declarations) -> skipped, never DeadModule
+    fs::write(root.join("pkg/msg/doc.go"), "// Package msg defines messages.\npackage msg\n")
+        .unwrap();
+    // Pure interface + struct contract -> Schema (NOT inlineable ShallowPort!)
+    fs::write(
+        root.join("pkg/msg/types.go"),
+        r#"package msg
+
+type Formatter interface {
+	String() string
+}
+
+type Message struct {
+	Text string
+}
+
+func NewMessage(t string) Message {
+	return Message{Text: t}
+}
+"#,
+    )
+    .unwrap();
+    // Sibling file attaching exported String() method to Message -> live via method-set attachment!
+    fs::write(
+        root.join("pkg/msg/format.go"),
+        r#"package msg
+
+func (m Message) String() string {
+	return m.Text
+}
+"#,
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+
+    assert!(!ir.nodes.iter().any(|n| n.id == "pkg/msg/doc.go"));
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.node_id == "pkg/driver/driver.go" || f.node_id == "pkg/all/all.go"),
+        "blank-import-only registration bridge must keep driver live: {report:#?}"
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.node_id == "pkg/msg/format.go"),
+        "method-set sibling pkg/msg/format.go must stay live: {report:#?}"
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::ShallowPort),
+        "pure Go interface/types file must not be flagged as ShallowPort: {report:#?}"
+    );
+}
+
+
+
 
 

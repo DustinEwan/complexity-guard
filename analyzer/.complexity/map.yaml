@@ -31,6 +31,12 @@ mappings:
     satisfies: [cx.extract-ir.rust]
   - target: src/extract/python.rs
     satisfies: [cx.extract-ir.python]
+  - target: src/extract/go/mod.rs
+    satisfies: [cx.extract-ir.go]
+  - target: src/extract/go/project.rs
+    satisfies: [cx.extract-ir.go]
+  - target: src/extract/go/resolve.rs
+    satisfies: [cx.extract-ir.go]
   - target: src/extract/git.rs
     satisfies: [cx.extract-ir.git]
 

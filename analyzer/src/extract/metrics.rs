@@ -19,6 +19,15 @@ pub struct ExtractedModule {
     pub symbols: Vec<IrSymbol>,
     pub top_level_refs: Vec<String>,
     pub top_level_external_refs: Vec<String>,
+    /// Optional package identifier for directory-scoped package languages (e.g. Go `package foo`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
+    /// Top-level declared identifiers (functions, methods, types, vars, consts) for package-level resolution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_idents: Vec<String>,
+    /// True when the module defines a package initializer executed on import (e.g. Go `func init()`).
+    #[serde(default)]
+    pub has_init_fn: bool,
 }
 
 #[derive(Default)]
@@ -36,6 +45,9 @@ pub(crate) struct WalkStats {
     pub flag_refs: Vec<FlagRef>,
     pub protected_aspects: BTreeSet<ProtectedAspect>,
     pub has_main_fn: bool,
+    pub package_name: Option<String>,
+    pub declared_idents: BTreeSet<String>,
+    pub has_init_fn: bool,
 }
 
 pub fn detect_language(path: &str) -> Option<Language> {
@@ -46,6 +58,8 @@ pub fn detect_language(path: &str) -> Option<Language> {
         Some(Language::Rust)
     } else if lower.ends_with(".py") {
         Some(Language::Python)
+    } else if lower.ends_with(".go") {
+        Some(Language::Go)
     } else {
         None
     }
@@ -171,6 +185,9 @@ pub(crate) fn is_decision_node(kind: &str) -> bool {
             | "switch_case"
             | "match_arm"
             | "case_clause"
+            | "expression_case"
+            | "type_case"
+            | "communication_case"
             | "catch_clause"
             | "except_clause"
             | "ternary_expression"
@@ -191,7 +208,7 @@ pub(crate) fn finalize_module(
     {
         NodeRole::Port
     } else if stats.port_decls > 0 && stats.concrete_bodies == 0 && stats.branch_points == 0 {
-        if lang == Language::Typescript && !stats.has_value_imports {
+        if (lang == Language::Typescript && !stats.has_value_imports) || lang == Language::Go {
             NodeRole::Schema
         } else {
             NodeRole::Port
@@ -221,6 +238,9 @@ pub(crate) fn finalize_module(
         symbols,
         top_level_refs,
         top_level_external_refs,
+        package_name: stats.package_name,
+        declared_idents: stats.declared_idents.into_iter().collect(),
+        has_init_fn: stats.has_init_fn,
     }
 }
 

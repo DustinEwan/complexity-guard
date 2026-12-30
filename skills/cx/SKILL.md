@@ -1,6 +1,6 @@
 ---
 name: cx
-description: Analyze, trace, and gate unnecessary code complexity using ComplexityGuard (cx CLI and MCP server). Use when bootstrapping or maintaining .complexity/{spec,map,policy}.yaml, querying which requirements a symbol or file serves, diagnosing dead code, retired feature flags, unnecessary wrappers, dependency cycles, mixed-responsibility files/folders/requirements, or running complexity policy checks in TypeScript, Rust, or Python repositories.
+description: Analyze, trace, and gate unnecessary code complexity using ComplexityGuard (cx CLI and MCP server). Use when bootstrapping or maintaining .complexity/{spec,map,policy}.yaml, querying which requirements a symbol or file serves, diagnosing dead code, retired feature flags, unnecessary wrappers, dependency cycles, mixed-responsibility files/folders/requirements, or running complexity policy checks in TypeScript, Rust, Python, or Go repositories.
 ---
 
 # ComplexityGuard (`cx`)
@@ -37,7 +37,7 @@ Prefer MCP tools when connected to `cx mcp`; fall back to CLI commands in a shel
 | Run optional Lean verifier | `verify_with_lean` (`path`, `verifier_bin`) | `cx verify-lean [path]` |
 | Install pre-commit Git hook | *(CLI)* | `cx hooks install [path] [--subdir <dir>]` |
 
-`cx` supports **TypeScript/TSX**, **Rust**, and **Python** and caches parsed graphs in `.complexity/cache.cx`.
+`cx` supports **TypeScript/TSX**, **Rust**, **Python**, and **Go** and caches parsed graphs in `.complexity/cache.cx`.
 
 ---
 

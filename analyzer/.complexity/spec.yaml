@@ -9,6 +9,8 @@ requirements:
     summary: "Parse Rust modules/impls, mod declarations, grouped use trees, and descendant visibility"
   - id: cx.extract-ir.python
     summary: "Parse Python modules/classes/TYPE_CHECKING guards and package imports"
+  - id: cx.extract-ir.go
+    summary: "Parse Go modules/methods/interfaces, go.mod/go.work workspaces, and same-package resolution"
   - id: cx.extract-ir.git
     summary: "Collect Git churn and co-change volatility signals"
 

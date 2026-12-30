@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const CACHE_FILE: &str = "cache.cx";
-const CACHE_MAGIC: &[u8; 5] = b"CXGH\x01";
+const CACHE_MAGIC: &[u8; 5] = b"CXGH\x02";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedFile {

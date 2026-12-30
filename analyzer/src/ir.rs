@@ -9,6 +9,7 @@ pub enum Language {
     Typescript,
     Rust,
     Python,
+    Go,
 }
 
 /// Architectural role of a module:

@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 
 /// Weighted dependency graph mirroring `PartitionGraph` in `formal/CodeComplexity/Models/Cohesion.lean`.
 ///
@@ -138,56 +139,70 @@ impl PartitionGraph {
 
     fn agglomerative_merge(&self, reaches: &[Vec<bool>]) -> Vec<usize> {
         let n = self.ids.len();
-        let mut active: Vec<usize> = (0..n).collect();
-        let mut part: Vec<usize> = (0..n).collect();
-        let mut coloc_between = self.build_undirected_coloc_table(reaches);
-        let mut cut_between = self.build_undirected_cut_table();
+        let mut coloc = self.build_coloc_matrix(reaches);
+        let mut cut = self.build_cut_matrix();
         let cer = self.boundary_ceremony as u128;
 
+        let mut is_active = vec![true; n];
+        let mut active: Vec<usize> = (0..n).collect();
+        let mut version = vec![0u32; n];
+        let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+        let mut heap = init_merge_heap(n, &coloc, &cut, cer);
+
         while active.len() > 1 {
-            let Some((best_a, best_b)) =
-                find_best_merge(&active, &coloc_between, &cut_between, cer)
-            else {
+            let Some((keep, drop)) = pop_best_merge(&mut heap, &is_active, &version) else {
                 break;
             };
-            merge_clusters(
-                best_a,
-                best_b,
+            apply_cluster_merge(
+                keep,
+                drop,
+                n,
+                cer,
                 &mut active,
-                &mut part,
-                &mut coloc_between,
-                &mut cut_between,
+                &mut is_active,
+                &mut version,
+                &mut members,
+                &mut coloc,
+                &mut cut,
+                &mut heap,
             );
+        }
+
+        let mut part = vec![0usize; n];
+        for (cid, group) in members.into_iter().enumerate() {
+            for idx in group {
+                part[idx] = cid;
+            }
         }
         part
     }
 
-    fn build_undirected_coloc_table(&self, reaches: &[Vec<bool>]) -> HashMap<(usize, usize), u128> {
+    fn build_coloc_matrix(&self, reaches: &[Vec<bool>]) -> Vec<u128> {
         let n = self.ids.len();
-        let mut table: HashMap<(usize, usize), u128> = HashMap::new();
+        let mut mat = vec![0u128; n * n];
         for u in 0..n {
             for v in (u + 1)..n {
                 if !reaches[u][v] && !reaches[v][u] {
                     let pair = (self.demand[u] as u128) * (self.exposure[v] as u128)
                         + (self.demand[v] as u128) * (self.exposure[u] as u128);
-                    if pair > 0 {
-                        table.insert((u, v), pair);
-                    }
+                    mat[u * n + v] = pair;
+                    mat[v * n + u] = pair;
                 }
             }
         }
-        table
+        mat
     }
 
-    fn build_undirected_cut_table(&self) -> HashMap<(usize, usize), u128> {
-        let mut table: HashMap<(usize, usize), u128> = HashMap::new();
+    fn build_cut_matrix(&self) -> Vec<u128> {
+        let n = self.ids.len();
+        let mut mat = vec![0u128; n * n];
         for &(u, v, w) in &self.edges {
-            if u != v && w > 0 {
-                let key = if u < v { (u, v) } else { (v, u) };
-                *table.entry(key).or_insert(0) += w as u128;
+            if u != v && u < n && v < n && w > 0 {
+                mat[u * n + v] += w as u128;
+                mat[v * n + u] += w as u128;
             }
         }
-        table
+        mat
     }
 
     fn refine_single_moves(&self, part: &mut [usize], reaches: &[Vec<bool>]) {
@@ -251,67 +266,92 @@ impl PartitionGraph {
     }
 }
 
-/// Exact merge delta:
-/// `Δ(A, B) = coloc_between(A, B) - (cut_between(A, B) + boundary_ceremony)`.
-/// Returns the pair `(a, b)` with the most negative delta (strictly `< 0`).
-fn find_best_merge(
-    active: &[usize],
-    coloc_between: &HashMap<(usize, usize), u128>,
-    cut_between: &HashMap<(usize, usize), u128>,
-    cer: u128,
-) -> Option<(usize, usize)> {
-    let mut best_gain: u128 = 0;
-    let mut best_pair: Option<(usize, usize)> = None;
+type MergeHeapEntry = (u128, Reverse<usize>, Reverse<usize>, u32, u32);
 
-    for i in 0..active.len() {
-        let a = active[i];
-        for &b in &active[i + 1..] {
-            let key = if a < b { (a, b) } else { (b, a) };
-            let cut_ab = cut_between.get(&key).copied().unwrap_or(0);
-            let coloc_ab = coloc_between.get(&key).copied().unwrap_or(0);
-            let saved = cut_ab + cer;
-            if saved > coloc_ab {
-                let gain = saved - coloc_ab;
-                if gain > best_gain {
-                    best_gain = gain;
-                    best_pair = Some((a, b));
-                }
-            }
-        }
+fn push_merge_candidate(
+    heap: &mut BinaryHeap<MergeHeapEntry>,
+    a: usize,
+    b: usize,
+    coloc_ab: u128,
+    cut_ab: u128,
+    cer: u128,
+    version: &[u32],
+) {
+    let saved = cut_ab + cer;
+    if saved > coloc_ab {
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        heap.push((saved - coloc_ab, Reverse(lo), Reverse(hi), version[lo], version[hi]));
     }
-    best_pair
 }
 
-fn merge_clusters(
-    keep: usize,
-    drop: usize,
-    active: &mut Vec<usize>,
-    part: &mut [usize],
-    coloc_between: &mut HashMap<(usize, usize), u128>,
-    cut_between: &mut HashMap<(usize, usize), u128>,
-) {
-    for p in part.iter_mut() {
-        if *p == drop {
-            *p = keep;
+fn init_merge_heap(
+    n: usize,
+    coloc: &[u128],
+    cut: &[u128],
+    cer: u128,
+) -> BinaryHeap<MergeHeapEntry> {
+    let zeros = vec![0u32; n];
+    let mut heap = BinaryHeap::new();
+    for u in 0..n {
+        let row = u * n;
+        for v in (u + 1)..n {
+            push_merge_candidate(&mut heap, u, v, coloc[row + v], cut[row + v], cer, &zeros);
         }
     }
-    active.retain(|&c| c != drop);
+    heap
+}
 
-    let key_kd = if keep < drop { (keep, drop) } else { (drop, keep) };
-    coloc_between.remove(&key_kd);
-    cut_between.remove(&key_kd);
+fn pop_best_merge(
+    heap: &mut BinaryHeap<MergeHeapEntry>,
+    is_active: &[bool],
+    version: &[u32],
+) -> Option<(usize, usize)> {
+    while let Some((_, Reverse(a), Reverse(b), va, vb)) = heap.pop() {
+        if is_active[a] && is_active[b] && version[a] == va && version[b] == vb {
+            return Some((a, b));
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_cluster_merge(
+    keep: usize,
+    drop: usize,
+    n: usize,
+    cer: u128,
+    active: &mut Vec<usize>,
+    is_active: &mut [bool],
+    version: &mut [u32],
+    members: &mut [Vec<usize>],
+    coloc: &mut [u128],
+    cut: &mut [u128],
+    heap: &mut BinaryHeap<MergeHeapEntry>,
+) {
+    is_active[drop] = false;
+    active.retain(|&c| c != drop);
+    version[keep] = version[keep].wrapping_add(1);
+    let moved = std::mem::take(&mut members[drop]);
+    members[keep].extend(moved);
 
     for &other in active.iter() {
         if other == keep {
             continue;
         }
-        let key_od = if other < drop { (other, drop) } else { (drop, other) };
-        let key_ok = if other < keep { (other, keep) } else { (keep, other) };
-        if let Some(w) = coloc_between.remove(&key_od) {
-            *coloc_between.entry(key_ok).or_insert(0) += w;
-        }
-        if let Some(w) = cut_between.remove(&key_od) {
-            *cut_between.entry(key_ok).or_insert(0) += w;
-        }
+        let added_coloc = coloc[other * n + drop];
+        let added_cut = cut[other * n + drop];
+        coloc[keep * n + other] += added_coloc;
+        coloc[other * n + keep] = coloc[keep * n + other];
+        cut[keep * n + other] += added_cut;
+        cut[other * n + keep] = cut[keep * n + other];
+        push_merge_candidate(
+            heap,
+            keep,
+            other,
+            coloc[keep * n + other],
+            cut[keep * n + other],
+            cer,
+            version,
+        );
     }
 }

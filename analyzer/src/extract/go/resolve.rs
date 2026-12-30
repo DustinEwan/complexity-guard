@@ -1,0 +1,255 @@
+use crate::extract::go::is_go_exported;
+use crate::extract::go::project::GoProject;
+use crate::extract::metrics::ExtractedModule;
+use crate::ir::{Language, SymbolKind};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
+#[derive(Default)]
+struct GoSamePkgInfo {
+    init_files: Vec<String>,
+    decl_to_files: HashMap<String, Vec<String>>,
+    used_idents: HashMap<String, Vec<String>>,
+    /// Maps receiver type name -> sibling files attaching exported methods to that type
+    /// (models Go's structural interface satisfaction across sibling files in a package).
+    method_files_by_receiver: HashMap<String, Vec<String>>,
+}
+
+#[derive(Default)]
+struct GoDirInfo {
+    files: Vec<String>,
+    non_main_files: Vec<String>,
+    init_files: Vec<String>,
+    exported_decl_to_files: HashMap<String, Vec<String>>,
+    by_package: HashMap<String, GoSamePkgInfo>,
+}
+
+#[derive(Default)]
+pub(crate) struct GoPackageIndex {
+    dirs: HashMap<String, GoDirInfo>,
+    file_refs: HashMap<String, BTreeSet<String>>,
+}
+
+impl GoPackageIndex {
+    pub(crate) fn build(extracted: &BTreeMap<String, ExtractedModule>) -> Self {
+        let mut index = Self::default();
+        for (id, m) in extracted {
+            if m.language != Language::Go {
+                continue;
+            }
+            let refs = collect_file_refs(m);
+            let dir_info = index.dirs.entry(go_pkg_dir(id)).or_default();
+            record_dir_file(dir_info, id, m, &refs);
+            index.file_refs.insert(id.clone(), refs);
+        }
+        index
+    }
+
+    pub(crate) fn resolve_import(
+        &self,
+        from_id: &str,
+        raw: &str,
+        project: &GoProject,
+        resolved: &mut BTreeSet<String>,
+    ) {
+        let (is_blank, import_path) = match raw.strip_prefix("_ ") {
+            Some(rest) => (true, rest.trim()),
+            None => (false, raw.trim()),
+        };
+        let Some(pkg_dir) = project.import_to_pkg_dir(import_path) else {
+            return;
+        };
+        let Some(dir_info) = self.dirs.get(&pkg_dir) else {
+            return;
+        };
+
+        let mut matched = BTreeSet::new();
+        extend_non_self(&mut matched, &dir_info.init_files, from_id);
+        if !is_blank {
+            if let Some(refs) = self.file_refs.get(from_id) {
+                extend_from_ident_map(&mut matched, refs, &dir_info.exported_decl_to_files, from_id);
+            }
+        }
+        if matched.is_empty() {
+            let fallback = if dir_info.non_main_files.is_empty() {
+                &dir_info.files
+            } else {
+                &dir_info.non_main_files
+            };
+            extend_non_self(&mut matched, fallback, from_id);
+        }
+        resolved.extend(matched);
+    }
+
+    pub(crate) fn sibling_deps(&self, from_id: &str, m: &ExtractedModule) -> Vec<String> {
+        let Some(same_pkg) = self.lookup_same_pkg(from_id, m) else {
+            return Vec::new();
+        };
+
+        let mut out = BTreeSet::new();
+        if let Some(refs) = self.file_refs.get(from_id) {
+            extend_from_ident_map(&mut out, refs, &same_pkg.decl_to_files, from_id);
+        }
+        if m.is_entrypoint_hint {
+            extend_non_self(&mut out, &same_pkg.init_files, from_id);
+        }
+        extend_from_ident_slice(
+            &mut out,
+            &m.declared_idents,
+            &same_pkg.method_files_by_receiver,
+            from_id,
+        );
+        out.into_iter().collect()
+    }
+
+    pub(crate) fn sibling_referenced_symbols(
+        &self,
+        id: &str,
+        m: &ExtractedModule,
+    ) -> Vec<String> {
+        let Some(same_pkg) = self.lookup_same_pkg(id, m) else {
+            return Vec::new();
+        };
+        m.symbols
+            .iter()
+            .filter(|sym| {
+                let short = sym
+                    .name
+                    .rsplit_once('.')
+                    .map_or(sym.name.as_str(), |(_, tail)| tail);
+                same_pkg
+                    .used_idents
+                    .get(short)
+                    .is_some_and(|users| users.iter().any(|u| u != id))
+            })
+            .map(|sym| sym.name.clone())
+            .collect()
+    }
+
+    fn lookup_same_pkg(&self, id: &str, m: &ExtractedModule) -> Option<&GoSamePkgInfo> {
+        let pkg = m.package_name.as_deref()?;
+        self.dirs.get(&go_pkg_dir(id))?.by_package.get(pkg)
+    }
+}
+
+fn extend_non_self(out: &mut BTreeSet<String>, files: &[String], from_id: &str) {
+    for f in files {
+        if f != from_id {
+            out.insert(f.clone());
+        }
+    }
+}
+
+fn extend_from_ident_map(
+    out: &mut BTreeSet<String>,
+    idents: &BTreeSet<String>,
+    table: &HashMap<String, Vec<String>>,
+    from_id: &str,
+) {
+    for ident in idents {
+        if let Some(targets) = table.get(ident) {
+            extend_non_self(out, targets, from_id);
+        }
+    }
+}
+
+fn extend_from_ident_slice(
+    out: &mut BTreeSet<String>,
+    idents: &[String],
+    table: &HashMap<String, Vec<String>>,
+    from_id: &str,
+) {
+    for ident in idents {
+        if let Some(targets) = table.get(ident) {
+            extend_non_self(out, targets, from_id);
+        }
+    }
+}
+
+fn record_dir_file(
+    dir_info: &mut GoDirInfo,
+    id: &str,
+    m: &ExtractedModule,
+    refs: &BTreeSet<String>,
+) {
+    dir_info.files.push(id.to_string());
+    if m.package_name.as_deref() != Some("main") {
+        dir_info.non_main_files.push(id.to_string());
+    }
+    if m.has_init_fn {
+        dir_info.init_files.push(id.to_string());
+    }
+    for decl in m.declared_idents.iter().filter(|d| is_go_exported(d)) {
+        dir_info
+            .exported_decl_to_files
+            .entry(decl.clone())
+            .or_default()
+            .push(id.to_string());
+    }
+    if let Some(pkg) = &m.package_name {
+        record_same_pkg(dir_info, pkg, id, m, refs);
+    }
+}
+
+fn record_same_pkg(
+    dir_info: &mut GoDirInfo,
+    pkg: &str,
+    id: &str,
+    m: &ExtractedModule,
+    refs: &BTreeSet<String>,
+) {
+    let same_pkg = dir_info.by_package.entry(pkg.to_string()).or_default();
+    if m.has_init_fn {
+        same_pkg.init_files.push(id.to_string());
+    }
+    for decl in &m.declared_idents {
+        same_pkg
+            .decl_to_files
+            .entry(decl.clone())
+            .or_default()
+            .push(id.to_string());
+    }
+    for r in refs {
+        same_pkg
+            .used_idents
+            .entry(r.clone())
+            .or_default()
+            .push(id.to_string());
+    }
+    record_receiver_methods(same_pkg, id, m);
+}
+
+fn record_receiver_methods(same_pkg: &mut GoSamePkgInfo, id: &str, m: &ExtractedModule) {
+    for sym in m
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Method && s.exported)
+    {
+        if let Some((recv_type, _)) = sym.name.split_once('.') {
+            same_pkg
+                .method_files_by_receiver
+                .entry(recv_type.to_string())
+                .or_default()
+                .push(id.to_string());
+        }
+    }
+}
+
+fn collect_file_refs(m: &ExtractedModule) -> BTreeSet<String> {
+    let mut refs: BTreeSet<String> = m.top_level_external_refs.iter().cloned().collect();
+    for sym in &m.symbols {
+        refs.extend(sym.external_refs.iter().cloned());
+    }
+    refs
+}
+
+fn go_pkg_dir(id: &str) -> String {
+    Path::new(id)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default()
+}
+
+pub(crate) fn is_internal_go_path(id: &str) -> bool {
+    id.starts_with("internal/") || id.contains("/internal/")
+}

@@ -1,4 +1,5 @@
 pub mod git;
+pub mod go;
 pub mod metrics;
 pub mod python;
 pub mod rust;
@@ -10,6 +11,9 @@ pub use metrics::ExtractedModule;
 use crate::cache::{CachedFile, RepoCache};
 use crate::config::{ComplexityMap, ResolvedSpec, glob_matches, target_matches_file};
 use crate::extract::git::GitSignals;
+use crate::extract::go::parse_go;
+use crate::extract::go::project::GoProject;
+use crate::extract::go::resolve::{GoPackageIndex, is_internal_go_path};
 use crate::extract::metrics::detect_language;
 use crate::extract::python::{
     collect_python_imported_symbols, is_top_level_python_pkg_init, parse_python,
@@ -48,6 +52,7 @@ fn parse_module(path: &str, source: &str) -> Result<Option<ExtractedModule>> {
         Some(Language::Typescript) => Ok(Some(parse_typescript(path, source)?)),
         Some(Language::Rust) => Ok(Some(parse_rust(path, source)?)),
         Some(Language::Python) => Ok(Some(parse_python(path, source)?)),
+        Some(Language::Go) => parse_go(path, source),
         None => Ok(None),
     }
 }
@@ -59,6 +64,8 @@ fn resolve_imports(
     all_ids: &BTreeSet<String>,
     rust_crate_name: Option<&str>,
     ts_project: &TsProject,
+    go_project: &GoProject,
+    go_index: &GoPackageIndex,
 ) -> Vec<String> {
     let mut resolved = BTreeSet::new();
     let parent = Path::new(from_id).parent().unwrap_or_else(|| Path::new(""));
@@ -73,6 +80,7 @@ fn resolve_imports(
             Language::Python => {
                 resolve_python_import(from_id, parent, raw, all_ids, &mut resolved)
             }
+            Language::Go => go_index.resolve_import(from_id, raw, go_project, &mut resolved),
         }
     }
     resolved.into_iter().collect()
@@ -87,7 +95,7 @@ fn scan_repo_files(canonical_root: &Path) -> (BTreeMap<String, ScannedFile>, u64
         let name = entry.file_name().to_string_lossy();
         !matches!(
             name.as_ref(),
-            ".git" | ".lake" | "target" | "node_modules" | "dist" | "__pycache__" | ".venv"
+            ".git" | ".lake" | "target" | "node_modules" | "dist" | "__pycache__" | ".venv" | "vendor"
         )
     });
 
@@ -128,7 +136,14 @@ fn compute_composite_hash(
     let mut hasher = blake3::Hasher::new();
     hasher.update(cfg_hash.as_bytes());
     hasher.update(&ops_cost.to_le_bytes());
-    for manifest in ["tsconfig.json", "package.json", "Cargo.toml", "pyproject.toml"] {
+    for manifest in [
+        "tsconfig.json",
+        "package.json",
+        "Cargo.toml",
+        "pyproject.toml",
+        "go.mod",
+        "go.work",
+    ] {
         if let Ok(bytes) = fs::read(canonical_root.join(manifest)) {
             hasher.update(manifest.as_bytes());
             hasher.update(&bytes);
@@ -275,18 +290,24 @@ fn build_ir(
     let all_ids: BTreeSet<String> = extracted.keys().cloned().collect();
     let rust_crate_name = detect_rust_crate_name(canonical_root);
     let ts_project = TsProject::load(canonical_root);
+    let go_project = GoProject::load(canonical_root, &all_ids);
+    let go_index = GoPackageIndex::build(extracted);
     let py_imported_syms = collect_python_imported_symbols(extracted);
 
     let mut nodes: Vec<IrNode> = Vec::with_capacity(extracted.len());
     for (id, m) in extracted {
-        let deps = resolve_imports(
+        let mut deps_set: BTreeSet<String> = resolve_imports(
             id,
             m.language,
             &m.raw_imports,
             &all_ids,
             rust_crate_name.as_deref(),
             &ts_project,
-        );
+            &go_project,
+            &go_index,
+        )
+        .into_iter()
+        .collect();
         let runtime_deps: BTreeSet<String> = resolve_imports(
             id,
             m.language,
@@ -294,9 +315,15 @@ fn build_ir(
             &all_ids,
             rust_crate_name.as_deref(),
             &ts_project,
+            &go_project,
+            &go_index,
         )
         .into_iter()
         .collect();
+        if m.language == Language::Go {
+            deps_set.extend(go_index.sibling_deps(id, m));
+        }
+        let deps: Vec<String> = deps_set.into_iter().collect();
         let type_only_deps: Vec<String> = deps
             .iter()
             .filter(|d| !runtime_deps.contains(d.as_str()))
@@ -309,6 +336,8 @@ fn build_ir(
             &all_ids,
             rust_crate_name.as_deref(),
             &ts_project,
+            &go_project,
+            &go_index,
         );
         let mut volatility = git_signals.volatility_for(id);
         let leaky = git_signals.is_leaky(id, &deps);
@@ -326,6 +355,8 @@ fn build_ir(
             );
         } else if m.language == Language::Rust {
             top_level_refs.extend(collect_rust_descendant_refs(id, m, extracted));
+        } else if m.language == Language::Go {
+            top_level_refs.extend(go_index.sibling_referenced_symbols(id, m));
         }
 
         nodes.push(IrNode {
@@ -427,6 +458,16 @@ fn infer_boundary_mode(
         }
     }
 
+    if repo_root.join("go.mod").exists() {
+        let has_go_main = extracted
+            .values()
+            .any(|m| m.language == Language::Go && m.is_entrypoint_hint);
+        if !has_go_main {
+            return BoundaryMode::OpenWorld;
+        }
+        return BoundaryMode::ClosedWorld;
+    }
+
     BoundaryMode::ClosedWorld
 }
 
@@ -439,6 +480,7 @@ fn is_open_world_root(n: &IrNode) -> bool {
         Language::Python => is_top_level_python_pkg_init(&n.id) || !file.starts_with('_'),
         Language::Rust => matches!(file, "lib.rs" | "main.rs"),
         Language::Typescript => matches!(file, "index.ts" | "index.tsx"),
+        Language::Go => !is_internal_go_path(&n.id) && n.symbols.iter().any(|s| s.exported),
     }
 }
 
@@ -547,6 +589,7 @@ fn is_test_file(rel: &str) -> bool {
         "test/",
         "tests/",
         "test-d/",
+        "testdata/",
         "examples/",
         "example/",
         "docs/",
@@ -567,4 +610,5 @@ fn is_test_file(rel: &str) -> bool {
         || file.ends_with(".d.ts")
         || file.starts_with("test_")
         || file.ends_with("_test.py")
+        || file.ends_with("_test.go")
 }
