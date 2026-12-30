@@ -420,9 +420,11 @@ fn count_disjoint_requirement_clusters(
     disjoint
 }
 
-/// Detect "kitchen-sink" leaf requirements whose exclusive (`self`) module subgraph breaks
+/// Detect "kitchen-sink" requirements whose own exclusive (`self`) module subgraph breaks
 /// into >= 3 independent, non-collaborating substantial clusters (signaling that the
 /// requirement should be decomposed into sub-requirements like `req.sub1`, `req.sub2`).
+/// Also checks parent requirements on their own remaining directly-owned modules so adding
+/// a single child cannot mask an un-decomposed parent kitchen sink.
 pub(crate) fn detect_mixed_responsibility_requirements(
     working: &ComplexityIr,
     spec: &ResolvedSpec,
@@ -440,13 +442,6 @@ pub(crate) fn detect_mixed_responsibility_requirements(
 
     for req_id in spec.requirements.keys() {
         if delegated.contains(req_id.as_str()) {
-            continue;
-        }
-        let has_children = spec
-            .requirements
-            .keys()
-            .any(|o| o.starts_with(&format!("{req_id}.")));
-        if has_children {
             continue;
         }
         let owned_files: Vec<&IrNode> = owner_by_file

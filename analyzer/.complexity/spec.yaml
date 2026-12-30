@@ -1,10 +1,8 @@
 boundary_mode: closed_world
 requirements:
-  # IR Extraction (vertically decomposed by language + Git + shared core)
+  # IR Extraction (parent owns cross-cutting orchestration & shared AST metrics; children own language/Git specifics)
   - id: cx.extract-ir
-    summary: "Extract language-agnostic ComplexityIR via Tree-sitter and Git signals"
-  - id: cx.extract-ir.core
-    summary: "Orchestrate repository scanning, shared AST metrics, boundary inference, and IR assembly"
+    summary: "Orchestrate repository scanning, shared AST metrics, boundary inference, and IR assembly across languages"
   - id: cx.extract-ir.typescript
     summary: "Parse TypeScript/TSX modules, tsconfig/workspace aliases, JSONC, and Next.js roots"
   - id: cx.extract-ir.rust
@@ -14,9 +12,9 @@ requirements:
   - id: cx.extract-ir.git
     summary: "Collect Git churn and co-change volatility signals"
 
-  # Certified Analysis Engine (decomposed by responsibility)
+  # Certified Analysis Engine (parent owns top-level analysis pipeline; children own each subsystem)
   - id: cx.certified-engine
-    summary: "Run certified complexity detectors, cohesion checks, query/trace, and Lean verification"
+    summary: "Orchestrate certified complexity analysis, diffing, and spec context synthesis"
   - id: cx.certified-engine.graph
     summary: "Build dependency graphs, reachability, Tarjan SCCs, and cycle-safe volatility propagation"
   - id: cx.certified-engine.detect
@@ -36,7 +34,7 @@ requirements:
 
   # CLI, MCP, and Incremental Cache Surface
   - id: cx.cli-mcp-surface
-    summary: "Expose CLI commands, MCP tools, and binary incremental caching"
+    summary: "Expose library crate root, CLI commands, MCP tools, and binary incremental caching"
   - id: cx.cli-mcp-surface.cli
     summary: "Provide cx CLI commands, formatting, diffs, hooks, and exit-code gating"
     verify: "cargo test"

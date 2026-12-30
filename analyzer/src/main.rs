@@ -439,27 +439,22 @@ fn print_requirement_query_match(
         println!("  delegated: {layer} (complexity lives outside this layer)");
         return;
     }
-    println!(
-        "  complexity: self(cyclomatic={}, cognitive={}) | total(cyclomatic={}, cognitive={})",
-        m.self_cyclomatic, m.self_cognitive, m.total_cyclomatic, m.total_cognitive
-    );
-    if !m.children.is_empty() {
-        println!("  sub-requirements ({}):", m.children.len());
-        for c in &m.children {
-            if let Some(layer) = &c.delegated_layer {
-                println!("    • {} [delegated: {layer}]", c.requirement_id);
-            } else {
-                println!(
-                    "    • {} [self: cyc={}, cog={} | total: cyc={}, cog={}, syms={}]",
-                    c.requirement_id,
-                    c.self_cyclomatic,
-                    c.self_cognitive,
-                    c.total_cyclomatic,
-                    c.total_cognitive,
-                    c.symbol_count
-                );
-            }
-        }
+    if m.children.is_empty() {
+        println!(
+            "  complexity: self(cyclomatic={}, cognitive={}) | total(cyclomatic={}, cognitive={})",
+            m.self_cyclomatic, m.self_cognitive, m.total_cyclomatic, m.total_cognitive
+        );
+    } else {
+        println!(
+            "  complexity: own(cyclomatic={}, cognitive={}) | subtree(cyclomatic={}, cognitive={}) | total(cyclomatic={}, cognitive={})",
+            m.self_cyclomatic,
+            m.self_cognitive,
+            m.subtree_cyclomatic,
+            m.subtree_cognitive,
+            m.total_cyclomatic,
+            m.total_cognitive
+        );
+        print_child_requirement_rollups(&m.children);
     }
     print_truncated_list("direct targets", &m.direct_targets, top_items, "--top N or --all");
     print_truncated_list(
@@ -482,6 +477,41 @@ fn print_requirement_query_match(
                 "    Showing {} of {} symbols. Use --top N, --all, or --target <pat> to see more.",
                 shown,
                 m.symbols.len()
+            );
+        }
+    }
+}
+
+fn print_child_requirement_rollups(
+    children: &[code_complexity_analyzer::ir::ChildRequirementRollup],
+) {
+    println!("  sub-requirements ({}):", children.len());
+    for c in children {
+        if let Some(layer) = &c.delegated_layer {
+            println!("    • {} [delegated: {layer}]", c.requirement_id);
+        } else if c.self_cyclomatic == c.subtree_cyclomatic
+            && c.self_cognitive == c.subtree_cognitive
+        {
+            println!(
+                "    • {} [self: cyc={}, cog={} | total: cyc={}, cog={}, syms={}]",
+                c.requirement_id,
+                c.self_cyclomatic,
+                c.self_cognitive,
+                c.total_cyclomatic,
+                c.total_cognitive,
+                c.symbol_count
+            );
+        } else {
+            println!(
+                "    • {} [own: cyc={}, cog={} | subtree: cyc={}, cog={} | total: cyc={}, cog={}, syms={}]",
+                c.requirement_id,
+                c.self_cyclomatic,
+                c.self_cognitive,
+                c.subtree_cyclomatic,
+                c.subtree_cognitive,
+                c.total_cyclomatic,
+                c.total_cognitive,
+                c.symbol_count
             );
         }
     }

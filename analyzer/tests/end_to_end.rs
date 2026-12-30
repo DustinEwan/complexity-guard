@@ -2437,6 +2437,11 @@ export function main() {
         entry_points: vec!["src/index.ts".to_string()],
         extra_entry_points: vec![],
         mappings: vec![
+            // Parent `cx.extract` directly owns cross-cutting shared AST utility `src/shared.ts`!
+            TraceMapping {
+                target: "src/shared.ts".to_string(),
+                satisfies: vec!["cx.extract".to_string()],
+            },
             TraceMapping {
                 target: "src/tsExtract.ts".to_string(),
                 satisfies: vec!["cx.extract.ts".to_string()],
@@ -2458,10 +2463,11 @@ export function main() {
 
     assert!(
         report.passes_policy && report.total_certified_savings == 0,
-        "parent requirement cx.extract with mapped children must pass with 0 debt: {report:#?}"
+        "parent requirement cx.extract with direct cross-cutting code + children must pass: {report:#?}"
     );
 
-    // Query parent prefix `cx.extract`: rolls up `cx.extract.ts` and `cx.extract.rust`
+    // Query parent prefix `cx.extract`: own=shared.ts (cog=1), children={ts (cog=3), rust (cog=3)},
+    // subtree = own + children = 1 + 3 + 3 = 7!
     let parent_q = engine::query_requirements(&ir, &spec, &map, "cx.extract", 10, false);
     assert_eq!(parent_q.matches.len(), 1);
     let m = &parent_q.matches[0];
@@ -2469,20 +2475,22 @@ export function main() {
     assert_eq!(m.children.len(), 2);
     let ts_child = m.children.iter().find(|c| c.requirement_id == "cx.extract.ts").unwrap();
     let rust_child = m.children.iter().find(|c| c.requirement_id == "cx.extract.rust").unwrap();
-    assert!(ts_child.self_cognitive > 0 && rust_child.self_cognitive > 0);
-    // Deduplicated rollup: shared unmapped helper `src/shared.ts` (cog=1) is counted once
-    // in parent `cx.extract` (3 + 3 + 1 = 7), not double-counted (4 + 4 = 8).
-    assert_eq!(m.self_cognitive, 7);
-    assert_eq!(ts_child.self_cognitive, 4);
-    assert_eq!(rust_child.self_cognitive, 4);
-    assert!(m.self_cognitive < ts_child.self_cognitive + rust_child.self_cognitive);
-    assert!(m.total_cognitive >= m.self_cognitive);
+    assert_eq!(m.self_cognitive, 1);
+    assert_eq!(ts_child.self_cognitive, 3);
+    assert_eq!(rust_child.self_cognitive, 3);
+    assert_eq!(
+        m.subtree_cognitive,
+        m.self_cognitive + ts_child.subtree_cognitive + rust_child.subtree_cognitive
+    );
+    assert!(m.total_cognitive >= m.subtree_cognitive);
 
-    // Query synthetic root prefix `cx`: aggregates `cx.extract` and `cx.cli`
+    // Query synthetic root prefix `cx`: own=0 (no direct targets), subtree rolls up cx.extract + cx.cli
     let root_q = engine::query_requirements(&ir, &spec, &map, "cx", 10, false);
     assert_eq!(root_q.matches.len(), 1);
     assert_eq!(root_q.matches[0].requirement_id, "cx");
+    assert_eq!(root_q.matches[0].self_cognitive, 0);
     assert_eq!(root_q.matches[0].children.len(), 2);
+    assert_eq!(root_q.matches[0].subtree_cognitive, 7);
 }
 
 #[test]
@@ -2620,6 +2628,48 @@ export function main() {
             f.kind == FindingKind::MixedResponsibilityRequirement && f.node_id == "extract.all"
         }),
         "expected coarse God Requirement extract.all to be flagged: {report_coarse:#?}"
+    );
+
+    // 1b. Adding a single token child `extract.all.meta` does NOT mask the 3 unrelated
+    // subgraphs still directly owned by parent `extract.all`!
+    let mut partial_spec_raw = ComplexitySpec {
+        requirements: vec![
+            Requirement {
+                id: "extract.all".to_string(),
+                summary: "Extract everything".to_string(),
+                protects: vec![],
+                volatility: None,
+                flag: None,
+                verify: None,
+            },
+            Requirement {
+                id: "extract.all.meta".to_string(),
+                summary: "Token child".to_string(),
+                protects: vec![],
+                volatility: None,
+                flag: None,
+                verify: None,
+            },
+            Requirement {
+                id: "cli.main".to_string(),
+                summary: "CLI".to_string(),
+                protects: vec![],
+                volatility: None,
+                flag: None,
+                verify: None,
+            },
+        ],
+        ..Default::default()
+    };
+    let partial_spec = resolve_spec(root, &partial_spec_raw).unwrap();
+    let _ = &mut partial_spec_raw;
+    let ir_partial = extract_repo(root, &partial_spec, &coarse_map).unwrap();
+    let report_partial = engine::analyze(&ir_partial, &partial_spec, &coarse_map, &policy);
+    assert!(
+        report_partial.findings.iter().any(|f| {
+            f.kind == FindingKind::MixedResponsibilityRequirement && f.node_id == "extract.all"
+        }),
+        "adding a child must not exempt parent extract.all from mixed-req checks: {report_partial:#?}"
     );
 
     // 2. Decomposed into hierarchical leaves `extract.ts`, `extract.rust`, `extract.py` -> clears!

@@ -4,19 +4,19 @@ entry_points:
 mappings:
   # Core IR & library crate root
   - target: src/lib.rs
-    satisfies: [cx.cli-mcp-surface.cli]
+    satisfies: [cx.cli-mcp-surface]
   - target: src/ir.rs
-    satisfies: [cx.extract-ir.core, cx.certified-engine.graph]
+    satisfies: [cx.extract-ir, cx.certified-engine]
 
   # Config & packs
   - target: src/config.rs
     satisfies: [cx.spec-policy-config]
 
-  # Vertically sliced IR extractors
+  # Vertically sliced IR extractors (parent owns cross-cutting mod.rs + metrics.rs)
   - target: src/extract/mod.rs
-    satisfies: [cx.extract-ir.core]
+    satisfies: [cx.extract-ir]
   - target: src/extract/metrics.rs
-    satisfies: [cx.extract-ir.core]
+    satisfies: [cx.extract-ir]
   - target: src/extract/typescript/mod.rs
     satisfies: [cx.extract-ir.typescript]
   - target: src/extract/typescript/project.rs
@@ -32,9 +32,9 @@ mappings:
   - target: src/extract/git.rs
     satisfies: [cx.extract-ir.git]
 
-  # Decomposed certified engine
+  # Decomposed certified engine (parent owns top-level engine/mod.rs)
   - target: src/engine/mod.rs
-    satisfies: [cx.certified-engine.graph]
+    satisfies: [cx.certified-engine]
   - target: src/engine/graph.rs
     satisfies: [cx.certified-engine.graph]
   - target: src/engine/detect.rs

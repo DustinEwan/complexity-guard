@@ -238,6 +238,147 @@ theorem extrinsic_eq_sum_of_orthogonal {ι : Type*} [DecidableEq ι]
     _ = S.intrinsic parent + reqs.sum fun r => S.extrinsic (proj r i) (sub r) := by
           rw [← hI_eq]
 
+/-! ### Hierarchical Parents with Cross-Cutting Own Requirements (`own` + `children`) -/
+
+/-- A hierarchical requirement `parent` combining its own cross-cutting requirement `own`
+(e.g., language-agnostic IR orchestration & shared AST metrics on `cx.extract-ir`) with a
+finite family of child requirements `{ sub r | r ∈ reqs }`. -/
+def IsHierarchicalDecomp {ι : Type*} (own : Problem) (reqs : Finset ι)
+    (sub : ι → Problem) (parent : Problem) : Prop :=
+  ∀ i, S.Satisfies i parent ↔ S.Satisfies i own ∧ ∀ r ∈ reqs, S.Satisfies i (sub r)
+
+private def liftOptionReq {ι : Type*} (own : Problem) (sub : ι → Problem) : Option ι → Problem
+  | none => own
+  | some r => sub r
+
+private def liftOptionFinset {ι : Type*} [DecidableEq ι] (reqs : Finset ι) : Finset (Option ι) :=
+  insert none (reqs.map ⟨some, Option.some_injective ι⟩)
+
+private theorem liftOption_isFamilyConjunction {ι : Type*} [DecidableEq ι]
+    {own : Problem} {reqs : Finset ι}
+    {sub : ι → Problem} {parent : Problem}
+    (h : S.IsHierarchicalDecomp own reqs sub parent) :
+    S.IsFamilyConjunction (liftOptionFinset reqs) (liftOptionReq own sub) parent := by
+  intro i
+  rw [h i]
+  constructor
+  · rintro ⟨hown, hsub⟩ x hx
+    simp only [liftOptionFinset, Finset.mem_insert, Finset.mem_map, Function.Embedding.coeFn_mk] at hx
+    rcases hx with rfl | ⟨r, hr, rfl⟩
+    · exact hown
+    · exact hsub r hr
+  · intro hall
+    refine ⟨hall none (Finset.mem_insert_self _ _), fun r hr => ?_⟩
+    exact hall (some r) (Finset.mem_insert_of_mem (Finset.mem_map.mpr ⟨r, hr, rfl⟩))
+
+private theorem sum_liftOptionFinset {ι M : Type*} [DecidableEq ι] [AddCommMonoid M]
+    (reqs : Finset ι) (f : Option ι → M) :
+    (liftOptionFinset reqs).sum f = f none + reqs.sum (fun r => f (some r)) := by
+  unfold liftOptionFinset
+  have hnotmem : none ∉ reqs.map ⟨some, Option.some_injective ι⟩ := by
+    simp
+  rw [Finset.sum_insert hnotmem, Finset.sum_map]
+  rfl
+
+/-- **Hierarchical Subadditivity with Cross-Cutting Own Cost:**
+`I(parent) ≤ I(own) + ∑ r ∈ reqs, I(sub r)`. -/
+theorem intrinsic_le_own_add_sum {ι : Type*} [DecidableEq ι]
+    {own : Problem} {reqs : Finset ι} {sub : ι → Problem} {parent : Problem}
+    (h : S.IsHierarchicalDecomp own reqs sub parent)
+    (compose : Impl → (ι → Impl) → Impl)
+    (hcost : ∀ i₀ f, S.cost (compose i₀ f) ≤ S.cost i₀ + reqs.sum fun r => S.cost (f r))
+    (hsat : ∀ i₀ f, S.Satisfies i₀ own → (∀ r ∈ reqs, S.Satisfies (f r) (sub r)) →
+      S.Satisfies (compose i₀ f) own ∧ ∀ r ∈ reqs, S.Satisfies (compose i₀ f) (sub r)) :
+    S.intrinsic parent ≤ S.intrinsic own + reqs.sum fun r => S.intrinsic (sub r) := by
+  have hfam := S.liftOption_isFamilyConjunction h
+  have hne : (liftOptionFinset reqs).Nonempty := ⟨none, Finset.mem_insert_self _ _⟩
+  let compOpt : (Option ι → Impl) → Impl := fun g => compose (g none) (fun r => g (some r))
+  have hbound := S.intrinsic_le_sum_of_familyCompose hne hfam compOpt
+    (fun g => by
+      rw [sum_liftOptionFinset reqs (fun x => S.cost (g x))]
+      exact hcost (g none) (fun r => g (some r)))
+    (fun g hg x hx => by
+      have hown : S.Satisfies (g none) own := hg none (Finset.mem_insert_self _ _)
+      have hsub : ∀ r ∈ reqs, S.Satisfies (g (some r)) (sub r) := fun r hr =>
+        hg (some r) (Finset.mem_insert_of_mem (Finset.mem_map.mpr ⟨r, hr, rfl⟩))
+      have ⟨ho, hs⟩ := hsat (g none) (fun r => g (some r)) hown hsub
+      simp only [liftOptionFinset, Finset.mem_insert, Finset.mem_map,
+        Function.Embedding.coeFn_mk] at hx
+      rcases hx with rfl | ⟨r, hr, rfl⟩
+      · exact ho
+      · exact hs r hr)
+  rw [sum_liftOptionFinset reqs (fun x => S.intrinsic (liftOptionReq own sub x))] at hbound
+  exact hbound
+
+/-- **Exact Orthogonal Hierarchical Rollup (`own` + `children`):**
+When a parent requirement's cross-cutting concern `own` and its children `{ sub r | r ∈ reqs }`
+are independently composable and orthogonally projectable, intrinsic complexity rolls up
+additively: `I(parent) = I(own) + ∑ r ∈ reqs, I(sub r)`. -/
+theorem intrinsic_eq_own_add_sum_of_orthogonal {ι : Type*} [DecidableEq ι]
+    {own : Problem} {reqs : Finset ι} {sub : ι → Problem} {parent : Problem}
+    (h : S.IsHierarchicalDecomp own reqs sub parent)
+    (compose : Impl → (ι → Impl) → Impl)
+    (hcomp_cost : ∀ i₀ f, S.cost (compose i₀ f) ≤ S.cost i₀ + reqs.sum fun r => S.cost (f r))
+    (hcomp_sat : ∀ i₀ f, S.Satisfies i₀ own → (∀ r ∈ reqs, S.Satisfies (f r) (sub r)) →
+      S.Satisfies (compose i₀ f) own ∧ ∀ r ∈ reqs, S.Satisfies (compose i₀ f) (sub r))
+    (projOwn : Impl → Impl) (projSub : ι → Impl → Impl)
+    (hproj_sat : ∀ i, S.Satisfies i parent →
+      S.Satisfies (projOwn i) own ∧ ∀ r ∈ reqs, S.Satisfies (projSub r i) (sub r))
+    (hproj_cost : ∀ i, S.Satisfies i parent →
+      S.cost (projOwn i) + (reqs.sum fun r => S.cost (projSub r i)) ≤ S.cost i) :
+    S.intrinsic parent = S.intrinsic own + reqs.sum fun r => S.intrinsic (sub r) := by
+  apply le_antisymm (S.intrinsic_le_own_add_sum h compose hcomp_cost hcomp_sat)
+  let projOpt : Option ι → Impl → Impl
+    | none, i => projOwn i
+    | some r, i => projSub r i
+  have hlow := S.sum_intrinsic_le_of_orthogonalProj
+    (reqs := liftOptionFinset reqs) (sub := liftOptionReq own sub) (parent := parent) projOpt
+    (fun i hi x hx => by
+      have ⟨ho, hs⟩ := hproj_sat i hi
+      simp only [liftOptionFinset, Finset.mem_insert, Finset.mem_map,
+        Function.Embedding.coeFn_mk] at hx
+      rcases hx with rfl | ⟨r, hr, rfl⟩
+      · exact ho
+      · exact hs r hr)
+    (fun i hi => by
+      rw [sum_liftOptionFinset reqs (fun x => S.cost (projOpt x i))]
+      exact hproj_cost i hi)
+  rw [sum_liftOptionFinset reqs (fun x => S.intrinsic (liftOptionReq own sub x))] at hlow
+  exact hlow
+
+/-- **Exact Extrinsic Rollup (`own` + `children`):**
+`E(i, parent) = E(projOwn i, own) + ∑ r ∈ reqs, E(projSub r i, sub r)`. -/
+theorem extrinsic_eq_own_add_sum_of_orthogonal {ι : Type*} [DecidableEq ι]
+    {own : Problem} {reqs : Finset ι} {sub : ι → Problem} {parent : Problem}
+    (projOwn : Impl → Impl) (projSub : ι → Impl → Impl)
+    (hI_eq : S.intrinsic parent = S.intrinsic own + reqs.sum fun r => S.intrinsic (sub r))
+    {i : Impl} (hi : S.Satisfies i parent)
+    (hproj_own : S.Satisfies (projOwn i) own)
+    (hproj_sub : ∀ r ∈ reqs, S.Satisfies (projSub r i) (sub r))
+    (hcost_eq : S.cost i = S.cost (projOwn i) + reqs.sum fun r => S.cost (projSub r i)) :
+    S.extrinsic i parent =
+      S.extrinsic (projOwn i) own + reqs.sum fun r => S.extrinsic (projSub r i) (sub r) := by
+  let projOpt : Option ι → Impl → Impl
+    | none, x => projOwn x
+    | some r, x => projSub r x
+  have hI_opt : S.intrinsic parent =
+      (liftOptionFinset reqs).sum fun x => S.intrinsic (liftOptionReq own sub x) := by
+    rw [sum_liftOptionFinset reqs (fun x => S.intrinsic (liftOptionReq own sub x))]
+    exact hI_eq
+  have hcost_opt : S.cost i = (liftOptionFinset reqs).sum fun x => S.cost (projOpt x i) := by
+    rw [sum_liftOptionFinset reqs (fun x => S.cost (projOpt x i))]
+    exact hcost_eq
+  have hres := S.extrinsic_eq_sum_of_orthogonal projOpt hI_opt hi
+    (fun x hx => by
+      simp only [liftOptionFinset, Finset.mem_insert, Finset.mem_map,
+        Function.Embedding.coeFn_mk] at hx
+      rcases hx with rfl | ⟨r, hr, rfl⟩
+      · exact hproj_own
+      · exact hproj_sub r hr)
+    hcost_opt
+  rw [sum_liftOptionFinset reqs (fun x => S.extrinsic (projOpt x i) (liftOptionReq own sub x))] at hres
+  exact hres
+
 /-! ### Cross-Layer Delegation (Zero Local Budget for Externally-Delegated Requirements) -/
 
 /-- A two-layer system coupling a local application implementation (`ImplLocal`) with an

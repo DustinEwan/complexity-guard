@@ -181,6 +181,19 @@ fn collect_direct_req_files<'a>(
     by_file
 }
 
+fn merge_match_into_rollup(
+    m: &RequirementQueryMatch,
+    direct_set: &mut BTreeSet<String>,
+    mod_set: &mut BTreeSet<String>,
+    all_syms: &mut BTreeMap<String, RequirementSymbolSummary>,
+) {
+    direct_set.extend(m.direct_targets.iter().cloned());
+    mod_set.extend(m.transitive_modules.iter().cloned());
+    for s in &m.symbols {
+        all_syms.insert(s.id.clone(), s.clone());
+    }
+}
+
 fn build_parent_requirement_rollup(
     prefix: &str,
     descendants: &[String],
@@ -191,29 +204,42 @@ fn build_parent_requirement_rollup(
     direct_req_files: &HashMap<&str, BTreeSet<&str>>,
 ) -> RequirementQueryMatch {
     let prefix_dot = format!("{prefix}.");
-    // Group descendant leaves by their immediate child prefix under `prefix`.
-    let mut child_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut immediate_children: BTreeSet<String> = BTreeSet::new();
     for d in descendants {
         let rest = d.strip_prefix(&prefix_dot).unwrap_or(d);
         let seg = rest.split('.').next().unwrap_or(rest);
-        let child_id = format!("{prefix}.{seg}");
-        let is_leaf = !spec
-            .requirements
-            .keys()
-            .any(|o| o.starts_with(&format!("{d}.")));
-        if is_leaf {
-            child_groups.entry(child_id).or_default().push(d.clone());
-        }
+        immediate_children.insert(format!("{prefix}.{seg}"));
     }
 
     let mut children: Vec<ChildRequirementRollup> = Vec::new();
     let mut direct_set: BTreeSet<String> = BTreeSet::new();
     let mut mod_set: BTreeSet<String> = BTreeSet::new();
     let mut all_syms: BTreeMap<String, RequirementSymbolSummary> = BTreeMap::new();
-    let mut self_syms: BTreeMap<String, RequirementSymbolSummary> = BTreeMap::new();
 
-    for (child_id, leaf_ids) in &child_groups {
-        let child_match = if leaf_ids.len() == 1 && &leaf_ids[0] == child_id {
+    // Include cross-cutting targets mapped directly to the parent requirement `prefix` itself.
+    let (self_cyclomatic, self_cognitive) = if spec.requirements.contains_key(prefix) {
+        let own = build_requirement_query_match(
+            prefix,
+            spec,
+            map,
+            node_map,
+            delegated_map,
+            direct_req_files,
+        );
+        merge_match_into_rollup(&own, &mut direct_set, &mut mod_set, &mut all_syms);
+        (own.self_cyclomatic, own.self_cognitive)
+    } else {
+        (0, 0)
+    };
+
+    for child_id in &immediate_children {
+        let child_dot = format!("{child_id}.");
+        let sub_descendants: Vec<String> = descendants
+            .iter()
+            .filter(|d| d.starts_with(&child_dot))
+            .cloned()
+            .collect();
+        let child_match = if sub_descendants.is_empty() {
             build_requirement_query_match(
                 child_id,
                 spec,
@@ -225,7 +251,7 @@ fn build_parent_requirement_rollup(
         } else {
             build_parent_requirement_rollup(
                 child_id,
-                leaf_ids,
+                &sub_descendants,
                 spec,
                 map,
                 node_map,
@@ -233,22 +259,15 @@ fn build_parent_requirement_rollup(
                 direct_req_files,
             )
         };
-        direct_set.extend(child_match.direct_targets.iter().cloned());
-        mod_set.extend(child_match.transitive_modules.iter().cloned());
-        for s in &child_match.symbols {
-            all_syms.insert(s.id.clone(), s.clone());
-        }
-        let child_self_syms =
-            collect_group_self_symbols(leaf_ids, map, node_map, direct_req_files);
-        for s in child_self_syms {
-            self_syms.insert(s.id.clone(), s);
-        }
+        merge_match_into_rollup(&child_match, &mut direct_set, &mut mod_set, &mut all_syms);
         children.push(ChildRequirementRollup {
             requirement_id: child_id.clone(),
             summary: child_match.summary,
             delegated_layer: child_match.delegated_layer,
             self_cyclomatic: child_match.self_cyclomatic,
             self_cognitive: child_match.self_cognitive,
+            subtree_cyclomatic: child_match.subtree_cyclomatic,
+            subtree_cognitive: child_match.subtree_cognitive,
             total_cyclomatic: child_match.total_cyclomatic,
             total_cognitive: child_match.total_cognitive,
             symbol_count: child_match.symbols.len(),
@@ -256,11 +275,20 @@ fn build_parent_requirement_rollup(
     }
 
     children.sort_by(|a, b| {
-        b.self_cognitive
-            .cmp(&a.self_cognitive)
+        b.subtree_cognitive
+            .cmp(&a.subtree_cognitive)
             .then_with(|| b.total_cognitive.cmp(&a.total_cognitive))
             .then_with(|| a.requirement_id.cmp(&b.requirement_id))
     });
+
+    let mut subtree_req_ids: Vec<String> = descendants.to_vec();
+    if spec.requirements.contains_key(prefix) {
+        subtree_req_ids.push(prefix.to_string());
+    }
+    let subtree_syms =
+        collect_group_self_symbols(&subtree_req_ids, map, node_map, direct_req_files);
+    let subtree_cyclomatic = subtree_syms.iter().map(|s| s.cyclomatic).sum();
+    let subtree_cognitive = subtree_syms.iter().map(|s| s.cognitive).sum();
 
     let mut symbols: Vec<RequirementSymbolSummary> = all_syms.into_values().collect();
     symbols.sort_by(|a, b| {
@@ -275,8 +303,6 @@ fn build_parent_requirement_rollup(
         .collect();
     modules.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let self_cyclomatic = self_syms.values().map(|s| s.cyclomatic).sum();
-    let self_cognitive = self_syms.values().map(|s| s.cognitive).sum();
     let total_cyclomatic = symbols.iter().map(|s| s.cyclomatic).sum();
     let total_cognitive = symbols.iter().map(|s| s.cognitive).sum();
     let summary = spec
@@ -291,6 +317,8 @@ fn build_parent_requirement_rollup(
         delegated_layer: None,
         self_cyclomatic,
         self_cognitive,
+        subtree_cyclomatic,
+        subtree_cognitive,
         total_cyclomatic,
         total_cognitive,
         children,
@@ -386,6 +414,8 @@ fn build_requirement_query_match(
             delegated_layer: Some(layer.to_string()),
             self_cyclomatic: 0,
             self_cognitive: 0,
+            subtree_cyclomatic: 0,
+            subtree_cognitive: 0,
             total_cyclomatic: 0,
             total_cognitive: 0,
             children: Vec::new(),
@@ -425,6 +455,8 @@ fn build_requirement_query_match(
         delegated_layer: None,
         self_cyclomatic,
         self_cognitive,
+        subtree_cyclomatic: self_cyclomatic,
+        subtree_cognitive: self_cognitive,
         total_cyclomatic,
         total_cognitive,
         children: Vec::new(),

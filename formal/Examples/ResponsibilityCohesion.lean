@@ -78,15 +78,18 @@ theorem horizontalExtractors_vertical_slice_wins :
   rw [horizontalExtractors.split_lt_merged_iff, horizontalExtractors_crossContamination]
   norm_num [horizontalExtractors]
 
-/-! ### 3. Hierarchical `cx.extract-ir` Additive Rollup -/
+/-! ### 3. Hierarchical `cx.extract-ir` Additive Rollup (`own` + `children`) -/
 
-/-- An implementation tracking per-language cost contributions (`ts`, `rust`, `python`). -/
+/-- An implementation tracking cross-cutting orchestration/AST metrics (`ownCost`) plus
+per-language cost contributions (`ts`, `rust`, `python`). -/
 structure ExtractIRImpl where
+  ownCost : ℕ
   tsCost : ℕ
   rustCost : ℕ
   pyCost : ℕ
 
 inductive ExtractIRReq
+  | ownCore
   | leaf (lang : ExtractorLang)
   | parentExtractIR
   deriving DecidableEq
@@ -104,68 +107,71 @@ def langImplCost (i : ExtractIRImpl) : ExtractorLang → ℕ
 
 def extractIRSystem : ComplexitySystem ExtractIRImpl ExtractIRReq where
   Satisfies i
+    | .ownCore => 6 ≤ i.ownCost
     | .leaf l => langMinCost l ≤ langImplCost i l
-    | .parentExtractIR => ∀ l : ExtractorLang, langMinCost l ≤ langImplCost i l
-  cost i := ((i.tsCost + i.rustCost + i.pyCost : ℕ) : NNReal)
+    | .parentExtractIR => 6 ≤ i.ownCost ∧ ∀ l : ExtractorLang, langMinCost l ≤ langImplCost i l
+  cost i := ((i.ownCost + i.tsCost + i.rustCost + i.pyCost : ℕ) : NNReal)
 
 def allLangs : Finset ExtractorLang := {.ts, .rust, .python}
 
+def projOwn (i : ExtractIRImpl) : ExtractIRImpl := ⟨i.ownCost, 0, 0, 0⟩
+
 def projLang : ExtractorLang → ExtractIRImpl → ExtractIRImpl
-  | .ts, i => ⟨i.tsCost, 0, 0⟩
-  | .rust, i => ⟨0, i.rustCost, 0⟩
-  | .python, i => ⟨0, 0, i.pyCost⟩
+  | .ts, i => ⟨0, i.tsCost, 0, 0⟩
+  | .rust, i => ⟨0, 0, i.rustCost, 0⟩
+  | .python, i => ⟨0, 0, 0, i.pyCost⟩
 
-def composeLangs (f : ExtractorLang → ExtractIRImpl) : ExtractIRImpl :=
-  ⟨(f .ts).tsCost, (f .rust).rustCost, (f .python).pyCost⟩
+def composeExtractIR (i₀ : ExtractIRImpl) (f : ExtractorLang → ExtractIRImpl) : ExtractIRImpl :=
+  ⟨i₀.ownCost, (f .ts).tsCost, (f .rust).rustCost, (f .python).pyCost⟩
 
-theorem extractIR_isFamilyConjunction :
-    extractIRSystem.IsFamilyConjunction allLangs ExtractIRReq.leaf .parentExtractIR := by
+theorem extractIR_isHierarchicalDecomp :
+    extractIRSystem.IsHierarchicalDecomp .ownCore allLangs ExtractIRReq.leaf .parentExtractIR := by
   intro i
   constructor
-  · intro h l _
-    exact h l
-  · intro h l
-    exact h l (by cases l <;> decide)
+  · rintro ⟨hown, hlangs⟩
+    exact ⟨hown, fun l _ => hlangs l⟩
+  · rintro ⟨hown, hlangs⟩
+    exact ⟨hown, fun l => hlangs l (by cases l <;> decide)⟩
 
 theorem extractIR_exact_intrinsic_rollup :
     extractIRSystem.intrinsic .parentExtractIR =
+      extractIRSystem.intrinsic .ownCore +
       allLangs.sum (fun l => extractIRSystem.intrinsic (.leaf l)) := by
-  refine extractIRSystem.intrinsic_eq_sum_of_orthogonal
-    (hne := ⟨.ts, by decide⟩)
-    extractIR_isFamilyConjunction
-    composeLangs ?_ ?_ projLang ?_ ?_
-  · intro f
-    change (((f .ts).tsCost + (f .rust).rustCost + (f .python).pyCost : ℕ) : NNReal) ≤
-      allLangs.sum fun l =>
-        (((f l).tsCost + (f l).rustCost + (f l).pyCost : ℕ) : NNReal)
-    have hsum : allLangs.sum (fun l =>
-        (((f l).tsCost + (f l).rustCost + (f l).pyCost : ℕ) : NNReal)) =
-        (((f .ts).tsCost + (f .ts).rustCost + (f .ts).pyCost : ℕ) : NNReal) +
-        (((f .rust).tsCost + (f .rust).rustCost + (f .rust).pyCost : ℕ) : NNReal) +
-        (((f .python).tsCost + (f .python).rustCost + (f .python).pyCost : ℕ) : NNReal) := by
+  refine extractIRSystem.intrinsic_eq_own_add_sum_of_orthogonal
+    extractIR_isHierarchicalDecomp
+    composeExtractIR ?_ ?_ projOwn projLang ?_ ?_
+  · intro i₀ f
+    change (((i₀.ownCost + (f .ts).tsCost + (f .rust).rustCost + (f .python).pyCost : ℕ) : NNReal)) ≤
+      extractIRSystem.cost i₀ +
+      allLangs.sum fun l => extractIRSystem.cost (f l)
+    have hsum : allLangs.sum (fun l => extractIRSystem.cost (f l)) =
+        extractIRSystem.cost (f .ts) + extractIRSystem.cost (f .rust) + extractIRSystem.cost (f .python) := by
       simp [allLangs, add_assoc]
     rw [hsum]
+    dsimp [extractIRSystem]
     norm_cast
     omega
-  · intro f hf l hl
-    cases l <;> exact hf _ hl
-  · intro i hi l hl
-    cases l <;> exact hi _
+  · intro i₀ f hown hf
+    exact ⟨hown, fun l hl => by cases l <;> exact hf _ hl⟩
+  · intro i hi
+    exact ⟨hi.1, fun l _ => by cases l <;> exact hi.2 _⟩
   · intro i _
-    have hsum : allLangs.sum (fun l => extractIRSystem.cost (projLang l i)) =
+    have hsum : extractIRSystem.cost (projOwn i) +
+        allLangs.sum (fun l => extractIRSystem.cost (projLang l i)) =
         extractIRSystem.cost i := by
-      simp [allLangs, projLang, extractIRSystem, add_assoc]
+      simp [allLangs, projOwn, projLang, extractIRSystem, add_assoc]
     exact le_of_eq hsum
 
 theorem extractIR_exact_extrinsic_rollup {i : ExtractIRImpl}
     (hi : extractIRSystem.Satisfies i .parentExtractIR) :
     extractIRSystem.extrinsic i .parentExtractIR =
+      extractIRSystem.extrinsic (projOwn i) .ownCore +
       allLangs.sum (fun l => extractIRSystem.extrinsic (projLang l i) (.leaf l)) := by
-  refine extractIRSystem.extrinsic_eq_sum_of_orthogonal projLang
-    extractIR_exact_intrinsic_rollup hi
-    (fun l _ => by cases l <;> exact hi _)
+  refine extractIRSystem.extrinsic_eq_own_add_sum_of_orthogonal projOwn projLang
+    extractIR_exact_intrinsic_rollup hi hi.1
+    (fun l _ => by cases l <;> exact hi.2 _)
     ?_
-  simp [allLangs, projLang, extractIRSystem, add_assoc]
+  simp [allLangs, projOwn, projLang, extractIRSystem, add_assoc]
 
 /-! ### 4. HIPAA Cross-Layer Delegation Zero Local Budget -/
 

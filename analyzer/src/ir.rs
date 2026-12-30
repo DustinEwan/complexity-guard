@@ -362,6 +362,8 @@ pub struct ChildRequirementRollup {
     pub delegated_layer: Option<String>,
     pub self_cyclomatic: u64,
     pub self_cognitive: u64,
+    pub subtree_cyclomatic: u64,
+    pub subtree_cognitive: u64,
     pub total_cyclomatic: u64,
     pub total_cognitive: u64,
     pub symbol_count: usize,
@@ -376,6 +378,8 @@ pub struct RequirementQueryMatch {
     pub delegated_layer: Option<String>,
     pub self_cyclomatic: u64,
     pub self_cognitive: u64,
+    pub subtree_cyclomatic: u64,
+    pub subtree_cognitive: u64,
     pub total_cyclomatic: u64,
     pub total_cognitive: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
