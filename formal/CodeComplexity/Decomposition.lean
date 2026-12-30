@@ -427,6 +427,66 @@ theorem optimal_retire_subset_extrinsic {ι : Type*} [DecidableEq ι]
     exact S.intrinsic_ne_top_of_satisfiable ⟨i, hret.1⟩
   exact ENNReal.add_sub_cancel_left hfin
 
+/-! ### Non-Orthogonal Decomposition: Marginal Intrinsic Complexity Under Shared Reuse -/
+
+/-- **Marginal Intrinsic Complexity** `ΔI(parent | parent')`: the exact intrinsic
+complexity attributable to the retired requirements separating `parent` from `parent'`.
+* For orthogonal requirements: equals `∑ r ∈ retired, I(sub r)`.
+* For shared reuse (subadditive): strictly `< ∑ r ∈ retired, I(sub r)` (shared utilities
+  stay intrinsic for the surviving requirements!).
+* For coupled interactions (superadditive): strictly `> ∑ r ∈ retired, I(sub r)` (retiring
+  one side also converts interaction glue into extrinsic complexity!). -/
+noncomputable def marginalIntrinsic (parent parent' : Problem) : ℝ≥0∞ :=
+  S.intrinsic parent - S.intrinsic parent'
+
+/-- **General Non-Orthogonal Subset Retirement Theorem:**
+Without assuming orthogonality (works equally for shared reuse AND coupled interactions!),
+retiring any subset `retired ⊆ reqs` from an optimal implementation `i` of `parent`
+converts *exactly* `marginalIntrinsic parent parent'` into extrinsic complexity. -/
+theorem optimal_retire_subset_eq_marginal {ι : Type*} [DecidableEq ι]
+    {own : Problem} {reqs retired : Finset ι} {sub : ι → Problem} {parent parent' : Problem}
+    (hfull : S.IsHierarchicalDecomp own reqs sub parent)
+    (hrem : S.IsHierarchicalDecomp own (reqs \ retired) sub parent')
+    {i : Impl} (hopt : S.IsOptimal i parent) :
+    S.Satisfies i parent' ∧
+    S.extrinsic i parent' = S.marginalIntrinsic parent parent' :=
+  S.optimal_becomes_extrinsic_on_retirement (S.refines_of_retire_subset hfull hrem) hopt
+
+/-- **Shared-Reuse Protection Bound:**
+Whenever implementations of the surviving spec `parent'` and the retired sub-requirements
+`retired` can be composed without interaction overhead (`cost (compose i' f) ≤ cost i' +
+∑ r ∈ retired, cost (f r)`), the marginal extrinsic complexity released upon retiring
+`retired` is **at most** `∑ r ∈ retired, I(sub r)` (shared utilities needed by `parent'`
+remain protected as intrinsic!). -/
+theorem marginalIntrinsic_le_sum_of_compose {ι : Type*} [DecidableEq ι]
+    {own : Problem} {reqs retired : Finset ι} {sub : ι → Problem} {parent parent' : Problem}
+    (hsub_ret : retired ⊆ reqs)
+    (hfull : S.IsHierarchicalDecomp own reqs sub parent)
+    (hrem : S.IsHierarchicalDecomp own (reqs \ retired) sub parent')
+    (compose : Impl → (ι → Impl) → Impl)
+    (hcost : ∀ i' f, S.cost (compose i' f) ≤ S.cost i' + retired.sum fun r => S.cost (f r))
+    (hsat : ∀ i' f, S.Satisfies i' parent' → (∀ r ∈ retired, S.Satisfies (f r) (sub r)) →
+      S.Satisfies (compose i' f) parent' ∧ ∀ r ∈ retired, S.Satisfies (compose i' f) (sub r)) :
+    S.marginalIntrinsic parent parent' ≤ retired.sum fun r => S.intrinsic (sub r) := by
+  -- Express `parent` as `IsHierarchicalDecomp parent' retired sub parent`!
+  have hdecomp : S.IsHierarchicalDecomp parent' retired sub parent := by
+    intro i
+    rw [hfull i, hrem i]
+    constructor
+    · rintro ⟨hown, hall⟩
+      exact ⟨⟨hown, fun r hr => hall r (Finset.mem_sdiff.mp hr).1⟩,
+        fun r hr => hall r (hsub_ret hr)⟩
+    · rintro ⟨⟨hown, hsurv⟩, hret⟩
+      refine ⟨hown, fun r hr => ?_⟩
+      by_cases hr_ret : r ∈ retired
+      · exact hret r hr_ret
+      · exact hsurv r (Finset.mem_sdiff.mpr ⟨hr, hr_ret⟩)
+  have hle : S.intrinsic parent ≤
+      S.intrinsic parent' + retired.sum fun r => S.intrinsic (sub r) :=
+    S.intrinsic_le_own_add_sum hdecomp compose hcost hsat
+  unfold marginalIntrinsic
+  exact tsub_le_iff_left.mpr hle
+
 /-! ### Cross-Layer Delegation (Zero Local Budget for Externally-Delegated Requirements) -/
 
 /-- A two-layer system coupling a local application implementation (`ImplLocal`) with an

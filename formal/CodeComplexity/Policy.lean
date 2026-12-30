@@ -249,6 +249,59 @@ theorem ratchet_zero_allowance_iff {policy : ComplexityPolicy Id}
 
 end ComplexityPolicy
 
+/-! ### Separating Certified Extrinsic Debt from Structural Readability Policies -/
+
+/-- A governance configuration separating two epistemically distinct categories of checks:
+* `debtPolicy`: governs **certified extrinsic complexity** (`ReductionChain`, provably a
+  lower bound on `extrinsic i P` with zero false positives).
+* `acceptedStyleViolations`: explicitly waived **structural/readability policy checks**
+  (e.g., per-function cognitive/cyclomatic budgets) that enforce team conventions without
+  claiming to prove a lower bound on global `extrinsic i P`. -/
+structure CombinedPolicy (Id : Type*) where
+  debtPolicy : ComplexityPolicy Id
+  acceptedStyleViolations : Finset Id
+
+namespace CombinedPolicy
+
+variable {S} {Behavior : Type*} {O : Impl → Behavior} {Id : Type*} [DecidableEq Id]
+
+/-- Unwaived readability/structural policy violations (disjoint from certified savings). -/
+def actionableStyleViolations (policy : CombinedPolicy Id) (styleViolations : Finset Id) :
+    Finset Id :=
+  styleViolations \ policy.acceptedStyleViolations
+
+/-- Combined CI gate: both certified extrinsic debt is within allowance AND every
+structural/readability policy violation is explicitly waived. -/
+def passes (policy : CombinedPolicy Id) {i : Impl}
+    (c : S.ReductionChain O Id i) (styleViolations : Finset Id) : Prop :=
+  policy.debtPolicy.passes c ∧ policy.actionableStyleViolations styleViolations = ∅
+
+/-- **Epistemic Soundness / Non-Corruption Theorem:**
+Style/readability policy violations NEVER inflate or corrupt the certified extrinsic
+lower bound: regardless of `styleViolations`, certified debt remains strictly bounded
+by true `extrinsic i P`. -/
+theorem certified_debt_independent_of_style (policy : CombinedPolicy Id)
+    {i : Impl} (c : S.ReductionChain O Id i) (_styleViolations : Finset Id)
+    {P : Problem} (hresp : S.RespectsBoundary O P) (hsat : S.Satisfies i P) :
+    ((policy.debtPolicy.acceptedSavings c + policy.debtPolicy.actionableSavings c : NNReal) : ℝ≥0∞) ≤
+      S.extrinsic i P :=
+  policy.debtPolicy.accepted_add_actionable_le_extrinsic c hresp hsat
+
+/-- **Combined Zero-Allowance CI Ratchet Theorem:**
+With `debtPolicy.allowance = 0`, the combined gate passes iff **every** certified finding
+is accepted in `debtPolicy.accepted` AND **every** structural/readability violation is
+accepted in `acceptedStyleViolations`. -/
+theorem combined_ratchet_iff {policy : CombinedPolicy Id}
+    (hzero : policy.debtPolicy.allowance = 0)
+    {i : Impl} (c : S.ReductionChain O Id i) (styleViolations : Finset Id) :
+    policy.passes c styleViolations ↔
+      c.findingIds ⊆ policy.debtPolicy.accepted ∧
+      styleViolations ⊆ policy.acceptedStyleViolations := by
+  unfold passes actionableStyleViolations
+  rw [policy.debtPolicy.ratchet_zero_allowance_iff hzero c, Finset.sdiff_eq_empty_iff_subset]
+
+end CombinedPolicy
+
 end ComplexitySystem
 
 end CodeComplexity

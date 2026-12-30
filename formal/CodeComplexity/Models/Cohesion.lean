@@ -702,6 +702,85 @@ theorem hub_and_spoke_split_lt_trivial (G : PartitionGraph) (H : Finset ℕ) (pa
     omega
   omega
 
+/-- **Two-Sided Over-Fragmentation (Merge) Criterion:**
+Merging a fragmented partition `part` back into the single container `trivialPart` strictly
+reduces total partitioning cost iff the cut + ceremony overhead strictly exceeds the
+eliminated co-location (`coLocationSaved G part < ceremonyCost G part + cutCost G part`).
+Thus `partitionCost` penalizes **both** under-split kitchen sinks and over-fragmented
+micro-files using the exact same objective. -/
+theorem trivial_lt_partitionCost_iff (G : PartitionGraph) (part : ℕ → ℕ) :
+    G.partitionCost trivialPart < G.partitionCost part ↔
+      G.coLocationSaved part < G.ceremonyCost part + G.cutCost part := by
+  rw [G.partitionCost_trivial]
+  have hcons := G.coLocation_add_saved part
+  unfold partitionCost
+  omega
+
 end PartitionGraph
+
+/-! ### Part 4: Certified Two-Sided Cohesion `ComplexitySystem` and `SoundReduction` -/
+
+/-- A concrete partitioned implementation: an underlying dependency graph `graph` together
+with its current container partition `part` (e.g., module/directory/requirement grouping). -/
+structure PartitionedGraph where
+  graph : PartitionGraph
+  part : ℕ → ℕ
+
+/-- Observation boundary exposing the underlying dependency/behavior graph `pg.graph`
+while abstracting away how nodes are grouped into containers (`pg.part`). -/
+def observePartitionGraph (pg : PartitionedGraph) : PartitionGraph :=
+  pg.graph
+
+/-- Extensional specification depending only on the underlying behavior graph (invariant
+under splitting kitchen sinks or merging over-fragmented micro-files). -/
+abbrev PartitionSpec := PartitionGraph → Prop
+
+/-- Complexity system for container partitioning using `PartitionGraph.partitionCost`. -/
+def partitionSystem : ComplexitySystem PartitionedGraph PartitionSpec where
+  Satisfies pg P := P pg.graph
+  cost pg := (pg.graph.partitionCost pg.part : NNReal)
+
+theorem partitionSystem_respects_graph (P : PartitionSpec) :
+    partitionSystem.RespectsBoundary observePartitionGraph P := by
+  intro pg₁ pg₂ hobs hsat
+  change P (observePartitionGraph pg₂)
+  rw [← hobs]
+  exact hsat
+
+/-- **Certified Two-Sided Repartitioning Detector (`repartitionReduction`):**
+Given any candidate partition proposer `propose : PartitionGraph → (ℕ → ℕ)` (whether a
+**split** breaking up a kitchen sink or a **merge** consolidating over-fragmented
+micro-files), fires iff `propose pg.graph` strictly lowers `partitionCost`.
+* **Zero False Positives:** Every firing lifts via `SoundReduction.zero_false_positives` to
+  certify a strict lower bound on `extrinsic pg P` across *every* behavior-respecting spec `P`. -/
+def repartitionReduction (propose : PartitionGraph → (ℕ → ℕ)) :
+    partitionSystem.SoundReduction observePartitionGraph where
+  apply pg :=
+    let cand := propose pg.graph
+    if pg.graph.partitionCost cand < pg.graph.partitionCost pg.part then
+      some (PartitionedGraph.mk pg.graph cand)
+    else
+      none
+  sound pg pg' h := by
+    dsimp only at h
+    split_ifs at h with hlt
+    cases h
+    refine ⟨rfl, ?_⟩
+    change ((pg.graph.partitionCost (propose pg.graph) : ℕ) : NNReal) <
+      ((pg.graph.partitionCost pg.part : ℕ) : NNReal)
+    exact_mod_cast hlt
+
+/-- **Protection of Optimal Partitions:** Whenever no improvement is achieved by `propose`
+(e.g. a dense Kalman filter under `trivialPart`, or an already-clean vertical slice),
+`repartitionReduction propose` is mathematically guaranteed not to fire. -/
+theorem repartitionReduction_protects_optimal (propose : PartitionGraph → (ℕ → ℕ))
+    {pg : PartitionedGraph}
+    (hopt : pg.graph.partitionCost pg.part ≤ pg.graph.partitionCost (propose pg.graph)) :
+    (repartitionReduction propose).apply pg = none := by
+  change (if pg.graph.partitionCost (propose pg.graph) < pg.graph.partitionCost pg.part then
+    some (PartitionedGraph.mk pg.graph (propose pg.graph)) else none) = none
+  have hnot : ¬ pg.graph.partitionCost (propose pg.graph) < pg.graph.partitionCost pg.part :=
+    Nat.not_lt.mpr hopt
+  simp [hnot]
 
 end CodeComplexity.Models

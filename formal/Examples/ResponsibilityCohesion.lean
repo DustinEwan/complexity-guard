@@ -388,4 +388,165 @@ theorem extractIR_retire_python_flips_8_to_extrinsic :
   rw [hres.2]
   simp [hI_py]
 
+/-! ### 7. Two-Sided Cohesion `SoundReduction` (Kitchen Sink AND Over-Fragmentation) -/
+
+/-- **Under-Split Kitchen Sink Certified:** `repartitionReduction` fires on the merged
+3-language extractor and proves strictly positive extrinsic complexity for every spec `P`. -/
+theorem hubAndSpoke_certified_extrinsic {P : PartitionSpec}
+    (hsat : partitionSystem.Satisfies ⟨hubAndSpokeExtractors, PartitionGraph.trivialPart⟩ P) :
+    0 < partitionSystem.extrinsic ⟨hubAndSpokeExtractors, PartitionGraph.trivialPart⟩ P := by
+  have hlt := hubAndSpokeExtractors_vertical_slice_wins
+  have hfire : (repartitionReduction (fun _ => verticalSlicePart)).apply
+      ⟨hubAndSpokeExtractors, PartitionGraph.trivialPart⟩ =
+      some ⟨hubAndSpokeExtractors, verticalSlicePart⟩ := by
+    change (if hubAndSpokeExtractors.partitionCost verticalSlicePart <
+        hubAndSpokeExtractors.partitionCost PartitionGraph.trivialPart then
+      some (PartitionedGraph.mk hubAndSpokeExtractors verticalSlicePart) else none) = _
+    simp [hlt]
+  exact ((repartitionReduction (fun _ => verticalSlicePart)).zero_false_positives
+    hfire (partitionSystem_respects_graph P) hsat).2
+
+/-- **Over-Fragmented Micro-Files Certified:** Splitting the dense 3-stage Kalman filter
+into 3 separate files (`part = id`) incurs heavy cut edges + ceremony (`120 + 20 > 54`),
+so `repartitionReduction (fun _ => trivialPart)` fires to merge them and certifies
+strictly positive over-fragmentation extrinsic complexity! -/
+theorem fragmented_kalman_certified_extrinsic {P : PartitionSpec}
+    (hsat : partitionSystem.Satisfies ⟨kalmanPartitionGraph, id⟩ P) :
+    0 < partitionSystem.extrinsic ⟨kalmanPartitionGraph, id⟩ P := by
+  have hlt : kalmanPartitionGraph.partitionCost PartitionGraph.trivialPart <
+      kalmanPartitionGraph.partitionCost id := by
+    rw [kalmanPartitionGraph.trivial_lt_partitionCost_iff]
+    decide
+  have hfire : (repartitionReduction (fun _ => PartitionGraph.trivialPart)).apply
+      ⟨kalmanPartitionGraph, id⟩ =
+      some ⟨kalmanPartitionGraph, PartitionGraph.trivialPart⟩ := by
+    change (if kalmanPartitionGraph.partitionCost PartitionGraph.trivialPart <
+        kalmanPartitionGraph.partitionCost id then
+      some (PartitionedGraph.mk kalmanPartitionGraph PartitionGraph.trivialPart) else none) = _
+    simp [hlt]
+  exact ((repartitionReduction (fun _ => PartitionGraph.trivialPart)).zero_false_positives
+    hfire (partitionSystem_respects_graph P) hsat).2
+
+/-! ### 8. Cycle Volatility Amplification vs. Dependency Inversion Firewall -/
+
+/-- A 3-module runtime dependency cycle (`0 → 1 → 2 → 0`) with volatilities `3, 4, 5`. -/
+def cyclicThreeNodeGraph : ArchGraph where
+  nodes := {0, 1, 2}
+  deps
+    | 0 => {1}
+    | 1 => {2}
+    | 2 => {0}
+    | _ => ∅
+  role := fun _ => .concrete
+  implCost := fun _ => 5
+  surface := fun _ => 2
+  volatility
+    | 0 => 3
+    | 1 => 4
+    | 2 => 5
+    | _ => 0
+  roots := {0}
+
+/-- In the leaky 3-node cycle, every member absorbs the full combined volatility (`12`),
+amplifying aggregate volatility exposure to `≥ 36`; turning node `0` into an encapsulating
+Dependency Inversion firewall (`leaky 0 = false`) immediately cuts `0`'s volatility to `3`. -/
+theorem cyclic_amplification_vs_dip_firewall :
+    (∀ u ∈ ({0, 1, 2} : Finset ℕ),
+      12 ≤ cyclicThreeNodeGraph.cycleSafeVolatility (fun _ => true) u) ∧
+    36 ≤ ({0, 1, 2} : Finset ℕ).sum
+      (cyclicThreeNodeGraph.cycleSafeVolatility (fun _ => true)) ∧
+    cyclicThreeNodeGraph.cycleSafeVolatility (fun u => u != 0) 0 = 3 := by
+  have h01 : cyclicThreeNodeGraph.LeakyReaches (fun _ => true) 0 1 :=
+    Relation.ReflTransGen.single ⟨by decide, by decide, rfl, by decide⟩
+  have h12 : cyclicThreeNodeGraph.LeakyReaches (fun _ => true) 1 2 :=
+    Relation.ReflTransGen.single ⟨by decide, by decide, rfl, by decide⟩
+  have h20 : cyclicThreeNodeGraph.LeakyReaches (fun _ => true) 2 0 :=
+    Relation.ReflTransGen.single ⟨by decide, by decide, rfl, by decide⟩
+  have hSCC : ∀ u ∈ ({0, 1, 2} : Finset ℕ), ∀ v ∈ ({0, 1, 2} : Finset ℕ),
+      cyclicThreeNodeGraph.LeakyReaches (fun _ => true) u v := by
+    intro u hu v hv
+    simp only [Finset.mem_insert, Finset.mem_singleton] at hu hv
+    rcases hu with rfl | rfl | rfl <;> rcases hv with rfl | rfl | rfl
+    · exact Relation.ReflTransGen.refl
+    · exact h01
+    · exact h01.trans h12
+    · exact h12.trans h20
+    · exact Relation.ReflTransGen.refl
+    · exact h12
+    · exact h20
+    · exact h20.trans h01
+    · exact Relation.ReflTransGen.refl
+  have hamp := cyclicThreeNodeGraph.cycle_amplifies_volatility (fun _ => true)
+    (C := {0, 1, 2}) (by decide) hSCC
+  have hsum : ({0, 1, 2} : Finset ℕ).sum cyclicThreeNodeGraph.volatility = 12 := by decide
+  have hcard : ({0, 1, 2} : Finset ℕ).card = 3 := by decide
+  rw [hsum, hcard] at hamp
+  refine ⟨hamp.1, hamp.2, ?_⟩
+  exact cyclicThreeNodeGraph.cycleSafeVolatility_encapsulated (fun u => u != 0)
+    (u := 0) (by decide) (by decide)
+
+/-! ### 9. Shared Reuse: Marginal Retirement Strictly Less Than Standalone Intrinsic Cost -/
+
+/-- Implementation with a shared utility (`sharedCost`, required by both `ts` and `rust`)
+plus exclusive per-language code (`tsExcl`, `rustExcl`). -/
+structure SharedUtilImpl where
+  sharedCost : ℕ
+  tsExcl : ℕ
+  rustExcl : ℕ
+
+inductive SharedUtilReq
+  | ts
+  | rust
+  | both
+  deriving DecidableEq
+
+/-- `ts` needs `shared ≥ 5 ∧ tsExcl ≥ 10` (`I = 15`); `rust` needs `shared ≥ 5 ∧ rustExcl ≥ 12`
+(`I = 17`); `both` needs `shared ≥ 5 ∧ tsExcl ≥ 10 ∧ rustExcl ≥ 12` (`I = 27 < 15 + 17`). -/
+def sharedUtilSystem : ComplexitySystem SharedUtilImpl SharedUtilReq where
+  Satisfies i
+    | .ts => 5 ≤ i.sharedCost ∧ 10 ≤ i.tsExcl
+    | .rust => 5 ≤ i.sharedCost ∧ 12 ≤ i.rustExcl
+    | .both => 5 ≤ i.sharedCost ∧ 10 ≤ i.tsExcl ∧ 12 ≤ i.rustExcl
+  cost i := ((i.sharedCost + i.tsExcl + i.rustExcl : ℕ) : NNReal)
+
+/-- When `rust` is retired from an optimal implementation of `both`, only Rust's *marginal*
+intrinsic cost (`12`) flips to extrinsic—strictly less than `I(rust) = 17`, because the
+shared utility (`5`) remains intrinsic for surviving `ts`! -/
+theorem shared_util_retire_rust_protects_shared :
+    sharedUtilSystem.marginalIntrinsic .both .ts = (12 : ℝ≥0∞) ∧
+    sharedUtilSystem.marginalIntrinsic .both .ts < sharedUtilSystem.intrinsic .rust := by
+  have hI_ts : sharedUtilSystem.intrinsic .ts = 15 := by
+    apply le_antisymm
+    · exact sharedUtilSystem.intrinsic_le_cost (i := ⟨5, 10, 0⟩) ⟨by decide, by decide⟩
+    · rw [sharedUtilSystem.le_intrinsic_iff]
+      intro i ⟨hs, ht⟩
+      change ((15 : ℕ) : ℝ≥0∞) ≤ ((i.sharedCost + i.tsExcl + i.rustExcl : ℕ) : ℝ≥0∞)
+      exact_mod_cast (show 15 ≤ i.sharedCost + i.tsExcl + i.rustExcl by omega)
+  have hI_rust : sharedUtilSystem.intrinsic .rust = 17 := by
+    apply le_antisymm
+    · exact sharedUtilSystem.intrinsic_le_cost (i := ⟨5, 0, 12⟩) ⟨by decide, by decide⟩
+    · rw [sharedUtilSystem.le_intrinsic_iff]
+      intro i ⟨hs, hr⟩
+      change ((17 : ℕ) : ℝ≥0∞) ≤ ((i.sharedCost + i.tsExcl + i.rustExcl : ℕ) : ℝ≥0∞)
+      exact_mod_cast (show 17 ≤ i.sharedCost + i.tsExcl + i.rustExcl by omega)
+  have hI_both : sharedUtilSystem.intrinsic .both = 27 := by
+    apply le_antisymm
+    · exact sharedUtilSystem.intrinsic_le_cost (i := ⟨5, 10, 12⟩) ⟨by decide, by decide, by decide⟩
+    · rw [sharedUtilSystem.le_intrinsic_iff]
+      intro i ⟨hs, ht, hr⟩
+      change ((27 : ℕ) : ℝ≥0∞) ≤ ((i.sharedCost + i.tsExcl + i.rustExcl : ℕ) : ℝ≥0∞)
+      exact_mod_cast (show 27 ≤ i.sharedCost + i.tsExcl + i.rustExcl by omega)
+  have hmarg : sharedUtilSystem.marginalIntrinsic .both .ts = (12 : ℝ≥0∞) := by
+    unfold ComplexitySystem.marginalIntrinsic
+    rw [hI_both, hI_ts]
+    change ((27 : NNReal) : ℝ≥0∞) - ((15 : NNReal) : ℝ≥0∞) = ((12 : NNReal) : ℝ≥0∞)
+    rw [← ENNReal.coe_sub]
+    apply congrArg (fun x : NNReal => (x : ℝ≥0∞))
+    apply add_left_cancel (a := (15 : NNReal))
+    rw [add_tsub_cancel_of_le (by norm_num)]
+    norm_num
+  refine ⟨hmarg, ?_⟩
+  rw [hmarg, hI_rust]
+  norm_num
+
 end CodeComplexity.Examples

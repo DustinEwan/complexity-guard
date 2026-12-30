@@ -2,7 +2,7 @@ module
 
 public import CodeComplexity.Witness
 public import Mathlib.Data.Finset.Basic
-public import Mathlib.Algebra.BigOperators.Group.Finset.Basic
+public import Mathlib.Algebra.Order.BigOperators.Group.Finset
 
 /-!
 # Model 3: Architectural Boundaries (Hexagonal / Clean Architecture vs. Extrinsic Ceremony)
@@ -505,5 +505,172 @@ theorem propagatedVolatility_leaky_ge (G : ArchGraph) (leaky : ℕ → Bool) {u 
       exact Nat.le_add_right _ _
     have hv_le := volatility_le_propagatedVolatilityStep G leaky k v
     omega
+
+/-! ### Part 5: Cycle-Safe Transitive Volatility, Cyclic Coupling Amplification, and DIP -/
+
+namespace ArchGraph
+
+/-- One leaky propagation step inside `G.nodes`: `u` is leaky and depends on `v`. -/
+def leakyStep (G : ArchGraph) (leaky : ℕ → Bool) (u v : ℕ) : Prop :=
+  u ∈ G.nodes ∧ v ∈ G.nodes ∧ leaky u = true ∧ v ∈ G.deps u
+
+/-- Transitive leaky reachability from `u` to `v` in `G`. -/
+def LeakyReaches (G : ArchGraph) (leaky : ℕ → Bool) (u v : ℕ) : Prop :=
+  Relation.ReflTransGen (G.leakyStep leaky) u v
+
+/-- One BFS expansion step along leaky edges inside `G.nodes`. -/
+def stepLeaky (G : ArchGraph) (leaky : ℕ → Bool) (S : Finset ℕ) : Finset ℕ :=
+  S ∪ S.biUnion fun u => if leaky u then G.deps u ∩ G.nodes else ∅
+
+/-- Nodes leaky-reachable from `u` (when `u ∈ G.nodes`) in at most `k` hops. -/
+def leakyReachSteps (G : ArchGraph) (leaky : ℕ → Bool) (u : ℕ) : ℕ → Finset ℕ
+  | 0 => if u ∈ G.nodes then {u} else ∅
+  | k + 1 => G.stepLeaky leaky (G.leakyReachSteps leaky u k)
+
+/-- Executable, cycle-safe set of all nodes whose volatility leaks into `u`
+(matching `Verifier.lean`'s cycle-safe `effVolatility` without double-counting cycles). -/
+def leakyReachableSet (G : ArchGraph) (leaky : ℕ → Bool) (u : ℕ) : Finset ℕ :=
+  G.leakyReachSteps leaky u G.nodes.card
+
+/-- **Cycle-Safe Effective Volatility:** Sum of intrinsic volatilities over the finite
+set of nodes leaky-reachable from `u` (each node counted at most once, even on cycles). -/
+def cycleSafeVolatility (G : ArchGraph) (leaky : ℕ → Bool) (u : ℕ) : ℕ :=
+  (G.leakyReachableSet leaky u).sum G.volatility
+
+theorem stepLeaky_subset (G : ArchGraph) (leaky : ℕ → Bool) {S : Finset ℕ}
+    (hS : S ⊆ G.nodes) : G.stepLeaky leaky S ⊆ G.nodes := by
+  intro x hx
+  simp only [stepLeaky, Finset.mem_union, Finset.mem_biUnion] at hx
+  rcases hx with hx | ⟨w, _, hwx⟩
+  · exact hS hx
+  · split_ifs at hwx
+    · exact (Finset.mem_inter.mp hwx).2
+    · exact absurd hwx (Finset.notMem_empty _)
+
+theorem leakyReachSteps_subset_nodes (G : ArchGraph) (leaky : ℕ → Bool) (u : ℕ) :
+    ∀ k, G.leakyReachSteps leaky u k ⊆ G.nodes
+  | 0 => by
+    unfold leakyReachSteps
+    split_ifs with hu
+    · exact Finset.singleton_subset_iff.mpr hu
+    · exact Finset.empty_subset _
+  | k + 1 => G.stepLeaky_subset leaky (G.leakyReachSteps_subset_nodes leaky u k)
+
+theorem leakyReachSteps_mono (G : ArchGraph) (leaky : ℕ → Bool) (u : ℕ) :
+    ∀ k, G.leakyReachSteps leaky u k ⊆ G.leakyReachSteps leaky u (k + 1)
+  | _ => Finset.subset_union_left
+
+theorem leakyReachSteps_fixed_of_eq (G : ArchGraph) (leaky : ℕ → Bool) (u : ℕ) {k : ℕ}
+    (heq : G.leakyReachSteps leaky u (k + 1) = G.leakyReachSteps leaky u k) :
+    ∀ m, G.leakyReachSteps leaky u (k + m) = G.leakyReachSteps leaky u k
+  | 0 => rfl
+  | m + 1 => by
+    have ih := G.leakyReachSteps_fixed_of_eq leaky u heq m
+    change G.stepLeaky leaky (G.leakyReachSteps leaky u (k + m)) = G.leakyReachSteps leaky u k
+    rw [ih]
+    exact heq
+
+/-- By pigeonhole on `G.nodes.card`, `leakyReachableSet` is a fixpoint of `stepLeaky`. -/
+theorem leakyReachableSet_fixed (G : ArchGraph) (leaky : ℕ → Bool) (u : ℕ) :
+    G.stepLeaky leaky (G.leakyReachableSet leaky u) = G.leakyReachableSet leaky u := by
+  unfold leakyReachableSet
+  by_contra hne
+  have hstrict : ∀ k ≤ G.nodes.card,
+      (G.leakyReachSteps leaky u k).card < (G.leakyReachSteps leaky u (k + 1)).card := by
+    intro k hk
+    apply Finset.card_lt_card
+    refine Finset.ssubset_iff_subset_ne.mpr ⟨G.leakyReachSteps_mono leaky u k, fun heq => hne ?_⟩
+    have hfix := G.leakyReachSteps_fixed_of_eq leaky u heq.symm (G.nodes.card - k)
+    have hfix1 := G.leakyReachSteps_fixed_of_eq leaky u heq.symm (G.nodes.card - k + 1)
+    have hsub : k + (G.nodes.card - k) = G.nodes.card := Nat.add_sub_of_le hk
+    have hsub1 : k + (G.nodes.card - k + 1) = G.nodes.card + 1 := by omega
+    rw [hsub] at hfix
+    rw [hsub1] at hfix1
+    change G.leakyReachSteps leaky u (G.nodes.card + 1) = G.leakyReachSteps leaky u G.nodes.card
+    rw [hfix1, hfix]
+  have hgrow : ∀ k ≤ G.nodes.card + 1, k ≤ (G.leakyReachSteps leaky u k).card := by
+    intro k hk
+    induction k with
+    | zero => exact Nat.zero_le _
+    | succ k ih =>
+      have hk' : k ≤ G.nodes.card := Nat.le_of_succ_le_succ hk
+      have h1 : k ≤ (G.leakyReachSteps leaky u k).card := ih (Nat.le_succ_of_le hk')
+      have h2 := hstrict k hk'
+      omega
+  have hbig : G.nodes.card + 1 ≤ (G.leakyReachSteps leaky u (G.nodes.card + 1)).card :=
+    hgrow (G.nodes.card + 1) le_rfl
+  have hle : (G.leakyReachSteps leaky u (G.nodes.card + 1)).card ≤ G.nodes.card :=
+    Finset.card_le_card (G.leakyReachSteps_subset_nodes leaky u (G.nodes.card + 1))
+  omega
+
+theorem mem_leakyReachableSet_self (G : ArchGraph) (leaky : ℕ → Bool) {u : ℕ}
+    (hu : u ∈ G.nodes) : u ∈ G.leakyReachableSet leaky u := by
+  have h0 : u ∈ G.leakyReachSteps leaky u 0 := by
+    simp [leakyReachSteps, hu]
+  have hmono : ∀ k, G.leakyReachSteps leaky u 0 ⊆ G.leakyReachSteps leaky u k := by
+    intro k
+    induction k with
+    | zero => exact Finset.Subset.rfl
+    | succ k ih => exact Finset.Subset.trans ih (G.leakyReachSteps_mono leaky u k)
+  exact hmono G.nodes.card h0
+
+theorem mem_leakyReachableSet_of_reaches (G : ArchGraph) (leaky : ℕ → Bool) {u v : ℕ}
+    (hu : u ∈ G.nodes) (hreach : G.LeakyReaches leaky u v) :
+    v ∈ G.leakyReachableSet leaky u := by
+  induction hreach with
+  | refl => exact G.mem_leakyReachableSet_self leaky hu
+  | @tail b c _ hbc ih =>
+    rcases hbc with ⟨_, hcG, hbleaky, hbc_dep⟩
+    rw [← G.leakyReachableSet_fixed leaky u]
+    unfold stepLeaky
+    refine Finset.mem_union_right _ (Finset.mem_biUnion.mpr ⟨b, ih, ?_⟩)
+    simp [hbleaky, hbc_dep, hcG]
+
+/-- **Cycle-Safe Encapsulation Firewall (Dependency Inversion Barrier):**
+An encapsulating boundary (`leaky u = false`, `u ∈ G.nodes`) stops all downstream
+volatility propagation: `leakyReachableSet = {u}` and `cycleSafeVolatility = G.volatility u`. -/
+theorem leakyReachableSet_encapsulated (G : ArchGraph) (leaky : ℕ → Bool) {u : ℕ}
+    (hu : u ∈ G.nodes) (henc : leaky u = false) :
+    G.leakyReachableSet leaky u = {u} := by
+  have hstep : ∀ k, G.leakyReachSteps leaky u k = {u} := by
+    intro k
+    induction k with
+    | zero => simp [leakyReachSteps, hu]
+    | succ k ih =>
+      change G.stepLeaky leaky (G.leakyReachSteps leaky u k) = {u}
+      rw [ih]
+      simp [stepLeaky, henc]
+  exact hstep G.nodes.card
+
+theorem cycleSafeVolatility_encapsulated (G : ArchGraph) (leaky : ℕ → Bool) {u : ℕ}
+    (hu : u ∈ G.nodes) (henc : leaky u = false) :
+    G.cycleSafeVolatility leaky u = G.volatility u := by
+  unfold cycleSafeVolatility
+  rw [G.leakyReachableSet_encapsulated leaky hu henc, Finset.sum_singleton]
+
+/-- **Cyclic Coupling Volatility Amplification Theorem:**
+If a set of modules `C ⊆ G.nodes` forms a leaky strongly-connected cycle (every `u ∈ C`
+leaky-reaches every `v ∈ C`), then **every** member `u ∈ C` absorbs at least the combined
+volatility `C.sum G.volatility` of the entire cycle! Consequently, the cycle's aggregate
+volatility exposure across its `|C|` members is at least `C.card * C.sum G.volatility`
+—identical to merging all `|C|` modules into a single kitchen sink, even across separate files. -/
+theorem cycle_amplifies_volatility (G : ArchGraph) (leaky : ℕ → Bool) {C : Finset ℕ}
+    (hC_sub : C ⊆ G.nodes)
+    (hSCC : ∀ u ∈ C, ∀ v ∈ C, G.LeakyReaches leaky u v) :
+    (∀ u ∈ C, C.sum G.volatility ≤ G.cycleSafeVolatility leaky u) ∧
+    C.card * C.sum G.volatility ≤ C.sum (G.cycleSafeVolatility leaky) := by
+  have hper : ∀ u ∈ C, C.sum G.volatility ≤ G.cycleSafeVolatility leaky u := by
+    intro u hu
+    unfold cycleSafeVolatility
+    apply Finset.sum_le_sum_of_subset
+    intro v hv
+    exact G.mem_leakyReachableSet_of_reaches leaky (hC_sub hu) (hSCC u hu v hv)
+  refine ⟨hper, ?_⟩
+  have hconst : C.card * C.sum G.volatility = C.sum (fun _ => C.sum G.volatility) := by
+    rw [Finset.sum_const, smul_eq_mul]
+  rw [hconst]
+  exact Finset.sum_le_sum hper
+
+end ArchGraph
 
 end CodeComplexity.Models
