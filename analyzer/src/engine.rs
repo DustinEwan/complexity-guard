@@ -188,6 +188,92 @@ pub fn inline_port(ir: &ComplexityIr, port_id: &str) -> ComplexityIr {
     next
 }
 
+/// Compute non-trivial strongly connected components (`len >= 2`) via Tarjan's algorithm
+/// in deterministic lexicographic order.
+pub fn strongly_connected_components(ir: &ComplexityIr) -> Vec<Vec<String>> {
+    let active: HashSet<&str> = ir.nodes.iter().map(|n| n.id.as_str()).collect();
+    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for n in &ir.nodes {
+        let mut deps: Vec<&str> = n
+            .deps
+            .iter()
+            .map(String::as_str)
+            .filter(|d| *d != n.id.as_str() && active.contains(d))
+            .collect();
+        deps.sort_unstable();
+        deps.dedup();
+        adj.insert(n.id.as_str(), deps);
+    }
+
+    struct Tarjan<'a> {
+        index: usize,
+        indices: HashMap<&'a str, usize>,
+        lowlink: HashMap<&'a str, usize>,
+        on_stack: HashSet<&'a str>,
+        stack: Vec<&'a str>,
+        sccs: Vec<Vec<String>>,
+    }
+
+    fn strongconnect<'a>(v: &'a str, adj: &BTreeMap<&'a str, Vec<&'a str>>, t: &mut Tarjan<'a>) {
+        t.indices.insert(v, t.index);
+        t.lowlink.insert(v, t.index);
+        t.index += 1;
+        t.stack.push(v);
+        t.on_stack.insert(v);
+
+        if let Some(neighbors) = adj.get(v) {
+            for &w in neighbors {
+                if !t.indices.contains_key(w) {
+                    strongconnect(w, adj, t);
+                    let lw = t.lowlink[w];
+                    let lv = t.lowlink.get_mut(v).unwrap();
+                    if lw < *lv {
+                        *lv = lw;
+                    }
+                } else if t.on_stack.contains(w) {
+                    let iw = t.indices[w];
+                    let lv = t.lowlink.get_mut(v).unwrap();
+                    if iw < *lv {
+                        *lv = iw;
+                    }
+                }
+            }
+        }
+
+        if t.lowlink[v] == t.indices[v] {
+            let mut comp: Vec<String> = Vec::new();
+            while let Some(w) = t.stack.pop() {
+                t.on_stack.remove(w);
+                comp.push(w.to_string());
+                if w == v {
+                    break;
+                }
+            }
+            if comp.len() >= 2 {
+                comp.sort();
+                t.sccs.push(comp);
+            }
+        }
+    }
+
+    let mut state = Tarjan {
+        index: 0,
+        indices: HashMap::new(),
+        lowlink: HashMap::new(),
+        on_stack: HashSet::new(),
+        stack: Vec::new(),
+        sccs: Vec::new(),
+    };
+
+    for &v in adj.keys() {
+        if !state.indices.contains_key(v) {
+            strongconnect(v, &adj, &mut state);
+        }
+    }
+    state.sccs.sort();
+    state.sccs
+}
+
 /// Remove a single dead node from the IR (used sequentially in `ReductionChain`).
 fn remove_node(ir: &ComplexityIr, node_id: &str) -> ComplexityIr {
     let mut next = ir.clone();
@@ -292,7 +378,58 @@ pub fn analyze(
         }
     }
 
-    // Step 3: Retired Feature-Flag Specialization (`Core.optimal_becomes_extrinsic_on_retirement`
+    // Step 3: Co-Changing Cyclic Module Clusters (Tarjan SCCs with `len >= 2` and empirical
+    // co-change coupling `leaky == true`). Consolidating a co-changing cycle removes all
+    // internal cyclic edges without deleting any domain types or logic.
+    let eff_vol = propagated_volatility(&working);
+    let node_map: HashMap<&str, &IrNode> =
+        working.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    for scc in strongly_connected_components(&working) {
+        let scc_set: HashSet<&str> = scc.iter().map(String::as_str).collect();
+        let any_leaky = scc
+            .iter()
+            .filter_map(|id| node_map.get(id.as_str()))
+            .any(|n| n.leaky);
+        if !any_leaky {
+            continue;
+        }
+        let internal_cyclic_cost: u64 = scc
+            .iter()
+            .filter_map(|id| node_map.get(id.as_str()))
+            .map(|u| {
+                u.deps
+                    .iter()
+                    .filter(|d| d.as_str() != u.id.as_str() && scc_set.contains(d.as_str()))
+                    .filter_map(|d| node_map.get(d.as_str()))
+                    .map(|t| {
+                        t.surface
+                            .saturating_add(eff_vol.get(&t.id).copied().unwrap_or(0))
+                    })
+                    .fold(0u64, |a, b| a.saturating_add(b))
+            })
+            .fold(0u64, |a, b| a.saturating_add(b));
+        if internal_cyclic_cost > 0 {
+            let lead = scc[0].clone();
+            let fid = format!("cyclic-scc:{lead}");
+            let is_accepted = accepted_ids.contains(fid.as_str());
+            findings.push(CertifiedFinding {
+                id: fid,
+                kind: FindingKind::CyclicCoupling,
+                node_id: lead,
+                savings: internal_cyclic_cost,
+                confidence: ir.confidence,
+                accepted: is_accepted,
+                reason: format!(
+                    "Co-changing cyclic module cluster ({} modules: {}); consolidating removes {} units of internal cyclic coupling.",
+                    scc.len(),
+                    scc.join(", "),
+                    internal_cyclic_cost
+                ),
+            });
+        }
+    }
+
+    // Step 4: Retired Feature-Flag Specialization (`Core.optimal_becomes_extrinsic_on_retirement`
     // + `Boundary.specialization_savings_le_internalExtrinsic`).
     let mut active_flags_set: BTreeSet<String> = BTreeSet::new();
     for node in &working.nodes {
@@ -397,6 +534,28 @@ pub fn explain_boundary(ir: &ComplexityIr, node_id: &str) -> Option<BoundaryExpl
             explanation: format!(
                 "Protected by non-functional boundary aspects ({:?}); functional-only inlining is disallowed.",
                 node.protected_aspects
+            ),
+        });
+    }
+
+    if node.role == NodeRole::Schema {
+        return Some(BoundaryExplanation {
+            node_id: node.id.clone(),
+            role: node.role,
+            consumers_n,
+            adapters_m,
+            port_ceremony: node.impl_cost,
+            port_surface: node.surface,
+            port_volatility: node.volatility,
+            propagated_volatility: prop_vol,
+            leaky: node.leaky,
+            protected_aspects: Vec::new(),
+            current_arch_cost,
+            inlined_arch_cost: None,
+            verdict: BoundaryVerdict::DomainSchemaModule,
+            explanation: format!(
+                "Domain schema/type definition module (not a deletable forwarding port). N={consumers_n}, surface={}, vol={} (eff={prop_vol}), leaky={}.",
+                node.surface, node.volatility, node.leaky
             ),
         });
     }
@@ -594,7 +753,7 @@ pub fn extract_spec_context(ir: &ComplexityIr) -> SpecContext {
         .collect();
 
     let draft_spec = ComplexitySpec {
-        boundary_mode: ir.boundary_mode,
+        boundary_mode: Some(ir.boundary_mode),
         entry_points: ir.roots.clone(),
         protected_paths,
         feature_flags,

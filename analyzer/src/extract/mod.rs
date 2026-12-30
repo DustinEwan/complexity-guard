@@ -106,12 +106,13 @@ pub fn extract_repo(repo_root: &Path, spec: &ComplexitySpec) -> Result<Complexit
         });
     }
 
-    let roots = infer_roots(&extracted, &nodes, spec);
+    let boundary_mode = infer_boundary_mode(&canonical_root, &extracted, spec);
+    let roots = infer_roots(&extracted, &nodes, spec, boundary_mode);
 
     Ok(ComplexityIr {
         schema_version: IR_SCHEMA_VERSION.to_string(),
         root: canonical_root.display().to_string(),
-        boundary_mode: spec.boundary_mode,
+        boundary_mode,
         confidence: Confidence::ModuleGraph,
         roots,
         ops_cost,
@@ -144,10 +145,58 @@ fn ops_weight_for_path(rel: &str) -> u64 {
     }
 }
 
+/// Infer `open_world` (public library/SDK) vs. `closed_world` (application/CLI) from
+/// project manifests when `.complexity/spec.yaml` does not explicitly specify `boundary_mode`.
+fn infer_boundary_mode(
+    repo_root: &Path,
+    extracted: &BTreeMap<String, ExtractedModule>,
+    spec: &ComplexitySpec,
+) -> BoundaryMode {
+    if let Some(explicit) = spec.boundary_mode {
+        return explicit;
+    }
+
+    // Rust library crate: has src/lib.rs and no src/main.rs
+    if repo_root.join("Cargo.toml").exists() {
+        let has_lib = extracted.contains_key("src/lib.rs");
+        let has_main = extracted.contains_key("src/main.rs");
+        if has_lib && !has_main {
+            return BoundaryMode::OpenWorld;
+        }
+        return BoundaryMode::ClosedWorld;
+    }
+
+    // TypeScript/JS library: package.json defines `exports` or `main` without `bin`
+    if let Ok(pkg_raw) = fs::read_to_string(repo_root.join("package.json")) {
+        if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&pkg_raw) {
+            let has_exports = pkg.get("exports").is_some() || pkg.get("main").is_some();
+            let has_bin = pkg.get("bin").is_some();
+            if has_exports && !has_bin {
+                return BoundaryMode::OpenWorld;
+            }
+        }
+    }
+
+    // Python library: pyproject.toml / setup.py with top-level package `__init__.py`
+    // and no top-level `main.py` / `__main__.py`.
+    if repo_root.join("pyproject.toml").exists() || repo_root.join("setup.py").exists() {
+        let has_pkg_init = extracted.keys().any(|k| is_top_level_python_pkg_init(k));
+        let has_main = extracted
+            .keys()
+            .any(|k| k == "main.py" || k.ends_with("/__main__.py"));
+        if has_pkg_init && !has_main {
+            return BoundaryMode::OpenWorld;
+        }
+    }
+
+    BoundaryMode::ClosedWorld
+}
+
 fn infer_roots(
     extracted: &BTreeMap<String, ExtractedModule>,
     nodes: &[IrNode],
     spec: &ComplexitySpec,
+    boundary_mode: BoundaryMode,
 ) -> Vec<String> {
     let all_ids: BTreeSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
 
@@ -166,14 +215,43 @@ fn infer_roots(
         }
     }
 
-    // 2. Open-world library mode: every module with exported surface is part of the boundary.
-    if spec.boundary_mode == BoundaryMode::OpenWorld {
-        return nodes.iter().map(|n| n.id.clone()).collect();
+    let mut roots: BTreeSet<String> = BTreeSet::new();
+
+    // 2. Open-world library mode: distinguish PUBLIC library entry modules from PRIVATE
+    // internal modules (so dead private modules are still caught!).
+    if boundary_mode == BoundaryMode::OpenWorld {
+        for n in nodes {
+            let file = Path::new(&n.id)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            match n.language {
+                Language::Python => {
+                    // Public Python submodules (non-`_` prefixed) and package `__init__.py`
+                    // are part of the library's external observation boundary; `_foo.py` are private.
+                    if is_top_level_python_pkg_init(&n.id) || !file.starts_with('_') {
+                        roots.insert(n.id.clone());
+                    }
+                }
+                Language::Rust => {
+                    if matches!(file, "lib.rs" | "main.rs") {
+                        roots.insert(n.id.clone());
+                    }
+                }
+                Language::Typescript => {
+                    if matches!(file, "index.ts" | "index.tsx") {
+                        roots.insert(n.id.clone());
+                    }
+                }
+            }
+        }
+        if !roots.is_empty() {
+            return roots.into_iter().collect();
+        }
     }
 
     // 3. Closed-world auto-inference: entry-point filenames (`main.*`, `lib.rs`, `index.ts`,
     // `app.*`, `__main__.py`, or files defining `main()`).
-    let mut roots: BTreeSet<String> = BTreeSet::new();
     for (id, m) in extracted {
         let file = Path::new(id)
             .file_name()

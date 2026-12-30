@@ -65,21 +65,31 @@ pub fn parse_module(path: &str, source: &str) -> Result<Option<ExtractedModule>>
     let mut stats = WalkStats::default();
     walk_node(tree.root_node(), source.as_bytes(), lang, &mut stats);
 
-    // Classify architectural role: a module with port/interface declarations and no
-    // concrete function bodies or control-flow branching is a `Port` (pure boundary/interface).
-    let role = if stats.port_decls > 0 && stats.concrete_bodies == 0 && stats.branch_points == 0 {
-        NodeRole::Port
-    } else if stats.forwarding_wrappers > 0
+    // Classify architectural role:
+    // * `Port`: behavioral interface/trait/Protocol or pure forwarding wrapper (inlineable).
+    // * `Schema`: pure domain data/type definitions with no runtime forwarding (NOT inlineable).
+    // * `Concrete`: concrete implementation logic.
+    let role = if stats.forwarding_wrappers > 0
         && stats.forwarding_wrappers >= stats.concrete_bodies
         && stats.branch_points == 0
     {
         NodeRole::Port
+    } else if stats.port_decls > 0 && stats.concrete_bodies == 0 && stats.branch_points == 0 {
+        if lang == Language::Typescript && !stats.has_value_imports {
+            NodeRole::Schema
+        } else {
+            NodeRole::Port
+        }
+    } else if stats.schema_decls > 0 && stats.concrete_bodies == 0 && stats.branch_points == 0 {
+        NodeRole::Schema
     } else {
         NodeRole::Concrete
     };
 
     // Structural complexity: 1 base + declarations + branching/decision points.
-    let impl_cost = (1 + stats.concrete_bodies + stats.port_decls + stats.branch_points).max(1);
+    let impl_cost =
+        (1 + stats.concrete_bodies + stats.port_decls + stats.schema_decls + stats.branch_points)
+            .max(1);
     let surface = stats.exported_surface.max(1);
 
     Ok(Some(ExtractedModule {
@@ -98,10 +108,12 @@ pub fn parse_module(path: &str, source: &str) -> Result<Option<ExtractedModule>>
 struct WalkStats {
     concrete_bodies: u64,
     port_decls: u64,
+    schema_decls: u64,
     forwarding_wrappers: u64,
     branch_points: u64,
     exported_surface: u64,
     imports: BTreeSet<String>,
+    has_value_imports: bool,
     flag_refs: Vec<FlagRef>,
     protected_aspects: BTreeSet<ProtectedAspect>,
     has_main_fn: bool,
@@ -186,18 +198,45 @@ fn visit_ts(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
                 let raw = strip_quotes(node_text(source_node, src));
                 if !raw.is_empty() {
                     stats.imports.insert(raw);
+                    if node.kind() == "import_statement" {
+                        let stmt = node_text(node, src).trim_start();
+                        if !stmt.starts_with("import type ") {
+                            stats.has_value_imports = true;
+                        }
+                    }
                 }
             }
             if node.kind() == "export_statement" {
                 stats.exported_surface += 1;
             }
         }
-        "interface_declaration" | "type_alias_declaration" => {
-            stats.port_decls += 1;
-            // Count exposed members / methods inside interfaces for Parnas surface area.
+        "interface_declaration" => {
+            // Interfaces with method signatures are behavioral ports; property-only
+            // interfaces are domain data schemas.
+            let mut has_methods = false;
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 if child.kind() == "interface_body" || child.kind() == "object_type" {
+                    stats.exported_surface += child.named_child_count() as u64;
+                    let mut mcur = child.walk();
+                    for member in child.children(&mut mcur) {
+                        if member.kind() == "method_signature" {
+                            has_methods = true;
+                        }
+                    }
+                }
+            }
+            if has_methods {
+                stats.port_decls += 1;
+            } else {
+                stats.schema_decls += 1;
+            }
+        }
+        "type_alias_declaration" => {
+            stats.schema_decls += 1;
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if child.kind() == "object_type" {
                     stats.exported_surface += child.named_child_count() as u64;
                 }
             }
@@ -273,9 +312,7 @@ fn visit_rust(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
                     stats.exported_surface += body.named_child_count() as u64;
                 }
             }
-            if node.kind() == "type_item" {
-                stats.port_decls += 1;
-            }
+            stats.schema_decls += 1;
         }
         "function_item" => {
             if let Some(name) = node.child_by_field_name("name") {

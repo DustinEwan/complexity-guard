@@ -11,11 +11,15 @@ pub enum Language {
     Python,
 }
 
-/// Architectural role mirroring `CodeComplexity.Models.NodeRole`.
+/// Architectural role of a module:
+/// * `Concrete`: domain logic or infrastructure adapter with concrete implementation.
+/// * `Schema`: pure domain data/type definitions (not a deletable forwarding wrapper).
+/// * `Port`: pure behavioral abstraction / forwarding indirection layer (`Models.NodeRole.port`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeRole {
     Concrete,
+    Schema,
     Port,
 }
 
@@ -147,6 +151,7 @@ pub enum FindingKind {
     DeadModule,
     ShallowPort,
     RetiredFeatureFlag,
+    CyclicCoupling,
 }
 
 /// A single step in a composable `ReductionChain` (`formal/CodeComplexity/Policy.lean`).
@@ -167,6 +172,7 @@ pub enum BoundaryVerdict {
     ProtectedHexagonalPort,
     ProtectedNonFunctional,
     ShallowWrapperBloat,
+    DomainSchemaModule,
     ConcreteModule,
 }
 

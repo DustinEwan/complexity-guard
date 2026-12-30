@@ -45,8 +45,8 @@ pub struct VolatilityAxisSpec {
 /// Repo-local specification (`.complexity/spec.yaml`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ComplexitySpec {
-    #[serde(default)]
-    pub boundary_mode: BoundaryMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_mode: Option<BoundaryMode>,
     #[serde(default)]
     pub entry_points: Vec<String>,
     #[serde(default)]

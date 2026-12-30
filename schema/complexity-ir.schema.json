@@ -36,7 +36,7 @@
           "id": { "type": "string" },
           "path": { "type": "string" },
           "language": { "type": "string", "enum": ["typescript", "rust", "python"] },
-          "role": { "type": "string", "enum": ["concrete", "port"] },
+          "role": { "type": "string", "enum": ["concrete", "schema", "port"] },
           "impl_cost": { "type": "integer", "minimum": 0 },
           "surface": { "type": "integer", "minimum": 0 },
           "volatility": { "type": "integer", "minimum": 0 },

@@ -365,7 +365,7 @@ fn cyclic_leaky_ports_do_not_blow_up_volatility() {
                 id: "a.ts".to_string(),
                 path: "a.ts".to_string(),
                 language: Language::Typescript,
-                role: NodeRole::Port,
+                role: NodeRole::Schema,
                 impl_cost: 2,
                 surface: 3,
                 volatility: 10,
@@ -378,7 +378,7 @@ fn cyclic_leaky_ports_do_not_blow_up_volatility() {
                 id: "b.ts".to_string(),
                 path: "b.ts".to_string(),
                 language: Language::Typescript,
-                role: NodeRole::Port,
+                role: NodeRole::Schema,
                 impl_cost: 2,
                 surface: 3,
                 volatility: 7,
@@ -394,5 +394,115 @@ fn cyclic_leaky_ports_do_not_blow_up_volatility() {
     // Each node in the 2-cycle is counted exactly once: 10 + 7 = 17 (no exponential blowup).
     assert_eq!(vol.get("a.ts"), Some(&17));
     assert_eq!(vol.get("b.ts"), Some(&17));
+
+    // And the co-changing 2-cycle is surfaced as `CyclicCoupling`!
+    let report = engine::analyze(&ir, &ComplexitySpec::default(), &ComplexityPolicy::default());
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::CyclicCoupling),
+        "expected co-changing SCC to be flagged as CyclicCoupling: {report:#?}"
+    );
 }
+
+#[test]
+fn typescript_type_only_schema_is_not_flagged_as_shallow_port() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("src/common.ts"),
+        "export type RequestId = string;\n",
+    )
+    .unwrap();
+    // Pure type schema module using `import type` (NOT a forwarding runtime wrapper!)
+    fs::write(
+        root.join("src/hooks.ts"),
+        r#"
+import type { RequestId } from "./common";
+export type Hooks = { beforeRequest?: (id: RequestId) => void };
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        r#"
+import type { Hooks } from "./hooks";
+export function init(h: Hooks) {
+    if (h.beforeRequest) { h.beforeRequest("1"); }
+}
+"#,
+    )
+    .unwrap();
+
+    let spec = ComplexitySpec::default();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec).unwrap();
+    let report = engine::analyze(&ir, &spec, &policy);
+
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::ShallowPort),
+        "domain type schema must NOT be flagged as ShallowPort: {report:#?}"
+    );
+    let exp = engine::explain_boundary(&ir, "src/hooks.ts").unwrap();
+    assert_eq!(exp.verdict, BoundaryVerdict::DomainSchemaModule);
+}
+
+#[test]
+fn open_world_python_library_protects_public_submodules_and_catches_dead_private() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/mylib")).unwrap();
+
+    fs::write(root.join("pyproject.toml"), "[project]\nname = \"mylib\"\n").unwrap();
+    fs::write(
+        root.join("src/mylib/__init__.py"),
+        "from .core import run\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/mylib/core.py"),
+        "def run(x):\n    if x:\n        return x\n    return 0\n",
+    )
+    .unwrap();
+    // Public library submodule (not imported by __init__.py, but part of public API!)
+    fs::write(
+        root.join("src/mylib/testing.py"),
+        "def fake_runner():\n    return 1\n",
+    )
+    .unwrap();
+    // Dead PRIVATE submodule (underscore-prefixed, unreachable from any public module!)
+    fs::write(
+        root.join("src/mylib/_dead_compat.py"),
+        "def old_py2_shim(x):\n    if x:\n        return x\n    return None\n",
+    )
+    .unwrap();
+
+    let spec = ComplexitySpec::default();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec).unwrap();
+    assert_eq!(ir.boundary_mode, code_complexity_analyzer::ir::BoundaryMode::OpenWorld);
+
+    let report = engine::analyze(&ir, &spec, &policy);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.node_id == "src/mylib/testing.py"),
+        "public library submodule testing.py must NOT be flagged dead: {report:#?}"
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::DeadModule && f.node_id == "src/mylib/_dead_compat.py"),
+        "dead private module _dead_compat.py MUST still be caught: {report:#?}"
+    );
+}
+
 
