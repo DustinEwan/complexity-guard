@@ -80,8 +80,10 @@ cargo run -- verify-lean /path/to/repo
 # Explain whether a module/port is a protected Hexagonal boundary, domain schema, or shallow wrapper
 cargo run -- explain-boundary src/bookPort.ts /path/to/repo
 
-# Fuzzy-query symbols (functions, classes, methods) with callers, callees, and requirement traces
-cargo run -- query genTotp /path/to/repo
+# Query symbols (--target), requirements (--req), or their intersection (exact-first, distance-ranked fuzzy fallback)
+cargo run -- query --target verifyTotp /path/to/repo
+cargo run -- query --req auth.identity-and-2fa /path/to/repo
+cargo run -- query --target getFilter --req websites /path/to/repo
 
 # Query which active requirement(s) a module, function, class, or method is in service of
 cargo run -- trace src/lib/two-factor/totp.ts::generateTotpSecret /path/to/repo

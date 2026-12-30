@@ -333,12 +333,41 @@ pub struct SymbolQueryMatch {
     pub unattributed_callers: Vec<String>,
 }
 
-/// Output of `cx query <pattern>`: fuzzy symbol search + callers/callees + requirement traces.
+/// Output of `cx query --target <pat> [--req <pat>]`: symbol matches + requirement-grouped traces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryReport {
     pub query: String,
     pub total_matches: usize,
     pub matches: Vec<SymbolQueryMatch>,
+}
+
+/// Compact summary of a symbol serving a requirement in `cx query --req <pat>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequirementSymbolSummary {
+    pub id: String,
+    pub kind: SymbolKind,
+    pub cyclomatic: u64,
+    pub cognitive: u64,
+}
+
+/// A single matched requirement from `cx query --req <pat>` with its code footprint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequirementQueryMatch {
+    pub requirement_id: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_layer: Option<String>,
+    pub direct_targets: Vec<String>,
+    pub transitive_modules: Vec<String>,
+    pub symbols: Vec<RequirementSymbolSummary>,
+}
+
+/// Output of `cx query --req <pat>`: requirement matches + mapped/transitive code footprint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequirementQueryReport {
+    pub query: String,
+    pub total_matches: usize,
+    pub matches: Vec<RequirementQueryMatch>,
 }
 
 /// Structured context returned to an agent to draft `.complexity/spec.yaml` (Direction B).

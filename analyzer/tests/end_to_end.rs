@@ -1739,7 +1739,7 @@ export function main() { return setupTwoFactor() && disableTwoFactor("123"); }
     );
 
     // 4. Fuzzy `query_symbols` ("genSec") and typo fallback ("verfyToken") find exact targets with unified caller paths!
-    let q = engine::query_symbols(&ir, &spec, &map, "genSec", 10, false);
+    let q = engine::query_symbols(&ir, &spec, &map, "genSec", None, 10, false);
     assert_eq!(q.matches.len(), 1, "expected 1 fuzzy match for genSec: {q:#?}");
     assert_eq!(q.matches[0].id, "src/totp.ts::TotpEngine.generateSecret");
     assert_eq!(q.matches[0].requirements.len(), 1);
@@ -1749,15 +1749,48 @@ export function main() { return setupTwoFactor() && disableTwoFactor("123"); }
         vec![vec!["src/setup.ts::setupTwoFactor"]]
     );
 
-    let q_typo = engine::query_symbols(&ir, &spec, &map, "verfyToken", 10, false);
+    let q_typo = engine::query_symbols(&ir, &spec, &map, "verfyToken", None, 10, false);
     assert_eq!(
         q_typo.matches.first().map(|m| m.id.as_str()),
         Some("src/totp.ts::TotpEngine.verifyToken"),
         "expected distance-ranked typo fallback to match verifyToken: {q_typo:#?}"
     );
 
-    // 5. Exact query returns ONLY exact matches (not noisy fuzzy matches) unless include_fuzzy=true!
-    let q_caller = engine::query_symbols(&ir, &spec, &map, "setupTwoFactor", 10, false);
+    // 5. Intersection query (`--target TotpEngine --req 2fa-setup`) drops symbols NOT serving 2fa-setup!
+    let q_inter = engine::query_symbols(&ir, &spec, &map, "TotpEngine", Some("2fa-setup"), 10, true);
+    assert!(
+        q_inter
+            .matches
+            .iter()
+            .any(|m| m.id == "src/totp.ts::TotpEngine.generateSecret"),
+        "expected generateSecret in 2fa-setup intersection: {q_inter:#?}"
+    );
+    assert!(
+        !q_inter
+            .matches
+            .iter()
+            .any(|m| m.id == "src/totp.ts::TotpEngine.verifyToken"),
+        "verifyToken serves 2fa-disable, NOT 2fa-setup, so it must be dropped: {q_inter:#?}"
+    );
+
+    // 6. Requirement-side query (`--req auth.2fa-setup`) returns direct target + transitive modules + symbols!
+    let rq = engine::query_requirements(&ir, &spec, &map, "auth.2fa-setup", 10, false);
+    assert_eq!(rq.matches.len(), 1, "expected 1 exact req match: {rq:#?}");
+    assert_eq!(rq.matches[0].requirement_id, "auth.2fa-setup");
+    assert_eq!(
+        rq.matches[0].direct_targets,
+        vec!["src/setup.ts::setupTwoFactor"]
+    );
+    assert!(
+        rq.matches[0]
+            .transitive_modules
+            .iter()
+            .any(|m| m == "src/totp.ts"),
+        "expected transitive module src/totp.ts under auth.2fa-setup: {rq:#?}"
+    );
+
+    // 7. Exact query returns ONLY exact matches (not noisy fuzzy matches) unless include_fuzzy=true!
+    let q_caller = engine::query_symbols(&ir, &spec, &map, "setupTwoFactor", None, 10, false);
     assert_eq!(q_caller.matches.len(), 1);
     assert!(
         q_caller.matches[0]

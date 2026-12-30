@@ -65,23 +65,25 @@ enum Commands {
         #[arg(long)]
         no_cache: bool,
     },
-    /// Query functions, classes, or methods (exact-first, then distance-ranked fuzzy fallback).
+    /// Query code symbols (`--target`), requirements (`--req`), or their intersection.
     Query {
-        pattern: String,
+        /// Symbol pattern to query (exact-first, distance-ranked fuzzy fallback).
+        #[arg(long, required_unless_present = "req")]
+        target: Option<String>,
+        /// Requirement ID/pattern to query or filter by (exact-first, distance-ranked fuzzy fallback).
+        #[arg(long, required_unless_present = "target")]
+        req: Option<String>,
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Max symbol matches to show (ignored with --all).
+        /// Max matches to show (ignored with --all).
         #[arg(long, default_value_t = 20)]
         limit: usize,
-        /// Max caller paths to show per requirement (ignored with --all).
+        /// Max caller paths / targets / symbols to show per item (ignored with --all).
         #[arg(long, default_value_t = 5)]
         top: usize,
-        /// Show all matches and all caller paths without truncation.
+        /// Show all matches and all nested paths/items without truncation.
         #[arg(long)]
         all: bool,
-        /// Filter requirement traces to a specific requirement ID (or substring).
-        #[arg(long)]
-        req: Option<String>,
         /// Include fuzzy matches even when exact matches exist.
         #[arg(long)]
         fuzzy: bool,
@@ -181,21 +183,21 @@ fn main() -> Result<ExitCode> {
             !no_cache,
         ),
         Commands::Query {
-            pattern,
+            target,
+            req,
             path,
             limit,
             top,
             all,
-            req,
             fuzzy,
             json,
             no_cache,
         } => cmd_query(
-            &pattern,
+            target.as_deref(),
+            req.as_deref(),
             &path,
             if all { usize::MAX } else { limit },
             if all { usize::MAX } else { top },
-            req.as_deref(),
             fuzzy,
             json,
             !no_cache,
@@ -352,11 +354,11 @@ fn cmd_trace(
 }
 
 fn cmd_query(
-    pattern: &str,
+    target: Option<&str>,
+    req: Option<&str>,
     path: &Path,
     limit: usize,
-    top_paths: usize,
-    req_filter: Option<&str>,
+    top_items: usize,
     include_fuzzy: bool,
     json: bool,
     use_cache: bool,
@@ -365,30 +367,103 @@ fn cmd_query(
     let map = load_map(path)?;
     let policy = load_policy(path)?;
     let cached = cache::run_cached_analysis(path, &spec, &map, &policy, use_cache)?;
-    let mut report = engine::query_symbols(&cached.ir, &spec, &map, pattern, limit, include_fuzzy);
-    if let Some(rf) = req_filter {
-        let rf_lower = rf.to_ascii_lowercase();
-        for m in &mut report.matches {
-            m.requirements
-                .retain(|r| r.requirement_id.to_ascii_lowercase().contains(&rf_lower));
+
+    if let Some(target_pat) = target {
+        let report =
+            engine::query_symbols(&cached.ir, &spec, &map, target_pat, req, limit, include_fuzzy);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(ExitCode::SUCCESS);
         }
+        println!("Query --target '{}'{} -> {} match(es)", report.query, req.map_or(String::new(), |r| format!(" --req '{r}'")), report.total_matches);
+        for m in &report.matches {
+            print_query_match(m, top_items);
+        }
+        if report.total_matches > report.matches.len() {
+            println!(
+                "\nShowing {} of {} matches. Use --limit N, --all, or --req <id> to see more.",
+                report.matches.len(),
+                report.total_matches
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
     }
+
+    let req_pat = req.unwrap_or("");
+    let report = engine::query_requirements(&cached.ir, &spec, &map, req_pat, limit, include_fuzzy);
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(ExitCode::SUCCESS);
     }
-    println!("Query '{}' -> {} match(es)", report.query, report.total_matches);
+    println!(
+        "Query --req '{}' -> {} match(es)",
+        report.query, report.total_matches
+    );
     for m in &report.matches {
-        print_query_match(m, top_paths);
+        print_requirement_query_match(m, top_items);
     }
     if report.total_matches > report.matches.len() {
         println!(
-            "\nShowing {} of {} matches. Use --limit N, --all, or refine your query to see more.",
+            "\nShowing {} of {} requirements. Use --limit N, --all, or refine --req to see more.",
             report.matches.len(),
             report.total_matches
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn print_requirement_query_match(
+    m: &code_complexity_analyzer::ir::RequirementQueryMatch,
+    top_items: usize,
+) {
+    println!("\n{} — {}", m.requirement_id, m.summary);
+    if let Some(layer) = &m.delegated_layer {
+        println!("  delegated: {layer} (complexity lives outside this layer)");
+        return;
+    }
+    print_truncated_list("direct targets", &m.direct_targets, top_items, "--top N or --all");
+    print_truncated_list(
+        "transitive modules",
+        &m.transitive_modules,
+        top_items,
+        "--top N or --all",
+    );
+    if !m.symbols.is_empty() {
+        let shown = m.symbols.len().min(top_items);
+        println!("  symbols ({}, sorted by cognitive):", m.symbols.len());
+        for s in &m.symbols[..shown] {
+            println!(
+                "    • {} [{:?}, cyclomatic={}, cognitive={}]",
+                s.id, s.kind, s.cyclomatic, s.cognitive
+            );
+        }
+        if m.symbols.len() > shown {
+            println!(
+                "    Showing {} of {} symbols. Use --top N, --all, or --target <pat> to see more.",
+                shown,
+                m.symbols.len()
+            );
+        }
+    }
+}
+
+fn print_truncated_list(label: &str, items: &[String], top_items: usize, hint_flags: &str) {
+    if items.is_empty() {
+        println!("  {label}: none");
+        return;
+    }
+    let shown = items.len().min(top_items);
+    println!("  {label} ({}):", items.len());
+    for item in &items[..shown] {
+        println!("    • {item}");
+    }
+    if items.len() > shown {
+        println!(
+            "    Showing {} of {} {label}. Use {hint_flags} to see more.",
+            shown,
+            items.len()
+        );
+    }
 }
 
 fn print_query_match(m: &code_complexity_analyzer::ir::SymbolQueryMatch, top_paths: usize) {

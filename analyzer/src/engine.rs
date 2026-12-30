@@ -4,7 +4,8 @@ use crate::config::{
 use crate::ir::{
     AnalysisReport, BoundaryExplanation, BoundaryVerdict, CertifiedFinding, ComplexityIr,
     Confidence, DiffReport, FindingKind, IrNode, MultiAxisCost, NodeRole, ParetoDiffVerdict,
-    QueryReport, RequirementAttribution, SpecContext, SymbolQueryMatch, TraceReport,
+    QueryReport, RequirementAttribution, RequirementQueryMatch, RequirementQueryReport,
+    RequirementSymbolSummary, SpecContext, SymbolQueryMatch, TraceReport,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -1830,14 +1831,16 @@ fn trace_module_grouped(
     }
 }
 
-/// Symbol query across the cached graph:
+/// Symbol query across the cached graph (`--target <pat>` with optional `--req <pat>` intersection):
 /// - Exact-first: if exact matches exist (and `include_fuzzy == false`), returns only exact matches.
 /// - Fuzzy fallback: ranks prefix, substring, subsequence, and typo matches by Levenshtein edit distance.
+/// - When `req_filter` is provided, drops symbols that do not serve any matching requirement.
 pub fn query_symbols(
     ir: &ComplexityIr,
     spec: &ResolvedSpec,
     map: &ComplexityMap,
     query: &str,
+    req_filter: Option<&str>,
     limit: usize,
     include_fuzzy: bool,
 ) -> QueryReport {
@@ -1849,6 +1852,12 @@ pub fn query_symbols(
             matches: Vec::new(),
         };
     }
+
+    let matched_reqs: Option<HashSet<String>> = req_filter.map(|rf| {
+        matching_requirement_ids(spec, rf, include_fuzzy)
+            .into_iter()
+            .collect()
+    });
 
     let q_lower = q_trimmed.to_ascii_lowercase();
     let mut ranked: Vec<(u8, usize, usize, &IrNode, &crate::ir::IrSymbol)> = Vec::new();
@@ -1865,34 +1874,269 @@ pub fn query_symbols(
         ranked.retain(|r| r.0 == 0);
     }
 
-    let total_matches = ranked.len();
     let node_map: HashMap<&str, &IrNode> = ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-
-    let matches = ranked
-        .into_iter()
-        .take(limit)
-        .map(|(_, _, _, node, sym)| {
-            let trace = trace_target(ir, spec, map, &sym.id);
-            let callees = direct_symbol_callees(node, sym, &node_map);
-            SymbolQueryMatch {
-                id: sym.id.clone(),
-                name: sym.name.clone(),
-                kind: sym.kind,
-                exported: sym.exported,
-                cyclomatic: sym.cyclomatic,
-                cognitive: sym.cognitive,
-                reachable_from_roots: trace.reachable_from_roots,
-                callees,
-                requirements: trace.requirements,
-                unattributed_callers: trace.unattributed_callers,
+    let mut all_matches: Vec<SymbolQueryMatch> = Vec::new();
+    for (_, _, _, node, sym) in ranked {
+        let mut trace = trace_target(ir, spec, map, &sym.id);
+        if let Some(allowed) = &matched_reqs {
+            trace
+                .requirements
+                .retain(|r| allowed.contains(&r.requirement_id));
+            if trace.requirements.is_empty() {
+                continue;
             }
-        })
-        .collect();
+        }
+        let callees = direct_symbol_callees(node, sym, &node_map);
+        all_matches.push(SymbolQueryMatch {
+            id: sym.id.clone(),
+            name: sym.name.clone(),
+            kind: sym.kind,
+            exported: sym.exported,
+            cyclomatic: sym.cyclomatic,
+            cognitive: sym.cognitive,
+            reachable_from_roots: trace.reachable_from_roots,
+            callees,
+            requirements: trace.requirements,
+            unattributed_callers: trace.unattributed_callers,
+        });
+    }
+
+    let total_matches = all_matches.len();
+    let matches = all_matches.into_iter().take(limit).collect();
 
     QueryReport {
         query: query.to_string(),
         total_matches,
         matches,
+    }
+}
+
+/// Requirement-side query (`--req <pat>`): finds matching requirements (exact-first, then
+/// distance-ranked fuzzy fallback) and reports whether delegated or which targets,
+/// transitive modules, and symbols serve each requirement.
+pub fn query_requirements(
+    ir: &ComplexityIr,
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+    req_query: &str,
+    limit: usize,
+    include_fuzzy: bool,
+) -> RequirementQueryReport {
+    let q_trimmed = req_query.trim();
+    if q_trimmed.is_empty() {
+        return RequirementQueryReport {
+            query: req_query.to_string(),
+            total_matches: 0,
+            matches: Vec::new(),
+        };
+    }
+
+    let ids = matching_requirement_ids(spec, q_trimmed, include_fuzzy);
+    let total_matches = ids.len();
+    let node_map: HashMap<&str, &IrNode> = ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let delegated_map: HashMap<&str, &str> = map
+        .delegated
+        .iter()
+        .map(|d| (d.requirement.as_str(), d.layer.as_str()))
+        .collect();
+
+    let matches = ids
+        .into_iter()
+        .take(limit)
+        .map(|req_id| {
+            build_requirement_query_match(
+                &req_id,
+                spec,
+                map,
+                &node_map,
+                &delegated_map,
+            )
+        })
+        .collect();
+
+    RequirementQueryReport {
+        query: req_query.to_string(),
+        total_matches,
+        matches,
+    }
+}
+
+fn matching_requirement_ids(
+    spec: &ResolvedSpec,
+    query: &str,
+    include_fuzzy: bool,
+) -> Vec<String> {
+    let q_lower = query.trim().to_ascii_lowercase();
+    let mut ranked: Vec<(u8, usize, usize, &str)> = Vec::new();
+    for (req_id, req) in &spec.requirements {
+        if let Some((tier, dist)) = rank_requirement_match(&q_lower, req_id, &req.summary) {
+            ranked.push((tier, dist, req_id.len(), req_id.as_str()));
+        }
+    }
+    ranked.sort_by(|a, b| (a.0, a.1, a.2, a.3).cmp(&(b.0, b.1, b.2, b.3)));
+    if !include_fuzzy && ranked.iter().any(|r| r.0 == 0) {
+        ranked.retain(|r| r.0 == 0);
+    }
+    ranked.into_iter().map(|r| r.3.to_string()).collect()
+}
+
+fn rank_requirement_match(q_lower: &str, req_id: &str, summary: &str) -> Option<(u8, usize)> {
+    let id_lower = req_id.to_ascii_lowercase();
+    let tail_lower = id_lower
+        .rsplit_once('.')
+        .map_or(id_lower.as_str(), |(_, tail)| tail);
+    if id_lower == q_lower || tail_lower == q_lower {
+        return Some((0, 0));
+    }
+    let dist = levenshtein(q_lower, &id_lower).min(levenshtein(q_lower, tail_lower));
+    if id_lower.starts_with(q_lower) || tail_lower.starts_with(q_lower) {
+        Some((1, dist))
+    } else if id_lower.contains(q_lower) || summary.to_ascii_lowercase().contains(q_lower) {
+        Some((2, dist))
+    } else if is_subsequence(q_lower, &id_lower) {
+        Some((3, dist))
+    } else {
+        let max_typo = (q_lower.chars().count() / 3).clamp(1, 3);
+        if q_lower.len() >= 3 && dist <= max_typo {
+            Some((3, dist))
+        } else {
+            None
+        }
+    }
+}
+
+fn build_requirement_query_match(
+    req_id: &str,
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+    node_map: &HashMap<&str, &IrNode>,
+    delegated_map: &HashMap<&str, &str>,
+) -> RequirementQueryMatch {
+    let summary = spec
+        .requirements
+        .get(req_id)
+        .map(|r| r.summary.clone())
+        .unwrap_or_default();
+    if let Some(&layer) = delegated_map.get(req_id) {
+        return RequirementQueryMatch {
+            requirement_id: req_id.to_string(),
+            summary,
+            delegated_layer: Some(layer.to_string()),
+            direct_targets: Vec::new(),
+            transitive_modules: Vec::new(),
+            symbols: Vec::new(),
+        };
+    }
+
+    let mut direct_targets: Vec<String> = map
+        .mappings
+        .iter()
+        .filter(|m| !m.target.contains('*') && m.satisfies.iter().any(|r| r == req_id))
+        .map(|m| m.target.clone())
+        .collect();
+    direct_targets.sort();
+    direct_targets.dedup();
+
+    let (transitive_modules, symbols) =
+        collect_requirement_footprint(&direct_targets, node_map);
+
+    RequirementQueryMatch {
+        requirement_id: req_id.to_string(),
+        summary,
+        delegated_layer: None,
+        direct_targets,
+        transitive_modules,
+        symbols,
+    }
+}
+
+fn collect_requirement_footprint(
+    direct_targets: &[String],
+    node_map: &HashMap<&str, &IrNode>,
+) -> (Vec<String>, Vec<RequirementSymbolSummary>) {
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    let mut whole_files: HashSet<&str> = HashSet::new();
+    let mut sym_seeds: HashMap<&str, HashSet<&str>> = HashMap::new();
+
+    for t in direct_targets {
+        if let Some((f, s)) = t.split_once("::") {
+            sym_seeds.entry(f).or_default().insert(s);
+            if node_map.contains_key(f) && visited.insert(f) {
+                queue.push_back(f);
+            }
+        } else if node_map.contains_key(t.as_str()) {
+            whole_files.insert(t.as_str());
+            if visited.insert(t.as_str()) {
+                queue.push_back(t.as_str());
+            }
+        }
+    }
+
+    while let Some(u) = queue.pop_front() {
+        let Some(&node) = node_map.get(u) else {
+            continue;
+        };
+        for dep in &node.deps {
+            if node_map.contains_key(dep.as_str()) && visited.insert(dep.as_str()) {
+                whole_files.insert(dep.as_str());
+                queue.push_back(dep.as_str());
+            }
+        }
+    }
+
+    let mut modules: Vec<(&str, u64)> = visited
+        .iter()
+        .filter_map(|&m| node_map.get(m).map(|n| (m, n.impl_cost)))
+        .collect();
+    modules.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    let mut symbols: Vec<RequirementSymbolSummary> = Vec::new();
+    for &(mod_id, _) in &modules {
+        let Some(&node) = node_map.get(mod_id) else {
+            continue;
+        };
+        collect_footprint_symbols_in_node(node, &whole_files, &sym_seeds, &mut symbols);
+    }
+    symbols.sort_by(|a, b| {
+        b.cognitive
+            .cmp(&a.cognitive)
+            .then_with(|| b.cyclomatic.cmp(&a.cyclomatic))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    (
+        modules.into_iter().map(|(m, _)| m.to_string()).collect(),
+        symbols,
+    )
+}
+
+fn collect_footprint_symbols_in_node(
+    node: &IrNode,
+    whole_files: &HashSet<&str>,
+    sym_seeds: &HashMap<&str, HashSet<&str>>,
+    out: &mut Vec<RequirementSymbolSummary>,
+) {
+    let allowed_names: Option<HashSet<&str>> = if whole_files.contains(node.id.as_str()) {
+        None
+    } else {
+        sym_seeds
+            .get(node.id.as_str())
+            .map(|seeds| reachable_symbols_from_seeds(node, seeds))
+    };
+
+    for s in &node.symbols {
+        if let Some(ref allowed) = allowed_names {
+            if !allowed.contains(s.name.as_str()) {
+                continue;
+            }
+        }
+        out.push(RequirementSymbolSummary {
+            id: s.id.clone(),
+            kind: s.kind,
+            cyclomatic: s.cyclomatic,
+            cognitive: s.cognitive,
+        });
     }
 }
 
