@@ -1,6 +1,33 @@
 # CodeComplexity
 
-A Lean 4 + Mathlib formalization of **intrinsic vs. extrinsic software complexity**, paired with a Tree-sitter + Git Rust analyzer (`cx` CLI + MCP server) built directly against the formal specification.
+**Detect and prevent unnecessary complexity in real codebases—eliminating dead code, orphaned flags, and hollow abstractions without penalizing hard problems or sound architecture.**
+
+Every system carries **intrinsic complexity** demanded by the problem it solves (including scale, latency, compliance, multi-tenancy, and active experiments) and **extrinsic complexity** introduced by the implementation itself. CodeComplexity separates the two so teams and coding agents can ratchet avoidable weight down to zero while preserving complexity that genuinely belongs.
+
+Formalized in **Lean 4 + Mathlib** and enforced by a **Rust** static analyzer (`cx` CLI + MCP server) built on **Tree-sitter** and **Git** history analysis.
+
+## Conceptual Model & Scope Boundary
+
+In the formal theory (`formal/`), $I(P) = \inf \{ C(i) \mid \text{Satisfies}(i, P) \}$ serves as an idealized North Star for comparing *problems*. Operationally, however, **Correctness** and **Intrinsic vs. Extrinsic Complexity** are **orthogonal axes**:
+
+| | **Low Extrinsic Complexity** (justified & minimal) | **High Extrinsic Complexity** (unjustified or bloated) |
+|---|---|---|
+| **Correct** | Ideal: faithful and minimal | Over-engineered: works, but carries dead weight |
+| **Buggy** | **Clean bug:** right structure for the problem, wrong detail | Buggy ball of mud: wrong *and* unnecessarily complex |
+
+A minimal Kalman filter with a sign error has a **correctness bug**, not extrinsic complexity—its structure is still intrinsic to the problem. Conversely, a bug-free CRUD app wrapped in six layers of pass-through abstractions is **correct** yet full of extrinsic complexity.
+
+Separating these axes defines a sharp boundary across three distinct questions—only the last two belong to this tool:
+
+1. **Correctness — *Out of scope***
+   *Does the code compute the right behavior without bugs or dropped requirements?*
+   Owned by tests, type systems, code review, and dedicated verification tools. Both a logic bug in a real implementation and a trivial stub (`check_auth() -> true`) are correctness/completeness failures, not complexity classifications.
+2. **Justification of Intent (Spec-relative, `E_excess`) — *In scope***
+   *Does this code exist in service of an active requirement?*
+   Code written to serve an active requirement is intrinsic by intent—even if it currently contains a bug. Code serving no active requirement (gold-plating, speculative generality, retired feature flags, dead capabilities) is extrinsic—even if it is 100% bug-free. `.complexity/map.yaml` declares a symbol's **reason to exist**, not a proof that it is bug-free.
+3. **Economy of Structure (Behavior-relative, `E_int`) — *In scope***
+   *Given what this code already does (bugs and all), is there structural weight we can remove without changing its observable behavior?*
+   Dead code, shallow 1:1 pass-through wrappers, cyclic tangles, and excessive nesting are provably extrinsic (`InternalWitness`) regardless of whether the surrounding logic is bug-free.
 
 ## Repository Layout
 
@@ -33,12 +60,12 @@ cd formal && lake build          # builds CodeComplexity, Examples, and native v
 ## 2. Inverted 3-File Repo Contract
 
 - **`.complexity/spec.yaml`** — Implementation-agnostic problem $P$ (zero file paths). Composes reusable packs via `imports: [std/soc2, std/multi-tenant]` and uniform `requirements`. Removing a requirement or pack automatically retires it, flipping bound code/flags from intrinsic to extrinsic.
-- **`.complexity/map.yaml`** — Traceability mapping symbols (`src/service.ts::searchBooks`), modules, or infra files upward to requirement IDs in `spec.yaml`. Mapping justifies *existence* (`E_excess`), never *internal bloat* (`E_int`).
+- **`.complexity/map.yaml`** — Bidirectional traceability mapping symbols (`src/service.ts::searchBooks`), modules, or infra files upward to requirement IDs in `spec.yaml`. Mapping justifies *existence* (`E_excess`), never *internal bloat* (`E_int`); unmapped requirements, orphaned mappings, and modules/symbols unreachable from any mapped target all fail the gate.
 - **`.complexity/policy.yaml`** — Governance (`allowance` threshold / `0` ratchet, dual anti-gaming caps `max_cognitive` + `max_cyclomatic`, positive `axis_weights`, and explicit `accepted` waivers).
 
 ## 3. Analyzer CLI, Native Lean Verifier & MCP Server (`analyzer/`)
 
-Supports **TypeScript, Rust, and Python** via Tree-sitter + Git churn/co-change analysis, with symbol-level cognitive + cyclomatic complexity, intra-file dead helpers, Hexagonal port protection, Tarjan co-changing SCC cycles, orphaned requirement detection, and direct verification via the compiled Lean 4 `cx-verify` binary.
+Supports **TypeScript, Rust, and Python** via Tree-sitter + Git churn/co-change analysis, with symbol-level cognitive + cyclomatic complexity, intra-file dead helpers, Hexagonal port protection, Tarjan co-changing SCC cycles, bidirectional requirement/symbol traceability, and direct verification via the compiled Lean 4 `cx-verify` binary.
 
 ```bash
 cd analyzer
