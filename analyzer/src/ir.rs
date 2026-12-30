@@ -178,6 +178,9 @@ pub enum FindingKind {
     HighCognitive,
     HighCyclomatic,
     OrphanedRequirement,
+    UnmappedRequirement,
+    UnmappedTarget,
+    UnmappedSymbol,
 }
 
 /// A single step in a composable `ReductionChain` (`formal/CodeComplexity/Policy.lean`).

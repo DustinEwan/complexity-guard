@@ -263,7 +263,13 @@ def run():
         ],
         ..Default::default()
     };
-    let map = ComplexityMap::default();
+    let map = ComplexityMap {
+        entry_points: vec!["main.py".to_string()],
+        mappings: vec![TraceMapping {
+            target: "main.py".to_string(),
+            satisfies: vec!["checkout.core".to_string()],
+        }],
+    };
     let mut policy = ComplexityPolicy::default();
 
     let spec_active = resolve_spec(root, &raw_spec_active).unwrap();
@@ -347,12 +353,26 @@ export function main() {
         entry_points: vec!["src/index.ts".to_string()],
         mappings: vec![
             TraceMapping {
+                target: "src/index.ts".to_string(),
+                satisfies: vec![
+                    "soc2.change-tracking".to_string(),
+                    "multi-tenant.routing".to_string(),
+                ],
+            },
+            TraceMapping {
                 target: "src/audit.ts".to_string(),
-                satisfies: vec!["soc2.audit-trail".to_string()],
+                satisfies: vec![
+                    "soc2.audit-trail".to_string(),
+                    "soc2.access-control".to_string(),
+                    "soc2.encryption-at-rest".to_string(),
+                ],
             },
             TraceMapping {
                 target: "src/tenant.ts".to_string(),
-                satisfies: vec!["multi-tenant.isolation".to_string()],
+                satisfies: vec![
+                    "multi-tenant.isolation".to_string(),
+                    "multi-tenant.quotas".to_string(),
+                ],
             },
         ],
     };
@@ -922,5 +942,117 @@ export function main(h: IHelper) { if (h) { console.log(r1, r2, r3); } }
         "Lean verifier must protect justified Hexagonal bookPort.ts: {lean_report:#?}"
     );
 }
+
+#[test]
+fn traceability_fails_on_unmapped_requirement_unmapped_module_and_unmapped_symbol() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    // Wired entry point referencing both justified `catalog` and unjustified `goldPlated`
+    fs::write(
+        root.join("src/index.ts"),
+        r#"
+import { searchBooks, unusedExportedXml } from "./catalog";
+import { launchK8s } from "./goldPlated";
+export function main() {
+    searchBooks("dune");
+    unusedExportedXml();
+    launchK8s();
+}
+"#,
+    )
+    .unwrap();
+    // Mapped at SYMBOL level (`searchBooks` only!), calls transitive helper `src/util.ts`,
+    // and also sneaks in an unmapped exported symbol `unusedExportedXml`.
+    fs::write(
+        root.join("src/catalog.ts"),
+        r#"
+import { normalize } from "./util";
+export function searchBooks(q: string) { return normalize(q); }
+export function unusedExportedXml() { return "<xml/>"; }
+"#,
+    )
+    .unwrap();
+    // Shared helper NOT directly mapped, but transitively reachable from mapped `src/catalog.ts::searchBooks`!
+    fs::write(
+        root.join("src/util.ts"),
+        "export function normalize(s: string) { return s.trim(); }\n",
+    )
+    .unwrap();
+    // Gold-plated module wired into `index.ts` (NOT dead code!) yet NOT reachable from any mapped requirement!
+    fs::write(
+        root.join("src/goldPlated.ts"),
+        "export function launchK8s() { return 42; }\n",
+    )
+    .unwrap();
+
+    let raw_spec = ComplexitySpec {
+        requirements: vec![
+            Requirement {
+                id: "catalog.search".to_string(),
+                summary: "Search books".to_string(),
+                protects: vec![],
+                volatility: None,
+                flag: None,
+                verify: None,
+            },
+            // Declared in spec, NEVER mapped anywhere -> UnmappedRequirement!
+            Requirement {
+                id: "catalog.checkout".to_string(),
+                summary: "Check out books".to_string(),
+                protects: vec![],
+                volatility: None,
+                flag: None,
+                verify: None,
+            },
+        ],
+        ..Default::default()
+    };
+    let map = ComplexityMap {
+        entry_points: vec!["src/index.ts".to_string()],
+        mappings: vec![TraceMapping {
+            target: "src/catalog.ts::searchBooks".to_string(),
+            satisfies: vec!["catalog.search".to_string()],
+        }],
+    };
+    let spec = resolve_spec(root, &raw_spec).unwrap();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+
+    assert!(!report.passes_policy);
+    // 1. Unimplemented requirement MUST fail (`UnmappedRequirement`)
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::UnmappedRequirement && f.node_id == "catalog.checkout"
+        }),
+        "expected unmapped requirement catalog.checkout: {report:#?}"
+    );
+    // 2. Unmapped gold-plated module MUST fail (`UnmappedTarget`)
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::UnmappedTarget && f.node_id == "src/goldPlated.ts"
+        }),
+        "expected unmapped gold-plated module src/goldPlated.ts: {report:#?}"
+    );
+    // 3. Unmapped exported symbol in symbol-mapped file MUST fail (`UnmappedSymbol`)
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::UnmappedSymbol
+                && f.node_id == "src/catalog.ts::unusedExportedXml"
+        }),
+        "expected unmapped symbol unusedExportedXml: {report:#?}"
+    );
+    // 4. Transitive dependency `src/util.ts` of mapped `src/catalog.ts::searchBooks` MUST NOT be flagged!
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.node_id == "src/util.ts"),
+        "transitive dependency src/util.ts must be justified, not flagged: {report:#?}"
+    );
+}
+
 
 

@@ -2,6 +2,8 @@ entry_points:
   - src/lib.rs
   - src/main.rs
 mappings:
+  - target: src/lib.rs
+    satisfies: [cx.extract-ir, cx.certified-engine, cx.spec-policy-config, cx.cli-mcp-surface]
   - target: src/ir.rs
     satisfies: [cx.extract-ir, cx.certified-engine]
   - target: src/config.rs
