@@ -23,7 +23,7 @@
         "properties": {
           "target": {
             "type": "string",
-            "description": "Implementation artifact: symbol (`src/service.ts::searchBooks`), module (`src/audit.ts`), scoped glob (`src/app/api/websites/**/route.ts`), or infra path (`k8s/deploy.yaml`)."
+            "description": "Explicit implementation artifact: symbol (`src/service.ts::searchBooks`), module (`src/audit.ts`), or infra path (`k8s/deploy.yaml`). Wildcard globs are disallowed in mappings."
           },
           "satisfies": {
             "type": "array",

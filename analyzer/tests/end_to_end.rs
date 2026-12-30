@@ -1406,7 +1406,7 @@ fn type_only_import_cycle_is_not_flagged_as_runtime_cyclic_coupling() {
 }
 
 #[test]
-fn scoped_map_globs_work_and_overbroad_catchall_globs_are_rejected() {
+fn extra_entry_points_support_globs_while_mappings_require_explicit_targets() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     fs::create_dir_all(root.join("src/app/api/websites")).unwrap();
@@ -1460,17 +1460,17 @@ fn scoped_map_globs_work_and_overbroad_catchall_globs_are_rejected() {
     .unwrap();
     let policy = ComplexityPolicy::default();
 
-    // 1. Scoped globs + extra_entry_points -> PASS!
+    // 1. Glob in `extra_entry_points` + EXPLICIT targets in `mappings` -> PASS!
     let good_map = ComplexityMap {
         entry_points: vec![],
         extra_entry_points: vec!["src/app/api/**/contract*.ts".to_string()],
         mappings: vec![
             TraceMapping {
-                target: "src/app/api/websites/**/route.ts".to_string(),
+                target: "src/app/api/websites/route.ts::GET".to_string(),
                 satisfies: vec!["api.websites".to_string()],
             },
             TraceMapping {
-                target: "src/app/api/**/contract*.ts".to_string(),
+                target: "src/app/api/websites/contract.generated.ts".to_string(),
                 satisfies: vec!["api.openapi-contracts".to_string()],
             },
         ],
@@ -1480,29 +1480,140 @@ fn scoped_map_globs_work_and_overbroad_catchall_globs_are_rejected() {
     let rep_good = engine::analyze(&ir_good, &spec, &good_map, &policy);
     assert!(
         rep_good.passes_policy && rep_good.findings.is_empty(),
-        "scoped globs + extra_entry_points must pass cleanly: {rep_good:#?}"
+        "explicit mappings + glob extra_entry_points must pass cleanly: {rep_good:#?}"
     );
 
-    // 2. Overbroad catch-all glob `src/**` MUST be rejected (cannot greenlight repo)!
+    // 2. ANY wildcard glob in `mappings.target` (even scoped) MUST be rejected!
     let bad_map = ComplexityMap {
         entry_points: vec![],
         extra_entry_points: vec!["src/app/api/**/contract*.ts".to_string()],
-        mappings: vec![TraceMapping {
-            target: "src/**".to_string(),
-            satisfies: vec![
-                "api.websites".to_string(),
-                "api.openapi-contracts".to_string(),
-            ],
-        }],
+        mappings: vec![
+            TraceMapping {
+                target: "src/app/api/websites/**".to_string(),
+                satisfies: vec!["api.websites".to_string()],
+            },
+            TraceMapping {
+                target: "src/app/api/**/contract*.ts".to_string(),
+                satisfies: vec!["api.openapi-contracts".to_string()],
+            },
+        ],
         delegated: vec![],
     };
     let ir_bad = extract_repo(root, &spec, &bad_map).unwrap();
     let rep_bad = engine::analyze(&ir_bad, &spec, &bad_map, &policy);
     assert!(!rep_bad.passes_policy);
     assert!(
-        rep_bad.findings.iter().any(|f| f.id == "overbroad-glob:src/**"),
-        "overbroad glob `src/**` must be rejected: {rep_bad:#?}"
+        rep_bad
+            .findings
+            .iter()
+            .any(|f| f.id == "glob-disallowed:src/app/api/websites/**"),
+        "wildcard target in mappings must be rejected: {rep_bad:#?}"
     );
+}
+
+#[test]
+fn reverse_attribution_trace_reports_requirements_for_shared_utility_and_symbol() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("src/util.ts"),
+        r#"
+function clean(s: string) { return s.trim(); }
+export function normalize(s: string) { return clean(s).toLowerCase(); }
+function deadPrivate() { return 0; }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/search.ts"),
+        r#"
+import { normalize } from "./util";
+export function searchBooks(q: string) { return normalize(q); }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/billing.ts"),
+        r#"
+import { normalize } from "./util";
+export function formatInvoice(id: string) { return normalize(id); }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        r#"
+import { searchBooks } from "./search";
+import { formatInvoice } from "./billing";
+export function main() { return searchBooks("a") + formatInvoice("b"); }
+"#,
+    )
+    .unwrap();
+
+    let spec = resolve_spec(
+        root,
+        &ComplexitySpec {
+            requirements: vec![
+                Requirement {
+                    id: "catalog.search".to_string(),
+                    summary: "Search books".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+                Requirement {
+                    id: "billing.invoices".to_string(),
+                    summary: "Format customer invoices".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let map = ComplexityMap {
+        entry_points: vec!["src/index.ts".to_string()],
+        extra_entry_points: vec![],
+        mappings: vec![
+            TraceMapping {
+                target: "src/search.ts::searchBooks".to_string(),
+                satisfies: vec!["catalog.search".to_string()],
+            },
+            TraceMapping {
+                target: "src/billing.ts::formatInvoice".to_string(),
+                satisfies: vec!["billing.invoices".to_string()],
+            },
+        ],
+        delegated: vec![],
+    };
+    let ir = extract_repo(root, &spec, &map).unwrap();
+
+    // 1. Tracing a private utility helper `src/util.ts::clean` walks through `normalize` -> `search.ts` & `billing.ts`!
+    let trace_clean = engine::trace_target(&ir, &spec, &map, "src/util.ts::clean");
+    assert!(trace_clean.exists && trace_clean.reachable_from_roots);
+    let req_ids: Vec<&str> = trace_clean
+        .requirements
+        .iter()
+        .map(|r| r.requirement_id.as_str())
+        .collect();
+    assert_eq!(req_ids, vec!["billing.invoices", "catalog.search"]);
+
+    // 2. Tracing the module `src/util.ts` returns both requirements with shortest chains!
+    let trace_mod = engine::trace_target(&ir, &spec, &map, "src/util.ts");
+    assert!(trace_mod.exists && trace_mod.reachable_from_roots);
+    assert_eq!(trace_mod.requirements.len(), 2);
+
+    // 3. Tracing a dead private symbol returns 0 requirements and reachable_from_roots == false!
+    let trace_dead = engine::trace_target(&ir, &spec, &map, "src/util.ts::deadPrivate");
+    assert!(trace_dead.exists);
+    assert!(!trace_dead.reachable_from_roots);
+    assert!(trace_dead.requirements.is_empty());
 }
 
 

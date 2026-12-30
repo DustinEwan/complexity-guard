@@ -43,6 +43,14 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Trace which active requirement(s) in spec.yaml a module or symbol is in service of.
+    Trace {
+        target: String,
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Extract spec context and draft .complexity/{spec,map}.yaml from a repo without a spec.
     ExtractSpec {
         #[arg(default_value = ".")]
@@ -116,6 +124,7 @@ fn main() -> Result<ExitCode> {
             path,
             json,
         } => cmd_explain_boundary(&node_id, &path, json),
+        Commands::Trace { target, path, json } => cmd_trace(&target, &path, json),
         Commands::ExtractSpec { path, write, json } => cmd_extract_spec(&path, write, json),
         Commands::Diff {
             base_path,
@@ -219,6 +228,39 @@ fn cmd_explain_boundary(node_id: &str, path: &Path, json: bool) -> Result<ExitCo
             exp.leaky
         );
         println!("Summary:   {}", exp.explanation);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_trace(target: &str, path: &Path, json: bool) -> Result<ExitCode> {
+    let spec = resolve_spec(path, &load_spec(path)?)?;
+    let map = load_map(path)?;
+    let ir = extract_repo(path, &spec, &map)?;
+    let report = engine::trace_target(&ir, &spec, &map, target);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !report.exists {
+        anyhow::bail!("target '{target}' not found in repository IR");
+    }
+    println!("Target:    {}", report.target);
+    println!(
+        "Reachable: {}",
+        if report.reachable_from_roots {
+            "yes"
+        } else {
+            "no (unreachable from roots)"
+        }
+    );
+    if report.requirements.is_empty() {
+        println!("In service of 0 requirement(s) — NOT attributed to any active requirement.");
+    } else {
+        println!("In service of {} requirement(s):", report.requirements.len());
+        for attr in &report.requirements {
+            println!("  • {} — {}", attr.requirement_id, attr.summary);
+            println!("      via: {}", attr.via_chain.join(" <- "));
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

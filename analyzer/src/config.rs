@@ -160,42 +160,14 @@ fn match_single_segment(pat: &str, text: &str) -> bool {
     true
 }
 
-/// Anti-catch-all guard for glob patterns in `map.yaml` `mappings.target`:
-/// A glob is permitted iff it EITHER has at least 2 concrete leading directory segments
-/// before the first wildcard (e.g. `src/permissions/**`, `packages/mcp/**`) OR constrains
-/// the filename beyond a generic wildcard/extension (e.g. `src/app/api/**/contract*.ts`,
-/// `**/route.ts`). Blocks repo-wide catch-alls like `**`, `src/**`, `**/*.ts`.
-pub fn is_valid_mapping_glob(pattern: &str) -> bool {
-    if !pattern.contains('*') {
-        return true;
-    }
-    let file_pat = pattern.split_once("::").map_or(pattern, |(f, _)| f);
-    let segs: Vec<&str> = file_pat.split('/').collect();
-    let concrete_prefix = segs.iter().take_while(|s| !s.contains('*')).count();
-    if concrete_prefix >= 2 {
-        return true;
-    }
-    let last = segs.last().copied().unwrap_or("");
-    has_specific_filename_pattern(last)
-}
-
-fn has_specific_filename_pattern(last: &str) -> bool {
-    if last.is_empty() || last == "*" || last == "**" {
+/// Check whether an explicit `map.yaml` target (`file` or `file::symbol`) applies to
+/// module `file_id`. Globs are disallowed in `mappings.target` to prevent over-attribution.
+pub fn target_matches_file(target: &str, file_id: &str) -> bool {
+    if target.contains('*') {
         return false;
     }
-    let stem = last.split('.').next().unwrap_or("");
-    !stem.is_empty() && stem != "*" && stem != "**"
-}
-
-/// Check whether a `map.yaml` target (exact file, `file::symbol`, or valid scoped glob)
-/// applies to a module `file_id`.
-pub fn target_matches_file(target: &str, file_id: &str) -> bool {
-    let file_pat = target.split_once("::").map_or(target, |(f, _)| f);
-    if file_pat.contains('*') {
-        is_valid_mapping_glob(file_pat) && glob_matches(file_pat, file_id)
-    } else {
-        file_pat == file_id
-    }
+    let file_part = target.split_once("::").map_or(target, |(f, _)| f);
+    file_part == file_id
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

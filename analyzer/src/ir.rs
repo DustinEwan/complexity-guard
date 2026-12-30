@@ -275,6 +275,24 @@ pub struct DiffReport {
     pub head_passes_policy: bool,
 }
 
+/// Reverse attribution explaining which active requirement(s) a module or symbol serves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequirementAttribution {
+    pub requirement_id: String,
+    pub summary: String,
+    /// Shortest reverse dependency chain from the queried target upward to the mapped anchor.
+    pub via_chain: Vec<String>,
+}
+
+/// Output of `cx trace <target>`: reverse dependency attribution to active requirements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceReport {
+    pub target: String,
+    pub exists: bool,
+    pub reachable_from_roots: bool,
+    pub requirements: Vec<RequirementAttribution>,
+}
+
 /// Structured context returned to an agent to draft `.complexity/spec.yaml` (Direction B).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecContext {

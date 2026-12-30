@@ -1,11 +1,10 @@
 use crate::config::{
     ComplexityMap, ComplexityPolicy, ComplexitySpec, Requirement, ResolvedSpec, TraceMapping,
-    is_valid_mapping_glob, target_matches_file,
 };
 use crate::ir::{
     AnalysisReport, BoundaryExplanation, BoundaryVerdict, CertifiedFinding, ComplexityIr,
     Confidence, DiffReport, FindingKind, IrNode, MultiAxisCost, NodeRole, ParetoDiffVerdict,
-    SpecContext,
+    RequirementAttribution, SpecContext, TraceReport,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -659,8 +658,8 @@ fn detect_orphaned_mappings(
     let work_map: HashMap<&str, &IrNode> =
         working.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     for mapping in &map.mappings {
-        if !is_valid_mapping_glob(&mapping.target) {
-            let fid = format!("overbroad-glob:{}", mapping.target);
+        if mapping.target.contains('*') {
+            let fid = format!("glob-disallowed:{}", mapping.target);
             findings.push(CertifiedFinding {
                 accepted: accepted_ids.contains(fid.as_str()),
                 id: fid,
@@ -669,7 +668,7 @@ fn detect_orphaned_mappings(
                 savings: 1,
                 confidence,
                 reason: format!(
-                    "Target glob '{}' is too broad; scope to at least two path segments or a specific filename pattern.",
+                    "Wildcard target '{}' is not allowed in mappings; map explicit files or file::symbol targets so requirement attribution stays exact.",
                     mapping.target
                 ),
             });
@@ -736,8 +735,7 @@ fn estimate_target_savings(target: &str, work_map: &HashMap<&str, &IrNode>) -> u
 
 fn target_exists_in_ir(target: &str, ir: &ComplexityIr) -> bool {
     if target.contains('*') {
-        is_valid_mapping_glob(target)
-            && ir.nodes.iter().any(|n| target_matches_file(target, &n.id))
+        false
     } else if let Some((file_part, sym_name)) = target.split_once("::") {
         ir.nodes
             .iter()
@@ -806,27 +804,6 @@ fn detect_unmapped_requirements(
     }
 }
 
-fn seed_mapped_target_nodes(
-    target: &str,
-    working: &ComplexityIr,
-    node_map: &HashMap<&str, &IrNode>,
-    visited: &mut HashSet<String>,
-    queue: &mut VecDeque<String>,
-) {
-    if target.contains('*') {
-        for node in &working.nodes {
-            if target_matches_file(target, &node.id) && visited.insert(node.id.clone()) {
-                queue.push_back(node.id.clone());
-            }
-        }
-    } else {
-        let file_id = target.split_once("::").map_or(target, |(f, _)| f);
-        if node_map.contains_key(file_id) && visited.insert(file_id.to_string()) {
-            queue.push_back(file_id.to_string());
-        }
-    }
-}
-
 /// Compute modules reachable downward from locally active mapped targets in `map.yaml`.
 fn reachable_from_mapped_modules(
     working: &ComplexityIr,
@@ -844,8 +821,12 @@ fn reachable_from_mapped_modules(
             .satisfies
             .iter()
             .any(|r| is_locally_active(spec, &delegated_ids, r));
-        if is_active && is_valid_mapping_glob(&m.target) {
-            seed_mapped_target_nodes(&m.target, working, &node_map, &mut visited, &mut queue);
+        if !is_active || m.target.contains('*') {
+            continue;
+        }
+        let file_id = m.target.split_once("::").map_or(m.target.as_str(), |(f, _)| f);
+        if node_map.contains_key(file_id) && visited.insert(file_id.to_string()) {
+            queue.push_back(file_id.to_string());
         }
     }
 
@@ -917,7 +898,6 @@ fn detect_unmapped_targets_and_symbols(
 }
 
 fn collect_symbol_mapping_sets<'a>(
-    working: &'a ComplexityIr,
     spec: &ResolvedSpec,
     map: &'a ComplexityMap,
 ) -> (HashSet<&'a str>, HashMap<&'a str, HashSet<&'a str>>) {
@@ -930,16 +910,10 @@ fn collect_symbol_mapping_sets<'a>(
             .satisfies
             .iter()
             .any(|r| is_locally_active(spec, &delegated_ids, r));
-        if !is_active || !is_valid_mapping_glob(&m.target) {
+        if !is_active || m.target.contains('*') {
             continue;
         }
-        if m.target.contains('*') {
-            for node in &working.nodes {
-                if target_matches_file(&m.target, &node.id) {
-                    whole_file_mapped.insert(node.id.as_str());
-                }
-            }
-        } else if let Some((f, sym)) = m.target.split_once("::") {
+        if let Some((f, sym)) = m.target.split_once("::") {
             file_mapped_syms.entry(f).or_default().insert(sym);
         } else {
             whole_file_mapped.insert(m.target.as_str());
@@ -956,7 +930,7 @@ fn detect_unmapped_symbols_in_mapped_files(
     confidence: Confidence,
     findings: &mut Vec<CertifiedFinding>,
 ) {
-    let (whole_file_mapped, file_mapped_syms) = collect_symbol_mapping_sets(working, spec, map);
+    let (whole_file_mapped, file_mapped_syms) = collect_symbol_mapping_sets(spec, map);
 
     for node in &working.nodes {
         if !node.protected_aspects.is_empty() || whole_file_mapped.contains(node.id.as_str()) {
@@ -1334,6 +1308,309 @@ pub fn diff_irs(
         new_unwaived_finding_ids,
         resolved_finding_ids,
         head_passes_policy: head_report.passes_policy,
+    }
+}
+
+/// Reverse-graph attribution query: given a module (`src/util.ts`) or symbol
+/// (`src/catalog.ts::normalize`), walk upward through intra-file callers and reverse module
+/// dependencies to report every active requirement in `spec.yaml` that it serves.
+pub fn trace_target(
+    ir: &ComplexityIr,
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+    target: &str,
+) -> TraceReport {
+    let (file_id, sym_opt) = target
+        .split_once("::")
+        .map_or((target, None), |(f, s)| (f, Some(s)));
+    let Some(node) = ir.nodes.iter().find(|n| n.id == file_id) else {
+        return TraceReport {
+            target: target.to_string(),
+            exists: false,
+            reachable_from_roots: false,
+            requirements: Vec::new(),
+        };
+    };
+    if let Some(sym_name) = sym_opt {
+        if !node.symbols.iter().any(|s| s.name == sym_name) {
+            return TraceReport {
+                target: target.to_string(),
+                exists: false,
+                reachable_from_roots: false,
+                requirements: Vec::new(),
+            };
+        }
+    }
+
+    let reachable_mods = reachable_nodes(ir);
+    let mapped_targets: HashSet<&str> = map.mappings.iter().map(|m| m.target.as_str()).collect();
+    let reachable_from_roots = match sym_opt {
+        None => reachable_mods.contains(file_id),
+        Some(sym_name) => {
+            reachable_mods.contains(file_id)
+                && live_symbols_in_node(node, &mapped_targets).contains(sym_name)
+        }
+    };
+
+    let anchors = collect_active_anchors(spec, map);
+    let rev_deps = build_reverse_module_deps(ir);
+    let mut best_chains: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    match sym_opt {
+        None => {
+            trace_module_upward(file_id, None, false, &rev_deps, &anchors, &mut best_chains);
+        }
+        Some(sym_name) => {
+            let escapes = trace_symbol_in_file(node, sym_name, &anchors, &mut best_chains);
+            if escapes {
+                trace_module_upward(
+                    file_id,
+                    Some(target),
+                    true,
+                    &rev_deps,
+                    &anchors,
+                    &mut best_chains,
+                );
+            }
+        }
+    }
+
+    let requirements = best_chains
+        .into_iter()
+        .map(|(req_id, via_chain)| {
+            let summary = spec
+                .requirements
+                .get(&req_id)
+                .map(|r| r.summary.clone())
+                .unwrap_or_default();
+            RequirementAttribution {
+                requirement_id: req_id,
+                summary,
+                via_chain,
+            }
+        })
+        .collect();
+
+    TraceReport {
+        target: target.to_string(),
+        exists: true,
+        reachable_from_roots,
+        requirements,
+    }
+}
+
+struct ActiveAnchor<'a> {
+    target: &'a str,
+    is_symbol: bool,
+    reqs: Vec<&'a str>,
+}
+
+fn collect_active_anchors<'a>(
+    spec: &'a ResolvedSpec,
+    map: &'a ComplexityMap,
+) -> HashMap<&'a str, Vec<ActiveAnchor<'a>>> {
+    let delegated_ids = map.delegated_ids();
+    let mut by_file: HashMap<&'a str, Vec<ActiveAnchor<'a>>> = HashMap::new();
+    for m in &map.mappings {
+        if m.target.contains('*') {
+            continue;
+        }
+        let active_reqs: Vec<&str> = m
+            .satisfies
+            .iter()
+            .map(String::as_str)
+            .filter(|r| is_locally_active(spec, &delegated_ids, r))
+            .collect();
+        if active_reqs.is_empty() {
+            continue;
+        }
+        let (file_id, is_symbol) = m
+            .target
+            .split_once("::")
+            .map_or((m.target.as_str(), false), |(f, _)| (f, true));
+        by_file.entry(file_id).or_default().push(ActiveAnchor {
+            target: m.target.as_str(),
+            is_symbol,
+            reqs: active_reqs,
+        });
+    }
+    by_file
+}
+
+fn build_reverse_module_deps(ir: &ComplexityIr) -> HashMap<&str, Vec<&str>> {
+    let mut rev: HashMap<&str, Vec<&str>> = HashMap::new();
+    for n in &ir.nodes {
+        for dep in &n.deps {
+            rev.entry(dep.as_str()).or_default().push(n.id.as_str());
+        }
+    }
+    for callers in rev.values_mut() {
+        callers.sort_unstable();
+        callers.dedup();
+    }
+    rev
+}
+
+fn record_shorter_chain(
+    best: &mut BTreeMap<String, Vec<String>>,
+    req_id: &str,
+    chain: Vec<String>,
+) {
+    match best.get(req_id) {
+        Some(existing) if existing.len() <= chain.len() => {}
+        _ => {
+            best.insert(req_id.to_string(), chain);
+        }
+    }
+}
+
+fn reconstruct_chain<'a>(
+    start: &'a str,
+    end: &'a str,
+    parent: &HashMap<&'a str, &'a str>,
+) -> Vec<String> {
+    let mut chain = vec![end.to_string()];
+    let mut cur = end;
+    while cur != start {
+        let Some(&prev) = parent.get(cur) else {
+            break;
+        };
+        chain.push(prev.to_string());
+        cur = prev;
+    }
+    chain.reverse();
+    chain
+}
+
+fn record_symbol_anchors(
+    file_id: &str,
+    sym_name: &str,
+    cur: &str,
+    parent: &HashMap<&str, &str>,
+    anchors: &HashMap<&str, Vec<ActiveAnchor<'_>>>,
+    best: &mut BTreeMap<String, Vec<String>>,
+) {
+    let Some(file_anchors) = anchors.get(file_id) else {
+        return;
+    };
+    let full_id = format!("{file_id}::{cur}");
+    for a in file_anchors.iter().filter(|a| a.is_symbol && a.target == full_id) {
+        let raw_chain = reconstruct_chain(sym_name, cur, parent);
+        let chain: Vec<String> = raw_chain
+            .into_iter()
+            .map(|s| format!("{file_id}::{s}"))
+            .collect();
+        for &req in &a.reqs {
+            record_shorter_chain(best, req, chain.clone());
+        }
+    }
+}
+
+fn trace_symbol_in_file(
+    node: &IrNode,
+    sym_name: &str,
+    anchors: &HashMap<&str, Vec<ActiveAnchor<'_>>>,
+    best: &mut BTreeMap<String, Vec<String>>,
+) -> bool {
+    let mut rev_sym: HashMap<&str, Vec<&str>> = HashMap::new();
+    for s in &node.symbols {
+        for r in &s.local_refs {
+            rev_sym.entry(r.as_str()).or_default().push(s.name.as_str());
+        }
+    }
+    let sym_map: HashMap<&str, &crate::ir::IrSymbol> = node
+        .symbols
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
+    let top_refs: HashSet<&str> = node.top_level_refs.iter().map(String::as_str).collect();
+
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut parent: HashMap<&str, &str> = HashMap::new();
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    visited.insert(sym_name);
+    queue.push_back(sym_name);
+
+    let mut escapes = false;
+    while let Some(cur) = queue.pop_front() {
+        if sym_map.get(cur).is_some_and(|s| s.exported) || top_refs.contains(cur) {
+            escapes = true;
+        }
+        record_symbol_anchors(&node.id, sym_name, cur, &parent, anchors, best);
+        if let Some(callers) = rev_sym.get(cur) {
+            for &c in callers {
+                if visited.insert(c) {
+                    parent.insert(c, cur);
+                    queue.push_back(c);
+                }
+            }
+        }
+    }
+    escapes
+}
+
+fn trace_module_upward(
+    start_file: &str,
+    symbol_prefix: Option<&str>,
+    skip_same_file_sym_anchors: bool,
+    rev_deps: &HashMap<&str, Vec<&str>>,
+    anchors: &HashMap<&str, Vec<ActiveAnchor<'_>>>,
+    best: &mut BTreeMap<String, Vec<String>>,
+) {
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut parent: HashMap<&str, &str> = HashMap::new();
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    visited.insert(start_file);
+    queue.push_back(start_file);
+
+    while let Some(cur) = queue.pop_front() {
+        if let Some(file_anchors) = anchors.get(cur) {
+            record_module_anchors(
+                start_file,
+                cur,
+                symbol_prefix,
+                skip_same_file_sym_anchors,
+                file_anchors,
+                &parent,
+                best,
+            );
+        }
+        if let Some(callers) = rev_deps.get(cur) {
+            for &c in callers {
+                if visited.insert(c) {
+                    parent.insert(c, cur);
+                    queue.push_back(c);
+                }
+            }
+        }
+    }
+}
+
+fn record_module_anchors(
+    start_file: &str,
+    cur: &str,
+    symbol_prefix: Option<&str>,
+    skip_same_file_sym_anchors: bool,
+    file_anchors: &[ActiveAnchor<'_>],
+    parent: &HashMap<&str, &str>,
+    best: &mut BTreeMap<String, Vec<String>>,
+) {
+    let base_chain = reconstruct_chain(start_file, cur, parent);
+    for a in file_anchors {
+        if skip_same_file_sym_anchors && cur == start_file && a.is_symbol {
+            continue;
+        }
+        let mut chain = Vec::new();
+        if let Some(sym) = symbol_prefix {
+            chain.push(sym.to_string());
+        }
+        chain.extend(base_chain.iter().cloned());
+        if a.is_symbol && chain.last().map(String::as_str) != Some(a.target) {
+            chain.push(a.target.to_string());
+        }
+        for &req in &a.reqs {
+            record_shorter_chain(best, req, chain.clone());
+        }
     }
 }
 
