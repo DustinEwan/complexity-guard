@@ -191,4 +191,201 @@ theorem hipaa_delegated_zero_local_budget (c : ℕ) :
     (fun _ => rfl) 0 (by simp)
   exact ⟨h.1, by simpa using h.2 c⟩
 
+/-! ### 5. General `PartitionGraph` Exercises (Zero Magic Knobs!) -/
+
+/-- **Dense Kalman-Filter Graph:** 3 tightly-coupled stages (`predict = 0`, `update = 1`,
+`covariance = 2`) where pairwise edge coupling (`20`) dominates pairwise co-location (`3 * 3 = 9`).
+By `trivial_optimal_of_coupling_ge_coLocation`, **no** partition can beat the unsplit monolith. -/
+def kalmanPartitionGraph : PartitionGraph where
+  nodes := {0, 1, 2}
+  demand := fun _ => 3
+  exposure := fun _ => 3
+  edgeWeight := fun u v => if u = v then 0 else 20
+  boundaryCeremony := 10
+
+theorem kalmanPartitionGraph_never_splits (part : ℕ → ℕ) :
+    kalmanPartitionGraph.partitionCost PartitionGraph.trivialPart ≤
+      kalmanPartitionGraph.partitionCost part := by
+  apply kalmanPartitionGraph.trivial_optimal_of_coupling_ge_coLocation
+  intro u hu v hv
+  have hne : u ≠ v := (Finset.mem_erase.mp hv).1.symm
+  simp [kalmanPartitionGraph, hne]
+
+/-- **Tiny Helper Absorption:** Splitting a small helper (`node 2`, demand = 1, exposure = 1)
+out of a cohesive pair (`nodes 0, 1`) pays ceremony `15` + cut `2` > saved `12`, so
+`small_node_never_splits_off` proves the helper stays absorbed without any size-cap heuristic. -/
+def tinyHelperGraph : PartitionGraph where
+  nodes := {0, 1, 2}
+  demand
+    | 2 => 1
+    | _ => 3
+  exposure
+    | 2 => 1
+    | _ => 3
+  edgeWeight
+    | 0, 2 => 1
+    | 1, 2 => 1
+    | _, _ => 0
+  boundaryCeremony := 15
+
+theorem tinyHelperGraph_stays_absorbed :
+    tinyHelperGraph.partitionCost PartitionGraph.trivialPart ≤
+      tinyHelperGraph.partitionCost (PartitionGraph.splitOffPart 2) := by
+  apply tinyHelperGraph.small_node_never_splits_off (s := 2) (by decide) ⟨0, by decide⟩
+  decide
+
+/-- **Hub-and-Spoke 3-Language Extractor (`mod.rs = 0`, `metrics.rs = 1`, `TS = 2`, `Rust = 3`,
+`Python = 4`):** Putting hub `{0, 1}` in cluster `0` and each language in its own cluster
+`1, 2, 3` eliminates `3 * 2 * (10 * 10) = 600` cross-language co-location while paying only
+`3 * 10 = 30` ceremony + `6 * 2 = 12` hub edges—deriving hub separation purely from cost! -/
+def hubAndSpokeExtractors : PartitionGraph where
+  nodes := {0, 1, 2, 3, 4}
+  demand
+    | 0 => 2
+    | 1 => 2
+    | _ => 10
+  exposure
+    | 0 => 2
+    | 1 => 2
+    | _ => 10
+  edgeWeight
+    | 0, 2 => 2
+    | 0, 3 => 2
+    | 0, 4 => 2
+    | 2, 1 => 2
+    | 3, 1 => 2
+    | 4, 1 => 2
+    | _, _ => 0
+  boundaryCeremony := 10
+
+def verticalSlicePart : ℕ → ℕ
+  | 0 => 0
+  | 1 => 0
+  | 2 => 1
+  | 3 => 2
+  | 4 => 3
+  | _ => 0
+
+theorem hubAndSpokeExtractors_vertical_slice_wins :
+    hubAndSpokeExtractors.partitionCost verticalSlicePart <
+      hubAndSpokeExtractors.partitionCost PartitionGraph.trivialPart := by
+  apply hubAndSpokeExtractors.hub_and_spoke_split_lt_trivial (H := {0, 1})
+  · decide
+  · decide
+  · decide
+  · decide
+
+/-! ### 6. Granular Sub-Requirement Retirement (`extract-ir` retiring `.python`) -/
+
+/-- System obtained by retiring `.python` (`none`) from `cx.extract-ir` while retaining
+`ownCore`, `.ts`, and `.rust`. -/
+def extractIRRetireSystem : ComplexitySystem ExtractIRImpl (Option ExtractIRReq) where
+  Satisfies i
+    | some r => extractIRSystem.Satisfies i r
+    | none => 6 ≤ i.ownCost ∧ 10 ≤ i.tsCost ∧ 12 ≤ i.rustCost
+  cost i := extractIRSystem.cost i
+
+/-- Retiring `{.python}` from an optimal implementation of `cx.extract-ir` immediately flips
+Python's exact intrinsic complexity (`8`) from intrinsic to detectable extrinsic complexity,
+proving why hierarchical decomposition enables granular spec-retirement accounting. -/
+theorem extractIR_retire_python_flips_8_to_extrinsic :
+    let optImpl : ExtractIRImpl := ⟨6, 10, 12, 8⟩
+    extractIRRetireSystem.Satisfies optImpl none ∧
+    extractIRRetireSystem.extrinsic optImpl none = (8 : ℝ≥0∞) := by
+  intro optImpl
+  have hfull : extractIRRetireSystem.IsHierarchicalDecomp
+      (some .ownCore) allLangs (fun l => some (.leaf l)) (some .parentExtractIR) := by
+    intro i
+    simpa [extractIRRetireSystem] using extractIR_isHierarchicalDecomp i
+  have hrem : extractIRRetireSystem.IsHierarchicalDecomp
+      (some .ownCore) (allLangs \ {.python}) (fun l => some (.leaf l)) none := by
+    intro i
+    constructor
+    · rintro ⟨hown, hts, hrust⟩
+      refine ⟨hown, fun l hl => ?_⟩
+      have hl_cases : l = .ts ∨ l = .rust := by
+        cases l <;> simp [allLangs] at hl ⊢
+      rcases hl_cases with rfl | rfl
+      · exact hts
+      · exact hrust
+    · rintro ⟨hown, hsub⟩
+      exact ⟨hown, hsub .ts (by decide), hsub .rust (by decide)⟩
+  have hI_own : extractIRRetireSystem.intrinsic (some .ownCore) = 6 := by
+    apply le_antisymm
+    · exact extractIRRetireSystem.intrinsic_le_cost (i := ⟨6, 0, 0, 0⟩) (by simp [extractIRRetireSystem, extractIRSystem])
+    · rw [extractIRRetireSystem.le_intrinsic_iff]
+      intro i hi
+      change ((6 : ℕ) : ℝ≥0∞) ≤ ((i.ownCost + i.tsCost + i.rustCost + i.pyCost : ℕ) : ℝ≥0∞)
+      exact_mod_cast Nat.le_trans hi (by omega)
+  have hI_ts : extractIRRetireSystem.intrinsic (some (.leaf .ts)) = 10 := by
+    apply le_antisymm
+    · exact extractIRRetireSystem.intrinsic_le_cost (i := ⟨0, 10, 0, 0⟩) (by simp [extractIRRetireSystem, extractIRSystem, langMinCost, langImplCost])
+    · rw [extractIRRetireSystem.le_intrinsic_iff]
+      intro i hi
+      dsimp [extractIRRetireSystem, extractIRSystem, langMinCost, langImplCost] at hi
+      change ((10 : ℕ) : ℝ≥0∞) ≤ ((i.ownCost + i.tsCost + i.rustCost + i.pyCost : ℕ) : ℝ≥0∞)
+      exact_mod_cast (show 10 ≤ i.ownCost + i.tsCost + i.rustCost + i.pyCost by omega)
+  have hI_rust : extractIRRetireSystem.intrinsic (some (.leaf .rust)) = 12 := by
+    apply le_antisymm
+    · exact extractIRRetireSystem.intrinsic_le_cost (i := ⟨0, 0, 12, 0⟩) (by simp [extractIRRetireSystem, extractIRSystem, langMinCost, langImplCost])
+    · rw [extractIRRetireSystem.le_intrinsic_iff]
+      intro i hi
+      dsimp [extractIRRetireSystem, extractIRSystem, langMinCost, langImplCost] at hi
+      change ((12 : ℕ) : ℝ≥0∞) ≤ ((i.ownCost + i.tsCost + i.rustCost + i.pyCost : ℕ) : ℝ≥0∞)
+      exact_mod_cast (show 12 ≤ i.ownCost + i.tsCost + i.rustCost + i.pyCost by omega)
+  have hI_py : extractIRRetireSystem.intrinsic (some (.leaf .python)) = 8 := by
+    apply le_antisymm
+    · exact extractIRRetireSystem.intrinsic_le_cost (i := ⟨0, 0, 0, 8⟩) (by simp [extractIRRetireSystem, extractIRSystem, langMinCost, langImplCost])
+    · rw [extractIRRetireSystem.le_intrinsic_iff]
+      intro i hi
+      dsimp [extractIRRetireSystem, extractIRSystem, langMinCost, langImplCost] at hi
+      change ((8 : ℕ) : ℝ≥0∞) ≤ ((i.ownCost + i.tsCost + i.rustCost + i.pyCost : ℕ) : ℝ≥0∞)
+      exact_mod_cast (show 8 ≤ i.ownCost + i.tsCost + i.rustCost + i.pyCost by omega)
+  have hI_full : extractIRRetireSystem.intrinsic (some .parentExtractIR) =
+      extractIRRetireSystem.intrinsic (some .ownCore) +
+      allLangs.sum (fun l => extractIRRetireSystem.intrinsic (some (.leaf l))) := by
+    have hsum : extractIRRetireSystem.intrinsic (some .ownCore) +
+        allLangs.sum (fun l => extractIRRetireSystem.intrinsic (some (.leaf l))) = 36 := by
+      simp [allLangs, hI_own, hI_ts, hI_rust, hI_py]; norm_num
+    rw [hsum]
+    apply le_antisymm
+    · exact extractIRRetireSystem.intrinsic_le_cost (i := optImpl) (by
+        refine ⟨by decide, fun l => by cases l <;> decide⟩)
+    · rw [extractIRRetireSystem.le_intrinsic_iff]
+      intro i ⟨hown, hlangs⟩
+      have h1 := hlangs .ts
+      have h2 := hlangs .rust
+      have h3 := hlangs .python
+      change ((36 : ℕ) : ℝ≥0∞) ≤ ((i.ownCost + i.tsCost + i.rustCost + i.pyCost : ℕ) : ℝ≥0∞)
+      dsimp [langMinCost, langImplCost] at h1 h2 h3
+      exact_mod_cast (show 36 ≤ i.ownCost + i.tsCost + i.rustCost + i.pyCost by omega)
+  have hI_rem : extractIRRetireSystem.intrinsic none =
+      extractIRRetireSystem.intrinsic (some .ownCore) +
+      (allLangs \ {.python}).sum (fun l => extractIRRetireSystem.intrinsic (some (.leaf l))) := by
+    have hset : allLangs \ {.python} = {.ts, .rust} := by decide
+    have hsum : extractIRRetireSystem.intrinsic (some .ownCore) +
+        (allLangs \ {.python}).sum (fun l => extractIRRetireSystem.intrinsic (some (.leaf l))) = 28 := by
+      rw [hset]; simp [hI_own, hI_ts, hI_rust]; norm_num
+    rw [hsum]
+    apply le_antisymm
+    · exact extractIRRetireSystem.intrinsic_le_cost (i := ⟨6, 10, 12, 0⟩)
+        (by exact ⟨by decide, by decide, by decide⟩)
+    · rw [extractIRRetireSystem.le_intrinsic_iff]
+      intro i ⟨hown, hts, hrust⟩
+      change ((28 : ℕ) : ℝ≥0∞) ≤ ((i.ownCost + i.tsCost + i.rustCost + i.pyCost : ℕ) : ℝ≥0∞)
+      exact_mod_cast (show 28 ≤ i.ownCost + i.tsCost + i.rustCost + i.pyCost by omega)
+  have hopt : extractIRRetireSystem.IsOptimal optImpl (some .parentExtractIR) := by
+    rw [extractIRRetireSystem.isOptimal_iff_forall_le]
+    refine ⟨⟨by decide, fun l => by cases l <;> decide⟩, fun j ⟨hown, hlangs⟩ => ?_⟩
+    have h1 := hlangs .ts
+    have h2 := hlangs .rust
+    have h3 := hlangs .python
+    dsimp [extractIRRetireSystem, extractIRSystem, optImpl, langMinCost, langImplCost] at h1 h2 h3 ⊢
+    exact_mod_cast (show 6 + 10 + 12 + 8 ≤ j.ownCost + j.tsCost + j.rustCost + j.pyCost by omega)
+  have hres := extractIRRetireSystem.optimal_retire_subset_extrinsic
+    (retired := {.python}) (by decide) hfull hrem hI_full hI_rem hopt
+  refine ⟨hres.1, ?_⟩
+  rw [hres.2]
+  simp [hI_py]
+
 end CodeComplexity.Examples

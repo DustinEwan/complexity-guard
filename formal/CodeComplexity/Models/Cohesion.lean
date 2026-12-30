@@ -1,6 +1,7 @@
 module
 
 public import CodeComplexity.Models.Architecture
+public import Mathlib.Algebra.Order.BigOperators.Group.Finset
 
 /-!
 # Model 4: Responsibility Cohesion and Kitchen-Sink Container Splitting
@@ -331,5 +332,376 @@ theorem reaches_projectSplit {G : ArchGraph} {m : ℕ} (sp : SplitSpec G m) {u v
     exact Relation.ReflTransGen.tail ih (edge_projectSplit sp hbc)
 
 end ArchGraph
+
+/-! ### Part 3: General Graph-Partitioning Cohesion (Unifying Cut, Ceremony, and Co-Location) -/
+
+/-- A general finite weighted dependency graph modeling any container boundary
+(symbols in a module, files in a directory, or modules under a requirement):
+* `demand u`: independent access/maintenance demand on node `u`.
+* `exposure u`: cognitive surface + volatility imposed by `u` on co-located nodes.
+* `edgeWeight u v`: coupling cost incurred if internal dependency `(u, v)` is forced across
+  a cluster boundary (`0` when no edge exists).
+* `boundaryCeremony`: structural overhead per additional cluster boundary created. -/
+structure PartitionGraph where
+  nodes : Finset ℕ
+  demand : ℕ → ℕ
+  exposure : ℕ → ℕ
+  edgeWeight : ℕ → ℕ → ℕ
+  boundaryCeremony : ℕ
+
+namespace PartitionGraph
+
+/-- Trivial unsplit 1-cluster partition placing every node in cluster `0`. -/
+def trivialPart : ℕ → ℕ := fun _ => 0
+
+/-- Bipartition isolating a single node `s` into cluster `1` and all other nodes in `0`. -/
+def splitOffPart (s : ℕ) : ℕ → ℕ := fun u => if u = s then 1 else 0
+
+/-- Co-location cross-contamination paid by pairs of distinct nodes placed in the **same**
+cluster under `part`. -/
+def coLocationCost (G : PartitionGraph) (part : ℕ → ℕ) : ℕ :=
+  G.nodes.sum fun u =>
+    (G.nodes.erase u).sum fun v =>
+      if part v = part u then G.demand u * G.exposure v else 0
+
+/-- Co-location cross-contamination **eliminated** by separating distinct nodes into
+different clusters under `part`. -/
+def coLocationSaved (G : PartitionGraph) (part : ℕ → ℕ) : ℕ :=
+  G.nodes.sum fun u =>
+    (G.nodes.erase u).sum fun v =>
+      if part v ≠ part u then G.demand u * G.exposure v else 0
+
+/-- Cross-boundary coupling cost incurred by internal edges forced across distinct clusters. -/
+def cutCost (G : PartitionGraph) (part : ℕ → ℕ) : ℕ :=
+  G.nodes.sum fun u =>
+    (G.nodes.erase u).sum fun v =>
+      if part v ≠ part u then G.edgeWeight u v else 0
+
+/-- Number of non-empty clusters induced by `part` on `G.nodes`. -/
+def numClusters (G : PartitionGraph) (part : ℕ → ℕ) : ℕ :=
+  (G.nodes.image part).card
+
+/-- Boundary ceremony cost for maintaining `numClusters part` separate containers
+(`(k - 1)` additional boundaries beyond the unsplit container). -/
+def ceremonyCost (G : PartitionGraph) (part : ℕ → ℕ) : ℕ :=
+  G.boundaryCeremony * (G.numClusters part - 1)
+
+/-- Total architectural partitioning cost of `(G, part)`:
+remaining co-location + cross-boundary cut edges + boundary ceremony. -/
+def partitionCost (G : PartitionGraph) (part : ℕ → ℕ) : ℕ :=
+  G.coLocationCost part + G.cutCost part + G.ceremonyCost part
+
+theorem cutCost_trivial (G : PartitionGraph) : G.cutCost trivialPart = 0 := by
+  unfold cutCost trivialPart
+  simp
+
+theorem ceremonyCost_trivial (G : PartitionGraph) : G.ceremonyCost trivialPart = 0 := by
+  unfold ceremonyCost numClusters trivialPart
+  by_cases h : G.nodes = ∅
+  · simp [h]
+  · have hne : G.nodes.Nonempty := Finset.ne_empty_iff_nonempty.mp h
+    have himg : G.nodes.image (fun _ => (0 : ℕ)) = {0} := by
+      ext x
+      simp only [Finset.mem_image, Finset.mem_singleton]
+      constructor
+      · rintro ⟨_, _, rfl⟩; rfl
+      · rintro rfl; rcases hne with ⟨u, hu⟩; exact ⟨u, hu, rfl⟩
+    simp [himg]
+
+theorem partitionCost_trivial (G : PartitionGraph) :
+    G.partitionCost trivialPart = G.coLocationCost trivialPart := by
+  unfold partitionCost
+  rw [G.cutCost_trivial, G.ceremonyCost_trivial]
+  omega
+
+/-- **Exact Co-Location Conservation:** For every partition `part`, remaining co-location
+plus eliminated co-location equals the total unsplit co-location of `trivialPart`. -/
+theorem coLocation_add_saved (G : PartitionGraph) (part : ℕ → ℕ) :
+    G.coLocationCost part + G.coLocationSaved part = G.coLocationCost trivialPart := by
+  unfold coLocationCost coLocationSaved trivialPart
+  rw [← Finset.sum_add_distrib]
+  apply Finset.sum_congr rfl
+  intro u _
+  rw [← Finset.sum_add_distrib]
+  apply Finset.sum_congr rfl
+  intro v _
+  by_cases h : part v = part u
+  · simp [h]
+  · simp [h]
+
+/-- **Master Graph Cohesion Theorem (Zero Arbitrary Knobs):**
+A partition `part` strictly improves upon the unsplit monolith `trivialPart` iff the
+eliminated co-location cross-contamination strictly exceeds boundary ceremony plus the
+cross-boundary cut edges:
+`partitionCost G part < partitionCost G trivialPart ↔
+  ceremonyCost G part + cutCost G part < coLocationSaved G part`. -/
+theorem partitionCost_lt_trivial_iff (G : PartitionGraph) (part : ℕ → ℕ) :
+    G.partitionCost part < G.partitionCost trivialPart ↔
+      G.ceremonyCost part + G.cutCost part < G.coLocationSaved part := by
+  rw [G.partitionCost_trivial]
+  have hcons := G.coLocation_add_saved part
+  unfold partitionCost
+  omega
+
+/-- **Dense / Tightly-Coupled Monolith Optimality (Kalman Filter Theorem):**
+Whenever internal edge coupling dominates pairwise co-location (`demand u * exposure v ≤ edgeWeight u v`
+for every distinct active pair `u ≠ v`), **no** partition can beat the unsplit monolith
+`trivialPart`: `G.partitionCost trivialPart ≤ G.partitionCost part` unconditionally. -/
+theorem trivial_optimal_of_coupling_ge_coLocation (G : PartitionGraph)
+    (hcoup : ∀ u ∈ G.nodes, ∀ v ∈ G.nodes.erase u,
+      G.demand u * G.exposure v ≤ G.edgeWeight u v)
+    (part : ℕ → ℕ) :
+    G.partitionCost trivialPart ≤ G.partitionCost part := by
+  have hle : G.coLocationSaved part ≤ G.cutCost part := by
+    unfold coLocationSaved cutCost
+    apply Finset.sum_le_sum
+    intro u hu
+    apply Finset.sum_le_sum
+    intro v hv
+    split_ifs
+    · exact hcoup u hu v hv
+    · exact le_rfl
+  rw [G.partitionCost_trivial]
+  have hcons := G.coLocation_add_saved part
+  unfold partitionCost
+  omega
+
+/-- **Small-Node / Trivial-Cluster Absorption Theorem (Eliminating Arbitrary Size Floors):**
+Separating a single node `s ∈ G.nodes` into its own container (`splitOffPart s`) has
+exact eliminated co-location `∑ u ∈ G.nodes.erase s, (d(s)·e(u) + d(u)·e(s))` and exact
+cut cost `∑ u ∈ G.nodes.erase s, (w(s, u) + w(u, s))`. Whenever a low-exposure helper's
+cross-exposure does not exceed `boundaryCeremony + cut`, splitting it off **never** wins! -/
+theorem coLocationSaved_splitOff (G : PartitionGraph) {s : ℕ} (hs : s ∈ G.nodes) :
+    G.coLocationSaved (splitOffPart s) =
+      (G.nodes.erase s).sum fun u => G.demand s * G.exposure u + G.demand u * G.exposure s := by
+  unfold coLocationSaved splitOffPart
+  rw [← Finset.add_sum_erase _ _ hs]
+  have hfirst :
+      (G.nodes.erase s).sum (fun v =>
+        if (if v = s then (1 : ℕ) else 0) ≠ (if s = s then 1 else 0) then
+          G.demand s * G.exposure v
+        else 0) =
+      (G.nodes.erase s).sum (fun u => G.demand s * G.exposure u) := by
+    apply Finset.sum_congr rfl
+    intro v hv
+    have hne : v ≠ s := (Finset.mem_erase.mp hv).1
+    simp [hne]
+  have hrest :
+      (G.nodes.erase s).sum (fun u =>
+        (G.nodes.erase u).sum fun v =>
+          if (if v = s then (1 : ℕ) else 0) ≠ (if u = s then 1 else 0) then
+            G.demand u * G.exposure v
+          else 0) =
+      (G.nodes.erase s).sum (fun u => G.demand u * G.exposure s) := by
+    apply Finset.sum_congr rfl
+    intro u hu
+    have hus : u ≠ s := (Finset.mem_erase.mp hu).1
+    have hs_in : s ∈ G.nodes.erase u := Finset.mem_erase.mpr ⟨hus.symm, hs⟩
+    rw [← Finset.add_sum_erase _ _ hs_in]
+    have hzero : ((G.nodes.erase u).erase s).sum (fun v =>
+        if (if v = s then (1 : ℕ) else 0) ≠ (if u = s then 1 else 0) then
+          G.demand u * G.exposure v
+        else 0) = 0 := by
+      apply Finset.sum_eq_zero
+      intro v hv
+      have hvs : v ≠ s := (Finset.mem_erase.mp hv).1
+      simp [hvs, hus]
+    simp [hus]
+  rw [hfirst, hrest, ← Finset.sum_add_distrib]
+
+theorem cutCost_splitOff (G : PartitionGraph) {s : ℕ} (hs : s ∈ G.nodes) :
+    G.cutCost (splitOffPart s) =
+      (G.nodes.erase s).sum fun u => G.edgeWeight s u + G.edgeWeight u s := by
+  unfold cutCost splitOffPart
+  rw [← Finset.add_sum_erase _ _ hs]
+  have hfirst :
+      (G.nodes.erase s).sum (fun v =>
+        if (if v = s then (1 : ℕ) else 0) ≠ (if s = s then 1 else 0) then
+          G.edgeWeight s v
+        else 0) =
+      (G.nodes.erase s).sum (fun u => G.edgeWeight s u) := by
+    apply Finset.sum_congr rfl
+    intro v hv
+    have hne : v ≠ s := (Finset.mem_erase.mp hv).1
+    simp [hne]
+  have hrest :
+      (G.nodes.erase s).sum (fun u =>
+        (G.nodes.erase u).sum fun v =>
+          if (if v = s then (1 : ℕ) else 0) ≠ (if u = s then 1 else 0) then
+            G.edgeWeight u v
+          else 0) =
+      (G.nodes.erase s).sum (fun u => G.edgeWeight u s) := by
+    apply Finset.sum_congr rfl
+    intro u hu
+    have hus : u ≠ s := (Finset.mem_erase.mp hu).1
+    have hs_in : s ∈ G.nodes.erase u := Finset.mem_erase.mpr ⟨hus.symm, hs⟩
+    rw [← Finset.add_sum_erase _ _ hs_in]
+    have hzero : ((G.nodes.erase u).erase s).sum (fun v =>
+        if (if v = s then (1 : ℕ) else 0) ≠ (if u = s then 1 else 0) then
+          G.edgeWeight u v
+        else 0) = 0 := by
+      apply Finset.sum_eq_zero
+      intro v hv
+      have hvs : v ≠ s := (Finset.mem_erase.mp hv).1
+      simp [hvs, hus]
+    simp [hus]
+  rw [hfirst, hrest, ← Finset.sum_add_distrib]
+
+theorem small_node_never_splits_off (G : PartitionGraph) {s : ℕ}
+    (hs : s ∈ G.nodes) (hother : (G.nodes.erase s).Nonempty)
+    (hsmall :
+      (G.nodes.erase s).sum (fun u => G.demand s * G.exposure u + G.demand u * G.exposure s) ≤
+      G.boundaryCeremony +
+        (G.nodes.erase s).sum (fun u => G.edgeWeight s u + G.edgeWeight u s)) :
+    G.partitionCost trivialPart ≤ G.partitionCost (splitOffPart s) := by
+  have hcer : G.ceremonyCost (splitOffPart s) = G.boundaryCeremony := by
+    unfold ceremonyCost numClusters splitOffPart
+    rcases hother with ⟨t, ht⟩
+    have hts : t ≠ s := (Finset.mem_erase.mp ht).1
+    have ht_in : t ∈ G.nodes := Finset.mem_of_mem_erase ht
+    have himg : G.nodes.image (fun u => if u = s then (1 : ℕ) else 0) = {0, 1} := by
+      ext x
+      simp only [Finset.mem_image, Finset.mem_insert, Finset.mem_singleton]
+      constructor
+      · rintro ⟨u, _, rfl⟩
+        by_cases hus : u = s <;> simp [hus]
+      · rintro (rfl | rfl)
+        · exact ⟨t, ht_in, by simp [hts]⟩
+        · exact ⟨s, hs, by simp⟩
+    rw [himg]
+    norm_num
+  by_contra hlt
+  push Not at hlt
+  rw [G.partitionCost_lt_trivial_iff, hcer, G.cutCost_splitOff hs, G.coLocationSaved_splitOff hs] at hlt
+  omega
+
+/-- **Hub-and-Spoke Vertical-Slice Optimality Theorem (Deriving Hub Separation Without Heuristics):**
+Suppose `part` isolates a hub set `H ⊆ G.nodes` (e.g., dispatcher + shared utility leaves)
+into cluster `0` and assigns non-hub branches `B = G.nodes \ H` to non-zero clusters with
+zero direct inter-branch edges (`∀ u ∈ B, ∀ v ∈ B, part u ≠ part v → edgeWeight u v = 0`).
+Then:
+1. `cutCost` counts **only** edges touching `H` (zero inter-branch cut).
+2. Whenever `ceremonyCost + hubCut < interBranchCrossContamination`, the vertical slice
+   `part` strictly beats the unsplit monolith `trivialPart`! -/
+theorem hub_and_spoke_split_lt_trivial (G : PartitionGraph) (H : Finset ℕ) (part : ℕ → ℕ)
+    (hH_sub : H ⊆ G.nodes)
+    (hH_zero : ∀ h ∈ H, part h = 0)
+    (hno_cross : ∀ u ∈ G.nodes \ H, ∀ v ∈ G.nodes \ H,
+      part u ≠ part v → G.edgeWeight u v = 0)
+    (hwins :
+      G.ceremonyCost part +
+        (H.sum fun h => (G.nodes \ H).sum fun b => G.edgeWeight h b + G.edgeWeight b h) <
+      (G.nodes \ H).sum fun u =>
+        ((G.nodes \ H).erase u).sum fun v =>
+          if part v ≠ part u then G.demand u * G.exposure v else 0) :
+    G.partitionCost part < G.partitionCost trivialPart := by
+  rw [G.partitionCost_lt_trivial_iff]
+  set B := G.nodes \ H
+  have hunion : H ∪ B = G.nodes := Finset.union_sdiff_of_subset hH_sub
+  have hdisj : Disjoint H B := disjoint_sdiff_self_right
+  -- 1. Upper-bound `cutCost` by edges touching `H` (since `H` internal edges have `part = 0`
+  --    and `B` cross-cluster edges have `edgeWeight = 0`).
+  have hcut_le : G.cutCost part ≤
+      H.sum fun h => B.sum fun b => G.edgeWeight h b + G.edgeWeight b h := by
+    have hsplit_cut : G.cutCost part =
+        H.sum (fun u => (G.nodes.erase u).sum fun v =>
+          if part v ≠ part u then G.edgeWeight u v else 0) +
+        B.sum (fun u => (G.nodes.erase u).sum fun v =>
+          if part v ≠ part u then G.edgeWeight u v else 0) := by
+      let f : ℕ → ℕ := fun u =>
+        (G.nodes.erase u).sum fun v => if part v ≠ part u then G.edgeWeight u v else 0
+      change G.nodes.sum f = H.sum f + B.sum f
+      rw [← Finset.sum_union hdisj, hunion]
+    rw [hsplit_cut]
+    have hH_part :
+        H.sum (fun u => (G.nodes.erase u).sum fun v =>
+          if part v ≠ part u then G.edgeWeight u v else 0) ≤
+        H.sum (fun h => B.sum fun b => G.edgeWeight h b) := by
+      apply Finset.sum_le_sum
+      intro h hh
+      have hsub_erase : B ⊆ G.nodes.erase h := by
+        intro b hb
+        have hb_not_H : b ∉ H := (Finset.mem_sdiff.mp hb).2
+        exact Finset.mem_erase.mpr ⟨fun heq => hb_not_H (heq ▸ hh), (Finset.mem_sdiff.mp hb).1⟩
+      have hsplit : (G.nodes.erase h).sum (fun v =>
+          if part v ≠ part h then G.edgeWeight h v else 0) =
+          B.sum (fun b => if part b ≠ part h then G.edgeWeight h b else 0) := by
+        symm
+        apply Finset.sum_subset hsub_erase
+        intro v hv hvB
+        have hvG : v ∈ G.nodes := Finset.mem_of_mem_erase hv
+        have hvH : v ∈ H := by
+          by_contra hnot
+          exact hvB (Finset.mem_sdiff.mpr ⟨hvG, hnot⟩)
+        simp [hH_zero v hvH, hH_zero h hh]
+      rw [hsplit]
+      apply Finset.sum_le_sum
+      intro b _
+      split_ifs <;> omega
+    have hB_part :
+        B.sum (fun u => (G.nodes.erase u).sum fun v =>
+          if part v ≠ part u then G.edgeWeight u v else 0) ≤
+        H.sum (fun h => B.sum fun b => G.edgeWeight b h) := by
+      rw [Finset.sum_comm]
+      apply Finset.sum_le_sum
+      intro b hb
+      have hsub_erase : H ⊆ G.nodes.erase b := by
+        intro h hh
+        have hb_not_H : b ∉ H := (Finset.mem_sdiff.mp hb).2
+        exact Finset.mem_erase.mpr ⟨fun heq => hb_not_H (heq ▸ hh), hH_sub hh⟩
+      have hsplit : (G.nodes.erase b).sum (fun v =>
+          if part v ≠ part b then G.edgeWeight b v else 0) =
+          H.sum (fun h => if part h ≠ part b then G.edgeWeight b h else 0) := by
+        symm
+        apply Finset.sum_subset hsub_erase
+        intro v hv hvH
+        have hvG : v ∈ G.nodes := Finset.mem_of_mem_erase hv
+        have hvB : v ∈ B := Finset.mem_sdiff.mpr ⟨hvG, hvH⟩
+        split_ifs with hne
+        · exact hno_cross b hb v hvB (Ne.symm hne)
+        · rfl
+      rw [hsplit]
+      apply Finset.sum_le_sum
+      intro h _
+      split_ifs <;> omega
+    have hsum_add :
+        (H.sum fun h => B.sum fun b => G.edgeWeight h b + G.edgeWeight b h) =
+        (H.sum fun h => B.sum fun b => G.edgeWeight h b) +
+        (H.sum fun h => B.sum fun b => G.edgeWeight b h) := by
+      rw [← Finset.sum_add_distrib]
+      apply Finset.sum_congr rfl
+      intro h _
+      exact Finset.sum_add_distrib
+    omega
+  -- 2. Lower-bound `coLocationSaved` by inter-branch cross-contamination within `B`.
+  have hsaved_ge :
+      (B.sum fun u => (B.erase u).sum fun v =>
+        if part v ≠ part u then G.demand u * G.exposure v else 0) ≤
+      G.coLocationSaved part := by
+    have hsplit_saved : G.coLocationSaved part =
+        H.sum (fun u => (G.nodes.erase u).sum fun v =>
+          if part v ≠ part u then G.demand u * G.exposure v else 0) +
+        B.sum (fun u => (G.nodes.erase u).sum fun v =>
+          if part v ≠ part u then G.demand u * G.exposure v else 0) := by
+      let f : ℕ → ℕ := fun u =>
+        (G.nodes.erase u).sum fun v => if part v ≠ part u then G.demand u * G.exposure v else 0
+      change G.nodes.sum f = H.sum f + B.sum f
+      rw [← Finset.sum_union hdisj, hunion]
+    rw [hsplit_saved]
+    have hB_le :
+        (B.sum fun u => (B.erase u).sum fun v =>
+          if part v ≠ part u then G.demand u * G.exposure v else 0) ≤
+        B.sum fun u => (G.nodes.erase u).sum fun v =>
+          if part v ≠ part u then G.demand u * G.exposure v else 0 := by
+      apply Finset.sum_le_sum
+      intro u _
+      apply Finset.sum_le_sum_of_subset
+      intro v hv
+      have ⟨hne, hvB⟩ := Finset.mem_erase.mp hv
+      exact Finset.mem_erase.mpr ⟨hne, (Finset.mem_sdiff.mp hvB).1⟩
+    omega
+  omega
+
+end PartitionGraph
 
 end CodeComplexity.Models

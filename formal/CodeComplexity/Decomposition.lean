@@ -379,6 +379,54 @@ theorem extrinsic_eq_own_add_sum_of_orthogonal {ι : Type*} [DecidableEq ι]
   rw [sum_liftOptionFinset reqs (fun x => S.extrinsic (projOpt x i) (liftOptionReq own sub x))] at hres
   exact hres
 
+/-! ### Spec-Resolution & Granular Sub-Requirement Retirement -/
+
+/-- Retiring any subset `retired ⊆ reqs` from a hierarchically decomposed parent
+relaxes the specification: `parent` refines `parent'` (`remaining = reqs \ retired`). -/
+theorem refines_of_retire_subset {ι : Type*} [DecidableEq ι]
+    {own : Problem} {reqs retired : Finset ι} {sub : ι → Problem} {parent parent' : Problem}
+    (hfull : S.IsHierarchicalDecomp own reqs sub parent)
+    (hrem : S.IsHierarchicalDecomp own (reqs \ retired) sub parent') :
+    S.Refines parent parent' := by
+  intro i hi
+  have ⟨hown, hsub⟩ := (hfull i).mp hi
+  exact (hrem i).mpr ⟨hown, fun r hr => hsub r (Finset.mem_sdiff.mp hr).1⟩
+
+/-- **Granular Sub-Requirement Retirement Theorem (Spec-Resolution Power):**
+When a parent requirement is orthogonally decomposed into `own` plus children `reqs`,
+retiring any subset `retired ⊆ reqs` produces a relaxed spec `parent'` whose exact
+intrinsic complexity drop equals `∑ r ∈ retired, I(sub r)`.
+Consequently, any implementation `i` that was 100% optimal (`E = 0`) for `parent`
+immediately flips `∑ r ∈ retired, I(sub r)` from intrinsic into detectable extrinsic
+complexity `E(i, parent')` without modifying a single line of code!
+
+Under an undecomposed monolithic requirement `parent`, retiring `retired ⊂ reqs` while
+retaining `own` and `reqs \ retired` cannot even be expressed—hiding this `E_excess`. -/
+theorem optimal_retire_subset_extrinsic {ι : Type*} [DecidableEq ι]
+    {own : Problem} {reqs retired : Finset ι} {sub : ι → Problem} {parent parent' : Problem}
+    (hsub_ret : retired ⊆ reqs)
+    (hfull : S.IsHierarchicalDecomp own reqs sub parent)
+    (hrem : S.IsHierarchicalDecomp own (reqs \ retired) sub parent')
+    (hI_full : S.intrinsic parent = S.intrinsic own + reqs.sum fun r => S.intrinsic (sub r))
+    (hI_rem : S.intrinsic parent' =
+      S.intrinsic own + (reqs \ retired).sum fun r => S.intrinsic (sub r))
+    {i : Impl} (hopt : S.IsOptimal i parent) :
+    S.Satisfies i parent' ∧
+    S.extrinsic i parent' = retired.sum fun r => S.intrinsic (sub r) := by
+  have href : S.Refines parent parent' := S.refines_of_retire_subset hfull hrem
+  have hret := S.optimal_becomes_extrinsic_on_retirement href hopt
+  refine ⟨hret.1, ?_⟩
+  rw [hret.2, hI_full, hI_rem]
+  have hsplit : reqs.sum (fun r => S.intrinsic (sub r)) =
+      (reqs \ retired).sum (fun r => S.intrinsic (sub r)) +
+      retired.sum (fun r => S.intrinsic (sub r)) := by
+    rw [← Finset.sum_sdiff hsub_ret, add_comm]
+  rw [hsplit, ← add_assoc]
+  have hfin : S.intrinsic own + (reqs \ retired).sum (fun r => S.intrinsic (sub r)) ≠ ⊤ := by
+    rw [← hI_rem]
+    exact S.intrinsic_ne_top_of_satisfiable ⟨i, hret.1⟩
+  exact ENNReal.add_sub_cancel_left hfin
+
 /-! ### Cross-Layer Delegation (Zero Local Budget for Externally-Delegated Requirements) -/
 
 /-- A two-layer system coupling a local application implementation (`ImplLocal`) with an
