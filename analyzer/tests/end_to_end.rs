@@ -565,9 +565,38 @@ def main(x):
 
 #[test]
 fn mcp_server_handles_initialize_list_and_analyze() {
+    use code_complexity_analyzer::config::save_map;
+
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("main.py"), "def main():\n    return 1\n").unwrap();
-    save_spec(dir.path(), &ComplexitySpec::default()).unwrap();
+    save_spec(
+        dir.path(),
+        &ComplexitySpec {
+            requirements: vec![Requirement {
+                id: "app.main".to_string(),
+                summary: "Run application entrypoint".to_string(),
+                protects: vec![],
+                volatility: None,
+                flag: None,
+                verify: None,
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    save_map(
+        dir.path(),
+        &ComplexityMap {
+            entry_points: vec!["main.py".to_string()],
+            extra_entry_points: vec![],
+            mappings: vec![TraceMapping {
+                target: "main.py::main".to_string(),
+                satisfies: vec!["app.main".to_string()],
+            }],
+            delegated: vec![],
+        },
+    )
+    .unwrap();
     save_policy(dir.path(), &ComplexityPolicy::default()).unwrap();
 
     let init = mcp::handle_request(json!(1), "initialize", &json!({}));
@@ -576,7 +605,7 @@ fn mcp_server_handles_initialize_list_and_analyze() {
 
     let list = mcp::handle_request(json!(2), "tools/list", &json!({}));
     let tools = list.result.unwrap()["tools"].as_array().unwrap().len();
-    assert_eq!(tools, 7);
+    assert_eq!(tools, 9);
 
     let call = mcp::handle_request(
         json!(3),
@@ -592,6 +621,60 @@ fn mcp_server_handles_initialize_list_and_analyze() {
         .unwrap()
         .to_string();
     assert!(text.contains("\"passes_policy\": true"));
+
+    let q_target = mcp::handle_request(
+        json!(4),
+        "tools/call",
+        &json!({
+            "name": "query_graph",
+            "arguments": {
+                "path": dir.path().display().to_string(),
+                "target": "main"
+            }
+        }),
+    );
+    assert!(q_target.error.is_none());
+    let q_text = q_target.result.unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(q_text.contains("\"app.main\""));
+
+    let q_req = mcp::handle_request(
+        json!(5),
+        "tools/call",
+        &json!({
+            "name": "query_graph",
+            "arguments": {
+                "path": dir.path().display().to_string(),
+                "req": "app.main"
+            }
+        }),
+    );
+    assert!(q_req.error.is_none());
+    let rq_text = q_req.result.unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(rq_text.contains("\"main.py::main\""));
+
+    let tr = mcp::handle_request(
+        json!(6),
+        "tools/call",
+        &json!({
+            "name": "trace_target",
+            "arguments": {
+                "path": dir.path().display().to_string(),
+                "target": "main.py::main"
+            }
+        }),
+    );
+    assert!(tr.error.is_none());
+    let tr_text = tr.result.unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(tr_text.contains("\"app.main\""));
 }
 
 #[test]

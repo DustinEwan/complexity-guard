@@ -1,3 +1,4 @@
+use crate::cache;
 use crate::config::{AcceptedWaiver, load_map, load_policy, load_spec, resolve_spec, save_policy};
 use crate::engine;
 use crate::extract::extract_repo;
@@ -217,6 +218,39 @@ fn tool_definitions() -> Value {
                     "verifier_bin": { "type": "string", "description": "Optional path to cx-verify binary" }
                 }
             }
+        },
+        {
+            "name": "query_graph",
+            "description": "Query the cached symbol/requirement graph. Provide 'target' (code -> requirements), 'req' (requirement -> code footprint), or both (intersection). Exact-first with Levenshtein distance-ranked fuzzy fallback.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Repository path (defaults to '.')" },
+                    "target": { "type": "string", "description": "Symbol pattern (function, class, method, or file::symbol)" },
+                    "req": { "type": "string", "description": "Requirement ID or pattern to query or intersect with" },
+                    "limit": { "type": "integer", "description": "Max top-level matches to return (default 20)" },
+                    "top": { "type": "integer", "description": "Max caller paths / targets / symbols per match (default 5)" },
+                    "all": { "type": "boolean", "description": "Disable truncation and return all matches and paths" },
+                    "fuzzy": { "type": "boolean", "description": "Include fuzzy matches even when exact matches exist" },
+                    "no_cache": { "type": "boolean", "description": "Bypass .complexity/cache.cx" }
+                }
+            }
+        },
+        {
+            "name": "trace_target",
+            "description": "Trace a specific module ('src/util.ts') or symbol ('src/totp.ts::verifyTotp') upward through callers to all active requirements in spec.yaml plus any unattributed callers.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target"],
+                "properties": {
+                    "path": { "type": "string", "description": "Repository path (defaults to '.')" },
+                    "target": { "type": "string", "description": "Relative module path or file::symbol" },
+                    "req": { "type": "string", "description": "Optional requirement ID substring filter" },
+                    "top": { "type": "integer", "description": "Max caller paths per requirement (default 5)" },
+                    "all": { "type": "boolean", "description": "Return all caller paths without truncation" },
+                    "no_cache": { "type": "boolean", "description": "Bypass .complexity/cache.cx" }
+                }
+            }
         }
     ])
 }
@@ -231,9 +265,9 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let spec = resolve_spec(repo_root, &raw_spec)?;
             let map = load_map(repo_root)?;
             let policy = load_policy(repo_root)?;
-            let ir = extract_repo(repo_root, &spec, &map)?;
-            let report = engine::analyze(&ir, &spec, &map, &policy);
-            Ok(serde_json::to_value(report)?)
+            let use_cache = !args.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
+            let cached = cache::run_cached_analysis(repo_root, &spec, &map, &policy, use_cache)?;
+            Ok(serde_json::to_value(cached.report)?)
         }
         "explain_boundary" => {
             let node_id = args
@@ -334,6 +368,89 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let report = lean_verify::verify_ir_with_lean(&ir, &bin)?;
             Ok(serde_json::to_value(report)?)
         }
+        "query_graph" => mcp_query_graph(repo_root, args),
+        "trace_target" => mcp_trace_target(repo_root, args),
         other => anyhow::bail!("unknown tool: {other}"),
     }
+}
+
+fn mcp_query_graph(repo_root: &Path, args: &Value) -> Result<Value> {
+    let target = args.get("target").and_then(Value::as_str);
+    let req = args.get("req").and_then(Value::as_str);
+    if target.is_none() && req.is_none() {
+        anyhow::bail!("query_graph requires at least one of 'target' or 'req'");
+    }
+    let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let limit = if all {
+        usize::MAX
+    } else {
+        args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize
+    };
+    let top = if all {
+        usize::MAX
+    } else {
+        args.get("top").and_then(Value::as_u64).unwrap_or(5) as usize
+    };
+    let fuzzy = args.get("fuzzy").and_then(Value::as_bool).unwrap_or(false);
+    let use_cache = !args.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
+
+    let spec = resolve_spec(repo_root, &load_spec(repo_root)?)?;
+    let map = load_map(repo_root)?;
+    let policy = load_policy(repo_root)?;
+    let cached = cache::run_cached_analysis(repo_root, &spec, &map, &policy, use_cache)?;
+
+    if let Some(target_pat) = target {
+        let mut report =
+            engine::query_symbols(&cached.ir, &spec, &map, target_pat, req, limit, fuzzy);
+        for m in &mut report.matches {
+            m.callees.truncate(top);
+            m.unattributed_callers.truncate(top);
+            for r in &mut m.requirements {
+                r.via_paths.truncate(top);
+            }
+        }
+        return Ok(serde_json::to_value(report)?);
+    }
+
+    let mut report =
+        engine::query_requirements(&cached.ir, &spec, &map, req.unwrap_or(""), limit, fuzzy);
+    for m in &mut report.matches {
+        m.direct_targets.truncate(top);
+        m.transitive_modules.truncate(top);
+        m.symbols.truncate(top);
+    }
+    Ok(serde_json::to_value(report)?)
+}
+
+fn mcp_trace_target(repo_root: &Path, args: &Value) -> Result<Value> {
+    let target = args
+        .get("target")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("missing required argument: target"))?;
+    let req_filter = args.get("req").and_then(Value::as_str);
+    let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let top = if all {
+        usize::MAX
+    } else {
+        args.get("top").and_then(Value::as_u64).unwrap_or(5) as usize
+    };
+    let use_cache = !args.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
+
+    let spec = resolve_spec(repo_root, &load_spec(repo_root)?)?;
+    let map = load_map(repo_root)?;
+    let policy = load_policy(repo_root)?;
+    let cached = cache::run_cached_analysis(repo_root, &spec, &map, &policy, use_cache)?;
+
+    let mut report = engine::trace_target(&cached.ir, &spec, &map, target);
+    if let Some(rf) = req_filter {
+        let rf_lower = rf.to_ascii_lowercase();
+        report
+            .requirements
+            .retain(|r| r.requirement_id.to_ascii_lowercase().contains(&rf_lower));
+    }
+    report.unattributed_callers.truncate(top);
+    for r in &mut report.requirements {
+        r.via_paths.truncate(top);
+    }
+    Ok(serde_json::to_value(report)?)
 }
