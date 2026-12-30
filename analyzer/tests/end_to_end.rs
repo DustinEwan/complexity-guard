@@ -349,3 +349,50 @@ fn mcp_server_handles_initialize_list_and_analyze() {
         .to_string();
     assert!(text.contains("\"passes_policy\": true"));
 }
+
+#[test]
+fn cyclic_leaky_ports_do_not_blow_up_volatility() {
+    use code_complexity_analyzer::ir::{BoundaryMode, ComplexityIr, Confidence, IrNode, Language, NodeRole};
+    let ir = ComplexityIr {
+        schema_version: "1.0.0".to_string(),
+        root: "/tmp/cycle".to_string(),
+        boundary_mode: BoundaryMode::ClosedWorld,
+        confidence: Confidence::ModuleGraph,
+        roots: vec!["a.ts".to_string()],
+        ops_cost: 0,
+        nodes: vec![
+            IrNode {
+                id: "a.ts".to_string(),
+                path: "a.ts".to_string(),
+                language: Language::Typescript,
+                role: NodeRole::Port,
+                impl_cost: 2,
+                surface: 3,
+                volatility: 10,
+                leaky: true,
+                deps: vec!["b.ts".to_string()],
+                protected_aspects: vec![],
+                flag_refs: vec![],
+            },
+            IrNode {
+                id: "b.ts".to_string(),
+                path: "b.ts".to_string(),
+                language: Language::Typescript,
+                role: NodeRole::Port,
+                impl_cost: 2,
+                surface: 3,
+                volatility: 7,
+                leaky: true,
+                deps: vec!["a.ts".to_string()],
+                protected_aspects: vec![],
+                flag_refs: vec![],
+            },
+        ],
+    };
+
+    let vol = engine::propagated_volatility(&ir);
+    // Each node in the 2-cycle is counted exactly once: 10 + 7 = 17 (no exponential blowup).
+    assert_eq!(vol.get("a.ts"), Some(&17));
+    assert_eq!(vol.get("b.ts"), Some(&17));
+}
+

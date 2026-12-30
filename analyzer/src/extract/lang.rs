@@ -66,8 +66,8 @@ pub fn parse_module(path: &str, source: &str) -> Result<Option<ExtractedModule>>
     walk_node(tree.root_node(), source.as_bytes(), lang, &mut stats);
 
     // Classify architectural role: a module with port/interface declarations and no
-    // substantial concrete function bodies is a `Port` (pure boundary/interface/wrapper).
-    let role = if stats.port_decls > 0 && stats.concrete_bodies == 0 {
+    // concrete function bodies or control-flow branching is a `Port` (pure boundary/interface).
+    let role = if stats.port_decls > 0 && stats.concrete_bodies == 0 && stats.branch_points == 0 {
         NodeRole::Port
     } else if stats.forwarding_wrappers > 0
         && stats.forwarding_wrappers >= stats.concrete_bodies
@@ -203,8 +203,12 @@ fn visit_ts(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
             }
         }
         "function_declaration" | "method_definition" => {
+            let name = node
+                .child_by_field_name("name")
+                .map(|n| node_text(n, src))
+                .unwrap_or("");
             let text = node_text(node, src);
-            if is_tiny_forwarder(text) {
+            if name != "constructor" && is_tiny_forwarder(text) {
                 stats.forwarding_wrappers += 1;
             } else {
                 stats.concrete_bodies += 1;
@@ -213,8 +217,15 @@ fn visit_ts(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
                 stats.exported_surface += params.named_child_count() as u64;
             }
         }
-        "class_declaration" => {
+        "arrow_function" | "function_expression" => {
             stats.concrete_bodies += 1;
+            if let Some(params) = node.child_by_field_name("parameters") {
+                stats.exported_surface += params.named_child_count() as u64;
+            }
+        }
+        "class_declaration" => {
+            // Concrete classes (e.g. Error subclasses, domain entities) are not pure ports.
+            stats.concrete_bodies += 2;
         }
         "call_expression" => {
             detect_flag_call(node, src, stats);
@@ -342,7 +353,7 @@ fn visit_python(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
             let text = node_text(node, src);
             if text.contains("raise NotImplementedError") || text.trim_end().ends_with("...") {
                 stats.port_decls += 1;
-            } else if is_tiny_forwarder(text) {
+            } else if !name.starts_with("__") && is_tiny_forwarder(text) {
                 stats.forwarding_wrappers += 1;
             } else {
                 stats.concrete_bodies += 1;

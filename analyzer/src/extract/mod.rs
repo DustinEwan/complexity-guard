@@ -193,6 +193,7 @@ fn infer_roots(
                     | "__main__.py"
                     | "app.py"
             )
+            || is_top_level_python_pkg_init(id)
         {
             roots.insert(id.clone());
         }
@@ -217,19 +218,42 @@ fn infer_roots(
     roots.into_iter().collect()
 }
 
+fn is_top_level_python_pkg_init(rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    match parts.as_slice() {
+        [_, "__init__.py"] => true,
+        ["src", _, "__init__.py"] => true,
+        _ => false,
+    }
+}
+
 fn is_test_file(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     let file = Path::new(&lower)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    lower.starts_with("tests/")
-        || lower.contains("/tests/")
+    let excluded_prefix = [
+        "test/",
+        "tests/",
+        "test-d/",
+        "examples/",
+        "example/",
+        "docs/",
+        "doc/",
+        "benches/",
+        "bench/",
+        "fixtures/",
+    ];
+    excluded_prefix
+        .iter()
+        .any(|p| lower.starts_with(p) || lower.contains(&format!("/{p}")))
         || lower.contains("/__tests__/")
         || file.ends_with(".test.ts")
         || file.ends_with(".test.tsx")
         || file.ends_with(".spec.ts")
         || file.ends_with(".spec.tsx")
+        || file.ends_with(".d.ts")
         || file.starts_with("test_")
         || file.ends_with("_test.py")
 }
@@ -265,7 +289,14 @@ fn resolve_imports(
         match lang {
             Language::Typescript => {
                 if raw.starts_with('.') {
-                    let base = clean_join(parent, raw);
+                    // Handle TypeScript ESM imports that use `.js`/`.jsx`/`.mjs`/`.cjs` extensions.
+                    let stripped = raw
+                        .strip_suffix(".js")
+                        .or_else(|| raw.strip_suffix(".jsx"))
+                        .or_else(|| raw.strip_suffix(".mjs"))
+                        .or_else(|| raw.strip_suffix(".cjs"))
+                        .unwrap_or(raw);
+                    let base = clean_join(parent, stripped);
                     for candidate in [
                         format!("{base}.ts"),
                         format!("{base}.tsx"),
@@ -396,6 +427,8 @@ fn resolve_python_import(
     for candidate in [
         clean_join(base_dir, &format!("{rel_path}.py")),
         clean_join(base_dir, &format!("{rel_path}/__init__.py")),
+        clean_join(Path::new("src"), &format!("{rel_path}.py")),
+        clean_join(Path::new("src"), &format!("{rel_path}/__init__.py")),
         clean_join(parent, &format!("{rel_path}.py")),
     ] {
         if all_ids.contains(&candidate) && candidate != from_id {

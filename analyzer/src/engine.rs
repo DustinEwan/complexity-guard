@@ -30,44 +30,41 @@ pub fn reachable_nodes(ir: &ComplexityIr) -> HashSet<String> {
     visited
 }
 
-/// Bounded transitive volatility propagation (`Models/Architecture.lean`: `propagatedVolatility`).
+/// Cycle-safe transitive volatility propagation (`Models/Architecture.lean`: `propagatedVolatility`).
 /// * Encapsulating node (`leaky == false`): firewall caps effective volatility at `node.volatility`.
-/// * Leaky node (`leaky == true`): propagates downstream effective volatility upward.
+/// * Leaky node (`leaky == true`): traverses through leaky dependencies via BFS and sums each
+///   distinct reachable node's volatility once (preventing exponential blowup on import cycles).
 pub fn propagated_volatility(ir: &ComplexityIr) -> HashMap<String, u64> {
-    let active: HashSet<&str> = ir.nodes.iter().map(|n| n.id.as_str()).collect();
-    let mut cur: HashMap<String, u64> = ir
-        .nodes
-        .iter()
-        .map(|n| (n.id.clone(), n.volatility))
-        .collect();
+    let node_map: HashMap<&str, &IrNode> =
+        ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut result = HashMap::with_capacity(ir.nodes.len());
 
-    let steps = ir.nodes.len();
-    for _ in 0..steps {
-        let mut next = HashMap::with_capacity(cur.len());
-        let mut changed = false;
-        for n in &ir.nodes {
-            let val = if n.leaky {
-                let dep_sum: u64 = n
-                    .deps
-                    .iter()
-                    .filter(|d| active.contains(d.as_str()))
-                    .map(|d| cur.get(d).copied().unwrap_or(0))
-                    .fold(0u64, |acc, x| acc.saturating_add(x));
-                n.volatility.saturating_add(dep_sum).min(1000)
-            } else {
-                n.volatility
-            };
-            if cur.get(&n.id).copied() != Some(val) {
-                changed = true;
+    for start in &ir.nodes {
+        if !start.leaky {
+            result.insert(start.id.clone(), start.volatility);
+            continue;
+        }
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut queue: VecDeque<&IrNode> = VecDeque::new();
+        visited.insert(start.id.as_str());
+        queue.push_back(start);
+
+        let mut total: u64 = 0;
+        while let Some(cur) = queue.pop_front() {
+            total = total.saturating_add(cur.volatility);
+            if cur.leaky {
+                for dep in &cur.deps {
+                    if let Some(&dep_node) = node_map.get(dep.as_str()) {
+                        if visited.insert(dep_node.id.as_str()) {
+                            queue.push_back(dep_node);
+                        }
+                    }
+                }
             }
-            next.insert(n.id.clone(), val);
         }
-        cur = next;
-        if !changed {
-            break;
-        }
+        result.insert(start.id.clone(), total);
     }
-    cur
+    result
 }
 
 /// Architectural complexity cost (`ArchGraph.archCost` with propagated volatility):
@@ -130,12 +127,19 @@ pub fn multi_axis_cost(ir: &ComplexityIr) -> MultiAxisCost {
 }
 
 /// Check `ArchGraph.IsInlineablePort`: active pure `Port`, non-root, non-self-looping,
-/// and carrying no non-functional protection aspects.
+/// carrying no non-functional protection aspects, and delegating to at least one active
+/// downstream dependency (`M >= 1` — leaf type/constant modules are not forwarding wrappers).
 pub fn is_inlineable_port(ir: &ComplexityIr, port_id: &str) -> bool {
     let Some(node) = ir.nodes.iter().find(|n| n.id == port_id) else {
         return false;
     };
+    let active: HashSet<&str> = ir.nodes.iter().map(|n| n.id.as_str()).collect();
+    let has_active_target = node
+        .deps
+        .iter()
+        .any(|d| d != port_id && active.contains(d.as_str()));
     node.role == NodeRole::Port
+        && has_active_target
         && node.protected_aspects.is_empty()
         && !ir.roots.iter().any(|r| r == port_id)
         && !node.deps.iter().any(|d| d == port_id)
