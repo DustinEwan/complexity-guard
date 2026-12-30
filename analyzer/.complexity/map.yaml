@@ -2,23 +2,58 @@ entry_points:
   - src/lib.rs
   - src/main.rs
 mappings:
+  # Core IR & library crate root
   - target: src/lib.rs
-    satisfies: [cx.extract-ir, cx.certified-engine, cx.spec-policy-config, cx.cli-mcp-surface]
+    satisfies: [cx.cli-mcp-surface.cli]
   - target: src/ir.rs
-    satisfies: [cx.extract-ir, cx.certified-engine]
+    satisfies: [cx.extract-ir.core, cx.certified-engine.graph]
+
+  # Config & packs
   - target: src/config.rs
     satisfies: [cx.spec-policy-config]
+
+  # Vertically sliced IR extractors
   - target: src/extract/mod.rs
-    satisfies: [cx.extract-ir]
-  - target: src/extract/lang/mod.rs
-    satisfies: [cx.extract-ir]
+    satisfies: [cx.extract-ir.core]
+  - target: src/extract/metrics.rs
+    satisfies: [cx.extract-ir.core]
+  - target: src/extract/typescript/mod.rs
+    satisfies: [cx.extract-ir.typescript]
+  - target: src/extract/typescript/project.rs
+    satisfies: [cx.extract-ir.typescript]
+  - target: src/extract/typescript/jsonc.rs
+    satisfies: [cx.extract-ir.typescript]
+  - target: src/extract/rust/mod.rs
+    satisfies: [cx.extract-ir.rust]
+  - target: src/extract/rust/resolve.rs
+    satisfies: [cx.extract-ir.rust]
+  - target: src/extract/python.rs
+    satisfies: [cx.extract-ir.python]
   - target: src/extract/git.rs
-    satisfies: [cx.extract-ir]
+    satisfies: [cx.extract-ir.git]
+
+  # Decomposed certified engine
   - target: src/engine/mod.rs
-    satisfies: [cx.certified-engine]
+    satisfies: [cx.certified-engine.graph]
+  - target: src/engine/graph.rs
+    satisfies: [cx.certified-engine.graph]
+  - target: src/engine/detect.rs
+    satisfies: [cx.certified-engine.detect]
+  - target: src/engine/traceability.rs
+    satisfies: [cx.certified-engine.traceability]
+  - target: src/engine/cohesion.rs
+    satisfies: [cx.certified-engine.cohesion]
+  - target: src/engine/trace.rs
+    satisfies: [cx.certified-engine.query-trace]
+  - target: src/engine/query.rs
+    satisfies: [cx.certified-engine.query-trace]
   - target: src/lean_verify.rs
-    satisfies: [cx.certified-engine]
-  - target: src/mcp.rs
-    satisfies: [cx.cli-mcp-surface]
+    satisfies: [cx.certified-engine.lean-verify]
+
+  # CLI, MCP, and Cache
   - target: src/main.rs
-    satisfies: [cx.cli-mcp-surface]
+    satisfies: [cx.cli-mcp-surface.cli]
+  - target: src/mcp.rs
+    satisfies: [cx.cli-mcp-surface.mcp]
+  - target: src/cache.rs
+    satisfies: [cx.cli-mcp-surface.cache]

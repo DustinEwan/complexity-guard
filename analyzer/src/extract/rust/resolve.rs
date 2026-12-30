@@ -1,9 +1,8 @@
-use crate::extract::lang::ExtractedModule;
-use crate::extract::ts_project::TsProject;
+use crate::extract::metrics::{ExtractedModule, clean_join};
 use crate::ir::Language;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 pub(crate) fn detect_rust_crate_name(repo_root: &Path) -> Option<String> {
     let cargo_toml = fs::read_to_string(repo_root.join("Cargo.toml")).ok()?;
@@ -20,54 +19,6 @@ pub(crate) fn detect_rust_crate_name(repo_root: &Path) -> Option<String> {
         }
     }
     None
-}
-
-fn try_insert_ts_base(
-    from_id: &str,
-    base: &str,
-    all_ids: &BTreeSet<String>,
-    resolved: &mut BTreeSet<String>,
-) -> bool {
-    let stripped = base
-        .strip_suffix(".js")
-        .or_else(|| base.strip_suffix(".jsx"))
-        .or_else(|| base.strip_suffix(".mjs"))
-        .or_else(|| base.strip_suffix(".cjs"))
-        .unwrap_or(base);
-    for candidate in [
-        format!("{stripped}.ts"),
-        format!("{stripped}.tsx"),
-        format!("{stripped}/index.ts"),
-        format!("{stripped}/index.tsx"),
-        stripped.to_string(),
-    ] {
-        if all_ids.contains(&candidate) && candidate != from_id {
-            resolved.insert(candidate);
-            return true;
-        }
-    }
-    false
-}
-
-fn resolve_ts_import(
-    from_id: &str,
-    parent: &Path,
-    raw: &str,
-    all_ids: &BTreeSet<String>,
-    ts_project: &TsProject,
-    resolved: &mut BTreeSet<String>,
-) {
-    if raw.starts_with('.') {
-        let base = clean_join(parent, raw);
-        try_insert_ts_base(from_id, &base, all_ids, resolved);
-        return;
-    }
-    for base in ts_project.resolve_non_relative_bases(raw) {
-        let normalized = clean_join(Path::new(""), &base);
-        if try_insert_ts_base(from_id, &normalized, all_ids, resolved) {
-            return;
-        }
-    }
 }
 
 fn rust_child_module_prefix(id: &str) -> Option<String> {
@@ -109,6 +60,21 @@ pub(crate) fn collect_rust_descendant_refs(
         .collect()
 }
 
+pub(crate) fn resolve_rust_import(
+    from_id: &str,
+    parent: &Path,
+    raw: &str,
+    all_ids: &BTreeSet<String>,
+    rust_crate_name: Option<&str>,
+    resolved: &mut BTreeSet<String>,
+) {
+    if let Some(mod_name) = raw.strip_prefix("mod::") {
+        resolve_rust_mod_decl(from_id, parent, mod_name, all_ids, resolved);
+    } else {
+        resolve_rust_use(from_id, parent, raw, all_ids, rust_crate_name, resolved);
+    }
+}
+
 fn resolve_rust_mod_decl(
     from_id: &str,
     parent: &Path,
@@ -120,7 +86,6 @@ fn resolve_rust_mod_decl(
         clean_join(parent, &format!("{mod_name}.rs")),
         clean_join(parent, &format!("{mod_name}/mod.rs")),
     ];
-    // Rust 2018+ module layout: `src/auth.rs` declaring `mod two_factor;` resolves in `src/auth/`.
     if let Some(stem) = from_id.strip_suffix(".rs") {
         let file_name = Path::new(from_id)
             .file_name()
@@ -139,36 +104,19 @@ fn resolve_rust_mod_decl(
     }
 }
 
-pub(crate) fn resolve_imports(
+fn resolve_rust_use(
     from_id: &str,
-    lang: Language,
-    raw_imports: &[String],
+    parent: &Path,
+    raw: &str,
     all_ids: &BTreeSet<String>,
     rust_crate_name: Option<&str>,
-    ts_project: &TsProject,
-) -> Vec<String> {
-    let mut resolved = BTreeSet::new();
-    let parent = Path::new(from_id).parent().unwrap_or_else(|| Path::new(""));
-
-    for raw in raw_imports {
-        match lang {
-            Language::Typescript => {
-                resolve_ts_import(from_id, parent, raw, all_ids, ts_project, &mut resolved)
-            }
-            Language::Rust => {
-                if let Some(mod_name) = raw.strip_prefix("mod::") {
-                    resolve_rust_mod_decl(from_id, parent, mod_name, all_ids, &mut resolved);
-                } else {
-                    resolve_rust_use(from_id, parent, raw, all_ids, rust_crate_name, &mut resolved);
-                }
-            }
-            Language::Python => {
-                resolve_python_import(from_id, parent, raw, all_ids, &mut resolved);
-            }
-        }
+    resolved: &mut BTreeSet<String>,
+) {
+    let mut expanded = Vec::new();
+    expand_rust_use_tree("", raw, &mut expanded);
+    for path_str in expanded {
+        resolve_single_rust_use_path(from_id, parent, &path_str, all_ids, rust_crate_name, resolved);
     }
-
-    resolved.into_iter().collect()
 }
 
 fn expand_rust_use_tree(prefix: &str, expr: &str, out: &mut Vec<String>) {
@@ -271,21 +219,6 @@ fn resolve_single_rust_use_path(
     }
 }
 
-fn resolve_rust_use(
-    from_id: &str,
-    parent: &Path,
-    raw: &str,
-    all_ids: &BTreeSet<String>,
-    rust_crate_name: Option<&str>,
-    resolved: &mut BTreeSet<String>,
-) {
-    let mut expanded = Vec::new();
-    expand_rust_use_tree("", raw, &mut expanded);
-    for path_str in expanded {
-        resolve_single_rust_use_path(from_id, parent, &path_str, all_ids, rust_crate_name, resolved);
-    }
-}
-
 fn find_rust_src_root(from_id: &str) -> PathBuf {
     if let Some(idx) = from_id.find("/src/") {
         PathBuf::from(&from_id[..idx + 4])
@@ -294,71 +227,4 @@ fn find_rust_src_root(from_id: &str) -> PathBuf {
     } else {
         PathBuf::new()
     }
-}
-
-fn resolve_python_import(
-    from_id: &str,
-    parent: &Path,
-    raw: &str,
-    all_ids: &BTreeSet<String>,
-    resolved: &mut BTreeSet<String>,
-) {
-    // Handle `from foo.bar import baz` and `import foo.bar`.
-    let module_part = if let Some(rest) = raw.strip_prefix("from ") {
-        rest.split(" import ").next().unwrap_or("").trim()
-    } else if let Some(rest) = raw.strip_prefix("import ") {
-        rest.split(',').next().unwrap_or("").split(" as ").next().unwrap_or("").trim()
-    } else {
-        return;
-    };
-
-    if module_part.is_empty() {
-        return;
-    }
-
-    let (base_dir, trimmed) = if let Some(rel) = module_part.strip_prefix("..") {
-        (parent.parent().unwrap_or_else(|| Path::new("")), rel)
-    } else if let Some(rel) = module_part.strip_prefix('.') {
-        (parent, rel)
-    } else {
-        (Path::new(""), module_part)
-    };
-
-    let rel_path = trimmed.replace('.', "/");
-    if rel_path.is_empty() {
-        return;
-    }
-
-    for candidate in [
-        clean_join(base_dir, &format!("{rel_path}.py")),
-        clean_join(base_dir, &format!("{rel_path}/__init__.py")),
-        clean_join(Path::new("src"), &format!("{rel_path}.py")),
-        clean_join(Path::new("src"), &format!("{rel_path}/__init__.py")),
-        clean_join(parent, &format!("{rel_path}.py")),
-    ] {
-        if all_ids.contains(&candidate) && candidate != from_id {
-            resolved.insert(candidate);
-            return;
-        }
-    }
-}
-
-fn clean_join(base: &Path, rel: &str) -> String {
-    let joined = if base.as_os_str().is_empty() {
-        PathBuf::from(rel)
-    } else {
-        base.join(rel)
-    };
-    let mut parts: Vec<String> = Vec::new();
-    for comp in joined.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                parts.pop();
-            }
-            Component::Normal(os) => parts.push(os.to_string_lossy().into_owned()),
-            Component::RootDir | Component::Prefix(_) => {}
-        }
-    }
-    parts.join("/")
 }

@@ -6,3 +6,4 @@ public import Examples.LibraryCatalog
 public import Examples.RedundantStates
 public import Examples.HexagonalPort
 public import Examples.FeatureFlagLifecycle
+public import Examples.ResponsibilityCohesion

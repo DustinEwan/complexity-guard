@@ -1,10 +1,10 @@
 use crate::config::{ComplexityMap, ResolvedSpec};
 use crate::engine::trace::{short_ident, trace_target};
 use crate::ir::{
-    ComplexityIr, IrNode, QueryReport, RequirementQueryMatch, RequirementQueryReport,
-    RequirementSymbolSummary, SymbolQueryMatch,
+    ChildRequirementRollup, ComplexityIr, IrNode, QueryReport, RequirementQueryMatch,
+    RequirementQueryReport, RequirementSymbolSummary, SymbolQueryMatch,
 };
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 pub fn query_symbols(
     ir: &ComplexityIr,
@@ -102,14 +102,42 @@ pub fn query_requirements(
         };
     }
 
-    let ids = matching_requirement_ids(spec, q_trimmed, include_fuzzy);
-    let total_matches = ids.len();
     let node_map: HashMap<&str, &IrNode> = ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let delegated_map: HashMap<&str, &str> = map
         .delegated
         .iter()
         .map(|d| (d.requirement.as_str(), d.layer.as_str()))
         .collect();
+    let direct_req_files = collect_direct_req_files(spec, map);
+
+    // Check if `q_trimmed` is a hierarchical parent prefix (e.g. `cx` or `cx.extract-ir`)
+    // that has descendant leaf requirements `"{prefix}.*"`.
+    let prefix_dot = format!("{q_trimmed}.");
+    let descendants: Vec<String> = spec
+        .requirements
+        .keys()
+        .filter(|id| id.starts_with(&prefix_dot))
+        .cloned()
+        .collect();
+    if !descendants.is_empty() {
+        let rollup = build_parent_requirement_rollup(
+            q_trimmed,
+            &descendants,
+            spec,
+            map,
+            &node_map,
+            &delegated_map,
+            &direct_req_files,
+        );
+        return RequirementQueryReport {
+            query: req_query.to_string(),
+            total_matches: 1,
+            matches: vec![rollup],
+        };
+    }
+
+    let ids = matching_requirement_ids(spec, q_trimmed, include_fuzzy);
+    let total_matches = ids.len();
 
     let matches = ids
         .into_iter()
@@ -121,6 +149,7 @@ pub fn query_requirements(
                 map,
                 &node_map,
                 &delegated_map,
+                &direct_req_files,
             )
         })
         .collect();
@@ -130,6 +159,167 @@ pub fn query_requirements(
         total_matches,
         matches,
     }
+}
+
+fn collect_direct_req_files<'a>(
+    spec: &'a ResolvedSpec,
+    map: &'a ComplexityMap,
+) -> HashMap<&'a str, BTreeSet<&'a str>> {
+    let delegated = map.delegated_ids();
+    let mut by_file: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    for m in &map.mappings {
+        if m.target.contains('*') {
+            continue;
+        }
+        let file_id = m.target.split_once("::").map_or(m.target.as_str(), |(f, _)| f);
+        for r in &m.satisfies {
+            if spec.requirements.contains_key(r) && !delegated.contains(r.as_str()) {
+                by_file.entry(file_id).or_default().insert(r.as_str());
+            }
+        }
+    }
+    by_file
+}
+
+fn build_parent_requirement_rollup(
+    prefix: &str,
+    descendants: &[String],
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+    node_map: &HashMap<&str, &IrNode>,
+    delegated_map: &HashMap<&str, &str>,
+    direct_req_files: &HashMap<&str, BTreeSet<&str>>,
+) -> RequirementQueryMatch {
+    let prefix_dot = format!("{prefix}.");
+    // Group descendant leaves by their immediate child prefix under `prefix`.
+    let mut child_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for d in descendants {
+        let rest = d.strip_prefix(&prefix_dot).unwrap_or(d);
+        let seg = rest.split('.').next().unwrap_or(rest);
+        let child_id = format!("{prefix}.{seg}");
+        let is_leaf = !spec
+            .requirements
+            .keys()
+            .any(|o| o.starts_with(&format!("{d}.")));
+        if is_leaf {
+            child_groups.entry(child_id).or_default().push(d.clone());
+        }
+    }
+
+    let mut children: Vec<ChildRequirementRollup> = Vec::new();
+    let mut direct_set: BTreeSet<String> = BTreeSet::new();
+    let mut mod_set: BTreeSet<String> = BTreeSet::new();
+    let mut all_syms: BTreeMap<String, RequirementSymbolSummary> = BTreeMap::new();
+    let mut self_syms: BTreeMap<String, RequirementSymbolSummary> = BTreeMap::new();
+
+    for (child_id, leaf_ids) in &child_groups {
+        let child_match = if leaf_ids.len() == 1 && &leaf_ids[0] == child_id {
+            build_requirement_query_match(
+                child_id,
+                spec,
+                map,
+                node_map,
+                delegated_map,
+                direct_req_files,
+            )
+        } else {
+            build_parent_requirement_rollup(
+                child_id,
+                leaf_ids,
+                spec,
+                map,
+                node_map,
+                delegated_map,
+                direct_req_files,
+            )
+        };
+        direct_set.extend(child_match.direct_targets.iter().cloned());
+        mod_set.extend(child_match.transitive_modules.iter().cloned());
+        for s in &child_match.symbols {
+            all_syms.insert(s.id.clone(), s.clone());
+        }
+        let child_self_syms =
+            collect_group_self_symbols(leaf_ids, map, node_map, direct_req_files);
+        for s in child_self_syms {
+            self_syms.insert(s.id.clone(), s);
+        }
+        children.push(ChildRequirementRollup {
+            requirement_id: child_id.clone(),
+            summary: child_match.summary,
+            delegated_layer: child_match.delegated_layer,
+            self_cyclomatic: child_match.self_cyclomatic,
+            self_cognitive: child_match.self_cognitive,
+            total_cyclomatic: child_match.total_cyclomatic,
+            total_cognitive: child_match.total_cognitive,
+            symbol_count: child_match.symbols.len(),
+        });
+    }
+
+    children.sort_by(|a, b| {
+        b.self_cognitive
+            .cmp(&a.self_cognitive)
+            .then_with(|| b.total_cognitive.cmp(&a.total_cognitive))
+            .then_with(|| a.requirement_id.cmp(&b.requirement_id))
+    });
+
+    let mut symbols: Vec<RequirementSymbolSummary> = all_syms.into_values().collect();
+    symbols.sort_by(|a, b| {
+        b.cognitive
+            .cmp(&a.cognitive)
+            .then_with(|| b.cyclomatic.cmp(&a.cyclomatic))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut modules: Vec<(String, u64)> = mod_set
+        .into_iter()
+        .filter_map(|m| node_map.get(m.as_str()).map(|n| (m, n.impl_cost)))
+        .collect();
+    modules.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let self_cyclomatic = self_syms.values().map(|s| s.cyclomatic).sum();
+    let self_cognitive = self_syms.values().map(|s| s.cognitive).sum();
+    let total_cyclomatic = symbols.iter().map(|s| s.cyclomatic).sum();
+    let total_cognitive = symbols.iter().map(|s| s.cognitive).sum();
+    let summary = spec
+        .requirements
+        .get(prefix)
+        .map(|r| r.summary.clone())
+        .unwrap_or_else(|| format!("Hierarchical rollup of {} sub-requirement(s)", children.len()));
+
+    RequirementQueryMatch {
+        requirement_id: prefix.to_string(),
+        summary,
+        delegated_layer: None,
+        self_cyclomatic,
+        self_cognitive,
+        total_cyclomatic,
+        total_cognitive,
+        children,
+        direct_targets: direct_set.into_iter().collect(),
+        transitive_modules: modules.into_iter().map(|(m, _)| m).collect(),
+        symbols,
+    }
+}
+
+fn collect_group_self_symbols(
+    leaf_ids: &[String],
+    map: &ComplexityMap,
+    node_map: &HashMap<&str, &IrNode>,
+    direct_req_files: &HashMap<&str, BTreeSet<&str>>,
+) -> Vec<RequirementSymbolSummary> {
+    let group_set: HashSet<&str> = leaf_ids.iter().map(String::as_str).collect();
+    let direct_targets: Vec<String> = map
+        .mappings
+        .iter()
+        .filter(|m| !m.target.contains('*') && m.satisfies.iter().any(|r| group_set.contains(r.as_str())))
+        .map(|m| m.target.clone())
+        .collect();
+    let blocked: HashSet<&str> = direct_req_files
+        .iter()
+        .filter(|(_, reqs)| reqs.iter().all(|r| !group_set.contains(r)))
+        .map(|(&f, _)| f)
+        .collect();
+    let (_, syms) = collect_requirement_footprint(&direct_targets, node_map, Some(&blocked));
+    syms
 }
 
 fn matching_requirement_ids(
@@ -182,6 +372,7 @@ fn build_requirement_query_match(
     map: &ComplexityMap,
     node_map: &HashMap<&str, &IrNode>,
     delegated_map: &HashMap<&str, &str>,
+    direct_req_files: &HashMap<&str, BTreeSet<&str>>,
 ) -> RequirementQueryMatch {
     let summary = spec
         .requirements
@@ -193,6 +384,11 @@ fn build_requirement_query_match(
             requirement_id: req_id.to_string(),
             summary,
             delegated_layer: Some(layer.to_string()),
+            self_cyclomatic: 0,
+            self_cognitive: 0,
+            total_cyclomatic: 0,
+            total_cognitive: 0,
+            children: Vec::new(),
             direct_targets: Vec::new(),
             transitive_modules: Vec::new(),
             symbols: Vec::new(),
@@ -209,12 +405,29 @@ fn build_requirement_query_match(
     direct_targets.dedup();
 
     let (transitive_modules, symbols) =
-        collect_requirement_footprint(&direct_targets, node_map);
+        collect_requirement_footprint(&direct_targets, node_map, None);
+    let blocked: HashSet<&str> = direct_req_files
+        .iter()
+        .filter(|(_, reqs)| !reqs.contains(req_id))
+        .map(|(&f, _)| f)
+        .collect();
+    let (_, self_syms) =
+        collect_requirement_footprint(&direct_targets, node_map, Some(&blocked));
+
+    let self_cyclomatic = self_syms.iter().map(|s| s.cyclomatic).sum();
+    let self_cognitive = self_syms.iter().map(|s| s.cognitive).sum();
+    let total_cyclomatic = symbols.iter().map(|s| s.cyclomatic).sum();
+    let total_cognitive = symbols.iter().map(|s| s.cognitive).sum();
 
     RequirementQueryMatch {
         requirement_id: req_id.to_string(),
         summary,
         delegated_layer: None,
+        self_cyclomatic,
+        self_cognitive,
+        total_cyclomatic,
+        total_cognitive,
+        children: Vec::new(),
         direct_targets,
         transitive_modules,
         symbols,
@@ -233,10 +446,14 @@ fn enqueue_downward_ident(
     dep_file: &str,
     ident: &str,
     node_map: &HashMap<&str, &IrNode>,
+    blocked_files: Option<&HashSet<&str>>,
     visited: &mut HashSet<DownNode>,
     queue: &mut VecDeque<DownNode>,
     reached_mods: &mut HashSet<String>,
 ) {
+    if blocked_files.is_some_and(|b| b.contains(dep_file)) {
+        return;
+    }
     let Some(&dep_node) = node_map.get(dep_file) else {
         return;
     };
@@ -271,6 +488,7 @@ fn step_downward_symbol(
     file_id: &str,
     sym_name: &str,
     node_map: &HashMap<&str, &IrNode>,
+    blocked_files: Option<&HashSet<&str>>,
     visited: &mut HashSet<DownNode>,
     queue: &mut VecDeque<DownNode>,
     reached_mods: &mut HashSet<String>,
@@ -294,6 +512,9 @@ fn step_downward_symbol(
         }
     }
     for dep in &node.deps {
+        if blocked_files.is_some_and(|b| b.contains(dep.as_str())) {
+            continue;
+        }
         let Some(&dep_node) = node_map.get(dep.as_str()) else {
             continue;
         };
@@ -302,7 +523,15 @@ fn step_downward_symbol(
             continue;
         }
         for ext in &sym.external_refs {
-            enqueue_downward_ident(dep, ext, node_map, visited, queue, reached_mods);
+            enqueue_downward_ident(
+                dep,
+                ext,
+                node_map,
+                blocked_files,
+                visited,
+                queue,
+                reached_mods,
+            );
         }
     }
 }
@@ -311,6 +540,7 @@ fn step_downward_barrel(
     file_id: &str,
     ident: &str,
     node_map: &HashMap<&str, &IrNode>,
+    blocked_files: Option<&HashSet<&str>>,
     visited: &mut HashSet<DownNode>,
     queue: &mut VecDeque<DownNode>,
     reached_mods: &mut HashSet<String>,
@@ -324,7 +554,15 @@ fn step_downward_barrel(
         node.deps.iter().map(String::as_str).collect()
     };
     for dep in forward_deps {
-        enqueue_downward_ident(dep, ident, node_map, visited, queue, reached_mods);
+        enqueue_downward_ident(
+            dep,
+            ident,
+            node_map,
+            blocked_files,
+            visited,
+            queue,
+            reached_mods,
+        );
     }
 }
 
@@ -332,6 +570,7 @@ fn seed_whole_file_target(
     file_id: &str,
     node: &IrNode,
     node_map: &HashMap<&str, &IrNode>,
+    blocked_files: Option<&HashSet<&str>>,
     visited: &mut HashSet<DownNode>,
     queue: &mut VecDeque<DownNode>,
     reached_mods: &mut HashSet<String>,
@@ -344,6 +583,9 @@ fn seed_whole_file_target(
         }
     }
     for dep in &node.deps {
+        if blocked_files.is_some_and(|b| b.contains(dep.as_str())) {
+            continue;
+        }
         let Some(&dep_node) = node_map.get(dep.as_str()) else {
             continue;
         };
@@ -352,7 +594,15 @@ fn seed_whole_file_target(
             continue;
         }
         for ext in &node.top_level_external_refs {
-            enqueue_downward_ident(dep, ext, node_map, visited, queue, reached_mods);
+            enqueue_downward_ident(
+                dep,
+                ext,
+                node_map,
+                blocked_files,
+                visited,
+                queue,
+                reached_mods,
+            );
         }
     }
 }
@@ -360,6 +610,7 @@ fn seed_whole_file_target(
 fn seed_requirement_targets(
     direct_targets: &[String],
     node_map: &HashMap<&str, &IrNode>,
+    blocked_files: Option<&HashSet<&str>>,
     visited: &mut HashSet<DownNode>,
     queue: &mut VecDeque<DownNode>,
     reached_mods: &mut HashSet<String>,
@@ -374,7 +625,15 @@ fn seed_requirement_targets(
                 }
             }
         } else if let Some(&node) = node_map.get(t.as_str()) {
-            seed_whole_file_target(t, node, node_map, visited, queue, reached_mods);
+            seed_whole_file_target(
+                t,
+                node,
+                node_map,
+                blocked_files,
+                visited,
+                queue,
+                reached_mods,
+            );
         }
     }
 }
@@ -382,6 +641,7 @@ fn seed_requirement_targets(
 fn collect_requirement_footprint(
     direct_targets: &[String],
     node_map: &HashMap<&str, &IrNode>,
+    blocked_files: Option<&HashSet<&str>>,
 ) -> (Vec<String>, Vec<RequirementSymbolSummary>) {
     let mut visited: HashSet<DownNode> = HashSet::new();
     let mut queue: VecDeque<DownNode> = VecDeque::new();
@@ -391,6 +651,7 @@ fn collect_requirement_footprint(
     seed_requirement_targets(
         direct_targets,
         node_map,
+        blocked_files,
         &mut visited,
         &mut queue,
         &mut reached_mods,
@@ -402,14 +663,21 @@ fn collect_requirement_footprint(
                 &f,
                 &s,
                 node_map,
+                blocked_files,
                 &mut visited,
                 &mut queue,
                 &mut reached_mods,
                 &mut reached_syms,
             ),
-            DownNode::BarrelLookup(f, ident) => {
-                step_downward_barrel(&f, &ident, node_map, &mut visited, &mut queue, &mut reached_mods)
-            }
+            DownNode::BarrelLookup(f, ident) => step_downward_barrel(
+                &f,
+                &ident,
+                node_map,
+                blocked_files,
+                &mut visited,
+                &mut queue,
+                &mut reached_mods,
+            ),
         }
     }
 

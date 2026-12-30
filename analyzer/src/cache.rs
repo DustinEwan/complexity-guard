@@ -2,7 +2,7 @@ use crate::config::{CONFIG_DIR, ComplexityMap, ComplexityPolicy, ResolvedSpec};
 use crate::engine;
 use crate::extract::extract_repo_incremental;
 use crate::extract::git::{GitSignals, git_head_sha};
-use crate::extract::lang::ExtractedModule;
+use crate::extract::ExtractedModule;
 use crate::ir::{AnalysisReport, ComplexityIr};
 use anyhow::Result;
 use flate2::Compression;

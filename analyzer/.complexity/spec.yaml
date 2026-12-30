@@ -1,11 +1,46 @@
 boundary_mode: closed_world
 requirements:
+  # IR Extraction (vertically decomposed by language + Git + shared core)
   - id: cx.extract-ir
-    summary: "Extract language-agnostic ComplexityIR via Tree-sitter (TypeScript, Rust, Python) and Git signals"
+    summary: "Extract language-agnostic ComplexityIR via Tree-sitter and Git signals"
+  - id: cx.extract-ir.core
+    summary: "Orchestrate repository scanning, shared AST metrics, boundary inference, and IR assembly"
+  - id: cx.extract-ir.typescript
+    summary: "Parse TypeScript/TSX modules, tsconfig/workspace aliases, JSONC, and Next.js roots"
+  - id: cx.extract-ir.rust
+    summary: "Parse Rust modules/impls, mod declarations, grouped use trees, and descendant visibility"
+  - id: cx.extract-ir.python
+    summary: "Parse Python modules/classes/TYPE_CHECKING guards and package imports"
+  - id: cx.extract-ir.git
+    summary: "Collect Git churn and co-change volatility signals"
+
+  # Certified Analysis Engine (decomposed by responsibility)
   - id: cx.certified-engine
-    summary: "Run certified complexity detectors, Hexagonal port protection, SCC cycles, and policy ratchets"
+    summary: "Run certified complexity detectors, cohesion checks, query/trace, and Lean verification"
+  - id: cx.certified-engine.graph
+    summary: "Build dependency graphs, reachability, Tarjan SCCs, and cycle-safe volatility propagation"
+  - id: cx.certified-engine.detect
+    summary: "Detect dead modules, shallow ports, cyclic coupling, and cyclomatic/cognitive complexity"
+  - id: cx.certified-engine.traceability
+    summary: "Enforce requirement coverage, delegated boundaries, orphan detection, and retired flags"
+  - id: cx.certified-engine.cohesion
+    summary: "Detect mixed-responsibility modules, directories, and coarse requirements without size caps"
+  - id: cx.certified-engine.query-trace
+    summary: "Execute exact/fuzzy graph queries, hierarchical requirement rollups, and reverse traces"
+  - id: cx.certified-engine.lean-verify
+    summary: "Bridge ComplexityIR to the native Lean 4 cx-verify proof-carrying verifier"
+
+  # Spec & Policy Configuration
   - id: cx.spec-policy-config
     summary: "Load and resolve inverted .complexity/{spec,map,policy}.yaml and reusable requirement packs"
+
+  # CLI, MCP, and Incremental Cache Surface
   - id: cx.cli-mcp-surface
-    summary: "Expose CLI commands and JSON-RPC 2.0 stdio MCP server tools for coding agents"
+    summary: "Expose CLI commands, MCP tools, and binary incremental caching"
+  - id: cx.cli-mcp-surface.cli
+    summary: "Provide cx CLI commands, formatting, diffs, hooks, and exit-code gating"
     verify: "cargo test"
+  - id: cx.cli-mcp-surface.mcp
+    summary: "Serve JSON-RPC 2.0 stdio MCP tools for coding agents"
+  - id: cx.cli-mcp-surface.cache
+    summary: "Maintain compact BLAKE3 + MessagePack + zlib incremental analysis cache"

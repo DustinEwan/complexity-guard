@@ -204,6 +204,10 @@ pub(crate) fn detect_unmapped_requirements(
     }
 
     for (req_id, req) in &spec.requirements {
+        let has_child_req = spec
+            .requirements
+            .keys()
+            .any(|other| other.starts_with(&format!("{req_id}.")));
         let covered_by_flag = req
             .flag
             .as_deref()
@@ -211,6 +215,7 @@ pub(crate) fn detect_unmapped_requirements(
         if covered_reqs.contains(req_id.as_str())
             || delegated_ids.contains(req_id.as_str())
             || covered_by_flag
+            || has_child_req
         {
             continue;
         }

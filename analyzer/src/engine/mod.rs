@@ -17,6 +17,7 @@ use crate::config::{
 };
 use crate::engine::cohesion::{
     detect_mixed_responsibility_directories, detect_mixed_responsibility_modules,
+    detect_mixed_responsibility_requirements,
 };
 use crate::engine::detect::{
     detect_complex_symbols, detect_cyclic_sccs, detect_dead_modules, detect_dead_symbols,
@@ -111,6 +112,7 @@ pub fn analyze(
     );
     detect_mixed_responsibility_modules(&working, spec, map, &accepted_ids, &mut findings);
     detect_mixed_responsibility_directories(&working, spec, map, &accepted_ids, &mut findings);
+    detect_mixed_responsibility_requirements(&working, spec, map, &accepted_ids, &mut findings);
 
     let total_certified_savings: u64 = findings.iter().map(|f| f.savings).sum();
     let accepted_savings: u64 = findings

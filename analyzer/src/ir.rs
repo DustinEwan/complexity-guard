@@ -207,6 +207,7 @@ pub enum FindingKind {
     UnmappedSymbol,
     MixedResponsibilityModule,
     MixedResponsibilityDirectory,
+    MixedResponsibilityRequirement,
 }
 
 /// A single step in a composable `ReductionChain` (`formal/CodeComplexity/Policy.lean`).
@@ -352,13 +353,33 @@ pub struct RequirementSymbolSummary {
     pub cognitive: u64,
 }
 
-/// A single matched requirement from `cx query --req <pat>` with its code footprint.
+/// Rollup complexity summary for an immediate child requirement under a hierarchical prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildRequirementRollup {
+    pub requirement_id: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_layer: Option<String>,
+    pub self_cyclomatic: u64,
+    pub self_cognitive: u64,
+    pub total_cyclomatic: u64,
+    pub total_cognitive: u64,
+    pub symbol_count: usize,
+}
+
+/// A single matched requirement (leaf or hierarchical parent rollup) from `cx query --req <pat>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequirementQueryMatch {
     pub requirement_id: String,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_layer: Option<String>,
+    pub self_cyclomatic: u64,
+    pub self_cognitive: u64,
+    pub total_cyclomatic: u64,
+    pub total_cognitive: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<ChildRequirementRollup>,
     pub direct_targets: Vec<String>,
     pub transitive_modules: Vec<String>,
     pub symbols: Vec<RequirementSymbolSummary>,

@@ -1,4 +1,4 @@
-use crate::extract::jsonc::strip_jsonc;
+use super::jsonc::strip_jsonc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -112,7 +112,6 @@ impl TsProject {
         let mut bases = Vec::new();
         let base_prefix = self.base_url.as_deref().unwrap_or("");
 
-        // 1. tsconfig.json `compilerOptions.paths`
         for (pattern, targets) in &self.path_aliases {
             if let Some(matched) = match_path_pattern(pattern, raw) {
                 for target in targets {
@@ -122,7 +121,6 @@ impl TsProject {
             }
         }
 
-        // 2. Local monorepo workspace packages (exact or subpath)
         for (pkg_name, pkg_dir) in &self.workspace_pkgs {
             if raw == pkg_name {
                 bases.push(format!("{pkg_dir}/src/index"));
@@ -133,7 +131,6 @@ impl TsProject {
             }
         }
 
-        // 3. Explicit `baseUrl` fallback
         if let Some(base) = &self.base_url {
             bases.push(join_base(base, raw));
         }

@@ -1,4 +1,3 @@
-
 /// Strip `//` line comments, `/* ... */` block comments, and trailing commas from JSONC
 /// (e.g. `tsconfig.json`) while preserving string literals intact.
 pub(crate) fn strip_jsonc(input: &str) -> String {

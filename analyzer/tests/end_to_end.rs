@@ -2343,5 +2343,464 @@ export function main() {
     );
 }
 
+#[test]
+fn hierarchical_requirements_roll_up_self_total_and_satisfy_parent_coverage() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("src/shared.ts"),
+        "export function trim(s: string) { if (s.length > 0) { return s.trim(); } return s; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/tsExtract.ts"),
+        r#"
+import { trim } from "./shared";
+export function parseTs(s: string, jsx: boolean) {
+    const t = trim(s);
+    if (jsx) { if (t.length > 2) { return t; } }
+    return t;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/rustExtract.ts"),
+        r#"
+import { trim } from "./shared";
+export function parseRust(s: string, edition: number) {
+    const t = trim(s);
+    if (edition >= 2018) { if (t.length > 1) { return t; } }
+    return t;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        r#"
+import { parseTs } from "./tsExtract";
+import { parseRust } from "./rustExtract";
+export function main() {
+    parseTs("a", true);
+    parseRust("b", 2021);
+}
+"#,
+    )
+    .unwrap();
+
+    let spec = resolve_spec(
+        root,
+        &ComplexitySpec {
+            requirements: vec![
+                // Parent requirement has NO direct mapping — covered by children!
+                Requirement {
+                    id: "cx.extract".to_string(),
+                    summary: "Extract all languages".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+                Requirement {
+                    id: "cx.extract.ts".to_string(),
+                    summary: "Extract TypeScript".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+                Requirement {
+                    id: "cx.extract.rust".to_string(),
+                    summary: "Extract Rust".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+                Requirement {
+                    id: "cx.cli".to_string(),
+                    summary: "CLI entry".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let map = ComplexityMap {
+        entry_points: vec!["src/index.ts".to_string()],
+        extra_entry_points: vec![],
+        mappings: vec![
+            TraceMapping {
+                target: "src/tsExtract.ts".to_string(),
+                satisfies: vec!["cx.extract.ts".to_string()],
+            },
+            TraceMapping {
+                target: "src/rustExtract.ts".to_string(),
+                satisfies: vec!["cx.extract.rust".to_string()],
+            },
+            TraceMapping {
+                target: "src/index.ts".to_string(),
+                satisfies: vec!["cx.cli".to_string()],
+            },
+        ],
+        delegated: vec![],
+    };
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+
+    assert!(
+        report.passes_policy && report.total_certified_savings == 0,
+        "parent requirement cx.extract with mapped children must pass with 0 debt: {report:#?}"
+    );
+
+    // Query parent prefix `cx.extract`: rolls up `cx.extract.ts` and `cx.extract.rust`
+    let parent_q = engine::query_requirements(&ir, &spec, &map, "cx.extract", 10, false);
+    assert_eq!(parent_q.matches.len(), 1);
+    let m = &parent_q.matches[0];
+    assert_eq!(m.requirement_id, "cx.extract");
+    assert_eq!(m.children.len(), 2);
+    let ts_child = m.children.iter().find(|c| c.requirement_id == "cx.extract.ts").unwrap();
+    let rust_child = m.children.iter().find(|c| c.requirement_id == "cx.extract.rust").unwrap();
+    assert!(ts_child.self_cognitive > 0 && rust_child.self_cognitive > 0);
+    // Deduplicated rollup: shared unmapped helper `src/shared.ts` (cog=1) is counted once
+    // in parent `cx.extract` (3 + 3 + 1 = 7), not double-counted (4 + 4 = 8).
+    assert_eq!(m.self_cognitive, 7);
+    assert_eq!(ts_child.self_cognitive, 4);
+    assert_eq!(rust_child.self_cognitive, 4);
+    assert!(m.self_cognitive < ts_child.self_cognitive + rust_child.self_cognitive);
+    assert!(m.total_cognitive >= m.self_cognitive);
+
+    // Query synthetic root prefix `cx`: aggregates `cx.extract` and `cx.cli`
+    let root_q = engine::query_requirements(&ir, &spec, &map, "cx", 10, false);
+    assert_eq!(root_q.matches.len(), 1);
+    assert_eq!(root_q.matches[0].requirement_id, "cx");
+    assert_eq!(root_q.matches[0].children.len(), 2);
+}
+
+#[test]
+fn mixed_responsibility_requirement_flags_coarse_god_requirement_and_clears_when_decomposed() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    // Three independent, non-collaborating language subgraphs each with >= 25 cognitive complexity
+    for (lang, prefix) in [("ts", "Ts"), ("rust", "Rust"), ("py", "Py")] {
+        fs::write(
+            root.join(format!("src/{lang}_parse.ts")),
+            format!(
+                r#"
+export function parse{prefix}A(a: boolean, b: boolean, c: boolean) {{
+    let x = 0;
+    if (a) {{ if (b) {{ if (c) {{ x += 1; }} else {{ x += 2; }} }} }}
+    if (b) {{ if (c) {{ x += 3; }} }}
+    return x;
+}}
+export function parse{prefix}B(a: boolean, b: boolean, c: boolean) {{
+    let x = 0;
+    if (a) {{ if (b) {{ if (c) {{ x += 1; }} }} }}
+    if (c) {{ if (a) {{ x += 2; }} }}
+    return x;
+}}
+export function parse{prefix}C(a: boolean, b: boolean, c: boolean) {{
+    let x = 0;
+    if (a) {{ if (b) {{ x += 1; }} }}
+    if (b) {{ if (c) {{ x += 2; }} }}
+    return x;
+}}
+"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!("src/{lang}_resolve.ts")),
+            format!(
+                r#"
+import {{ parse{prefix}A, parse{prefix}B, parse{prefix}C }} from "./{lang}_parse";
+export function resolve{prefix}(a: boolean, b: boolean, c: boolean) {{
+    let s = parse{prefix}A(a, b, c) + parse{prefix}B(a, b, c) + parse{prefix}C(a, b, c);
+    if (a) {{ if (b) {{ if (c) {{ s += 1; }} }} }}
+    if (c) {{ if (b) {{ s += 2; }} }}
+    return s;
+}}
+"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fs::write(
+        root.join("src/index.ts"),
+        r#"
+import { resolveTs } from "./ts_resolve";
+import { resolveRust } from "./rust_resolve";
+import { resolvePy } from "./py_resolve";
+export function main() {
+    resolveTs(true, true, true);
+    resolveRust(true, true, true);
+    resolvePy(true, true, true);
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Coarse God Requirement: all 6 files mapped to one requirement `extract.all`
+    let coarse_spec = resolve_spec(
+        root,
+        &ComplexitySpec {
+            requirements: vec![
+                Requirement {
+                    id: "extract.all".to_string(),
+                    summary: "Extract everything".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+                Requirement {
+                    id: "cli.main".to_string(),
+                    summary: "CLI".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let coarse_map = ComplexityMap {
+        entry_points: vec!["src/index.ts".to_string()],
+        extra_entry_points: vec![],
+        mappings: vec![
+            TraceMapping {
+                target: "src/index.ts".to_string(),
+                satisfies: vec!["cli.main".to_string()],
+            },
+            TraceMapping {
+                target: "src/ts_resolve.ts".to_string(),
+                satisfies: vec!["extract.all".to_string()],
+            },
+            TraceMapping {
+                target: "src/ts_parse.ts".to_string(),
+                satisfies: vec!["extract.all".to_string()],
+            },
+            TraceMapping {
+                target: "src/rust_resolve.ts".to_string(),
+                satisfies: vec!["extract.all".to_string()],
+            },
+            TraceMapping {
+                target: "src/rust_parse.ts".to_string(),
+                satisfies: vec!["extract.all".to_string()],
+            },
+            TraceMapping {
+                target: "src/py_resolve.ts".to_string(),
+                satisfies: vec!["extract.all".to_string()],
+            },
+            TraceMapping {
+                target: "src/py_parse.ts".to_string(),
+                satisfies: vec!["extract.all".to_string()],
+            },
+        ],
+        delegated: vec![],
+    };
+    let policy = ComplexityPolicy::default();
+    let ir_coarse = extract_repo(root, &coarse_spec, &coarse_map).unwrap();
+    let report_coarse = engine::analyze(&ir_coarse, &coarse_spec, &coarse_map, &policy);
+    assert!(
+        report_coarse.findings.iter().any(|f| {
+            f.kind == FindingKind::MixedResponsibilityRequirement && f.node_id == "extract.all"
+        }),
+        "expected coarse God Requirement extract.all to be flagged: {report_coarse:#?}"
+    );
+
+    // 2. Decomposed into hierarchical leaves `extract.ts`, `extract.rust`, `extract.py` -> clears!
+    let fine_spec = resolve_spec(
+        root,
+        &ComplexitySpec {
+            requirements: vec![
+                Requirement {
+                    id: "extract".to_string(),
+                    summary: "Extract all".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+                Requirement {
+                    id: "extract.ts".to_string(),
+                    summary: "TS".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+                Requirement {
+                    id: "extract.rust".to_string(),
+                    summary: "Rust".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+                Requirement {
+                    id: "extract.py".to_string(),
+                    summary: "Python".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+                Requirement {
+                    id: "cli.main".to_string(),
+                    summary: "CLI".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fine_map = ComplexityMap {
+        entry_points: vec!["src/index.ts".to_string()],
+        extra_entry_points: vec![],
+        mappings: vec![
+            TraceMapping {
+                target: "src/index.ts".to_string(),
+                satisfies: vec!["cli.main".to_string()],
+            },
+            TraceMapping {
+                target: "src/ts_resolve.ts".to_string(),
+                satisfies: vec!["extract.ts".to_string()],
+            },
+            TraceMapping {
+                target: "src/rust_resolve.ts".to_string(),
+                satisfies: vec!["extract.rust".to_string()],
+            },
+            TraceMapping {
+                target: "src/py_resolve.ts".to_string(),
+                satisfies: vec!["extract.py".to_string()],
+            },
+        ],
+        delegated: vec![],
+    };
+    let ir_fine = extract_repo(root, &fine_spec, &fine_map).unwrap();
+    let report_fine = engine::analyze(&ir_fine, &fine_spec, &fine_map, &policy);
+    assert!(
+        !report_fine
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::MixedResponsibilityRequirement),
+        "decomposed leaf requirements must not trigger MixedResponsibilityRequirement: {report_fine:#?}"
+    );
+}
+
+#[test]
+fn three_way_parallel_dispatch_module_is_flagged_as_mixed_responsibility() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    // Horizontal kitchen-sink: thin dispatcher + shared helper + 3 parallel language clusters
+    fs::write(
+        root.join("src/visitors.ts"),
+        r#"
+function helper(x: number) { return x + 1; }
+
+function tsLeafA(a: boolean, b: boolean) {
+    let s = 0;
+    if (a) { if (b) { s += helper(1); } }
+    if (b) { if (a) { s += 2; } }
+    return s;
+}
+function tsLeafB(a: boolean, b: boolean) {
+    let s = 0;
+    if (a) { if (b) { s += helper(2); } }
+    if (b) { if (a) { s += 3; } }
+    return s;
+}
+function visitTs(a: boolean, b: boolean) {
+    let r = tsLeafA(a, b) + tsLeafB(a, b);
+    if (a) { if (b) { r += 1; } }
+    return r;
+}
+
+function rustLeafA(a: boolean, b: boolean) {
+    let s = 0;
+    if (a) { if (b) { s += helper(3); } }
+    if (b) { if (a) { s += 2; } }
+    return s;
+}
+function rustLeafB(a: boolean, b: boolean) {
+    let s = 0;
+    if (a) { if (b) { s += helper(4); } }
+    if (b) { if (a) { s += 3; } }
+    return s;
+}
+function visitRust(a: boolean, b: boolean) {
+    let r = rustLeafA(a, b) + rustLeafB(a, b);
+    if (a) { if (b) { r += 1; } }
+    return r;
+}
+
+function pyLeafA(a: boolean, b: boolean) {
+    let s = 0;
+    if (a) { if (b) { s += helper(5); } }
+    if (b) { if (a) { s += 2; } }
+    return s;
+}
+function pyLeafB(a: boolean, b: boolean) {
+    let s = 0;
+    if (a) { if (b) { s += helper(6); } }
+    if (b) { if (a) { s += 3; } }
+    return s;
+}
+function visitPy(a: boolean, b: boolean) {
+    let r = pyLeafA(a, b) + pyLeafB(a, b);
+    if (a) { if (b) { r += 1; } }
+    return r;
+}
+
+export function dispatch(lang: string, a: boolean, b: boolean) {
+    switch (lang) {
+        case "ts": return visitTs(a, b);
+        case "rust": return visitRust(a, b);
+        default: return visitPy(a, b);
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        "import { dispatch } from \"./visitors\";\nexport function main() { dispatch(\"ts\", true, true); }\n",
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::MixedResponsibilityModule && f.node_id == "src/visitors.ts"
+        }),
+        "expected 3-way horizontal dispatcher src/visitors.ts to be flagged: {report:#?}"
+    );
+}
+
 
 

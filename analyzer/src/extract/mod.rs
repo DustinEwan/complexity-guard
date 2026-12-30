@@ -1,15 +1,25 @@
 pub mod git;
-pub mod jsonc;
-pub mod lang;
-pub mod resolve;
-pub mod ts_project;
+pub mod metrics;
+pub mod python;
+pub mod rust;
+pub mod typescript;
+
+pub use metrics::ExtractedModule;
 
 use crate::cache::{CachedFile, RepoCache};
 use crate::config::{ComplexityMap, ResolvedSpec, glob_matches, target_matches_file};
 use crate::extract::git::GitSignals;
-use crate::extract::lang::{ExtractedModule, parse_module};
-use crate::extract::resolve::{collect_rust_descendant_refs, detect_rust_crate_name, resolve_imports};
-use crate::extract::ts_project::TsProject;
+use crate::extract::metrics::detect_language;
+use crate::extract::python::{
+    collect_python_imported_symbols, is_top_level_python_pkg_init, parse_python,
+    resolve_python_import,
+};
+use crate::extract::rust::parse_rust;
+use crate::extract::rust::resolve::{
+    collect_rust_descendant_refs, detect_rust_crate_name, resolve_rust_import,
+};
+use crate::extract::typescript::project::TsProject;
+use crate::extract::typescript::{parse_typescript, resolve_ts_import};
 use crate::ir::{
     BoundaryMode, ComplexityIr, Confidence, IR_SCHEMA_VERSION, IrNode, Language, ProtectedAspect,
 };
@@ -30,6 +40,41 @@ pub struct IncrementalExtractOutcome {
 struct ScannedFile {
     abs_path: PathBuf,
     blake3_hex: String,
+}
+
+fn parse_module(path: &str, source: &str) -> Result<Option<ExtractedModule>> {
+    match detect_language(path) {
+        Some(Language::Typescript) => Ok(Some(parse_typescript(path, source)?)),
+        Some(Language::Rust) => Ok(Some(parse_rust(path, source)?)),
+        Some(Language::Python) => Ok(Some(parse_python(path, source)?)),
+        None => Ok(None),
+    }
+}
+
+fn resolve_imports(
+    from_id: &str,
+    lang: Language,
+    raw_imports: &[String],
+    all_ids: &BTreeSet<String>,
+    rust_crate_name: Option<&str>,
+    ts_project: &TsProject,
+) -> Vec<String> {
+    let mut resolved = BTreeSet::new();
+    let parent = Path::new(from_id).parent().unwrap_or_else(|| Path::new(""));
+    for raw in raw_imports {
+        match lang {
+            Language::Typescript => {
+                resolve_ts_import(from_id, parent, raw, all_ids, ts_project, &mut resolved)
+            }
+            Language::Rust => {
+                resolve_rust_import(from_id, parent, raw, all_ids, rust_crate_name, &mut resolved)
+            }
+            Language::Python => {
+                resolve_python_import(from_id, parent, raw, all_ids, &mut resolved)
+            }
+        }
+    }
+    resolved.into_iter().collect()
 }
 
 fn scan_repo_files(canonical_root: &Path) -> (BTreeMap<String, ScannedFile>, u64) {
@@ -56,7 +101,7 @@ fn scan_repo_files(canonical_root: &Path) -> (BTreeMap<String, ScannedFile>, u64
         let rel_str = normalize_rel(rel);
         ops_cost += ops_weight_for_path(&rel_str);
 
-        if is_test_file(&rel_str) || lang::detect_language(&rel_str).is_none() {
+        if is_test_file(&rel_str) || detect_language(&rel_str).is_none() {
             continue;
         }
         if let Ok(bytes) = fs::read(&abs_path) {
@@ -130,26 +175,6 @@ fn extract_modules_incremental(
 
     cache.files = new_cache_files;
     Ok((extracted, parsed_files))
-}
-
-fn collect_python_imported_symbols(
-    extracted: &BTreeMap<String, ExtractedModule>,
-) -> BTreeSet<String> {
-    let mut syms: BTreeSet<String> = BTreeSet::new();
-    for m in extracted.values().filter(|m| m.language == Language::Python) {
-        for raw in &m.raw_imports {
-            let Some((_, rhs)) = raw.split_once(" import ") else {
-                continue;
-            };
-            for part in rhs.split([',', '(', ')', '\n']) {
-                let name = part.split(" as ").next().unwrap_or("").trim();
-                if !name.is_empty() && name != "*" {
-                    syms.insert(name.to_string());
-                }
-            }
-        }
-    }
-    syms
 }
 
 fn apply_spec_mappings(
@@ -350,7 +375,9 @@ fn ops_weight_for_path(rel: &str) -> u64 {
         5
     } else if lower.ends_with(".tf") {
         6
-    } else if lower.starts_with(".github/workflows/") && (lower.ends_with(".yml") || lower.ends_with(".yaml")) {
+    } else if lower.starts_with(".github/workflows/")
+        && (lower.ends_with(".yml") || lower.ends_with(".yaml"))
+    {
         3
     } else if (lower.contains("k8s/") || lower.contains("helm/") || lower.contains("deploy/"))
         && (lower.ends_with(".yml") || lower.ends_with(".yaml"))
@@ -361,8 +388,6 @@ fn ops_weight_for_path(rel: &str) -> u64 {
     }
 }
 
-/// Infer `open_world` (public library/SDK) vs. `closed_world` (application/CLI) from
-/// project manifests when `.complexity/spec.yaml` does not explicitly specify `boundary_mode`.
 fn infer_boundary_mode(
     repo_root: &Path,
     extracted: &BTreeMap<String, ExtractedModule>,
@@ -372,7 +397,6 @@ fn infer_boundary_mode(
         return explicit;
     }
 
-    // Rust library crate: has src/lib.rs and no src/main.rs
     if repo_root.join("Cargo.toml").exists() {
         let has_lib = extracted.contains_key("src/lib.rs");
         let has_main = extracted.contains_key("src/main.rs");
@@ -382,7 +406,6 @@ fn infer_boundary_mode(
         return BoundaryMode::ClosedWorld;
     }
 
-    // TypeScript/JS library: package.json defines `exports` or `main` without `bin`
     if let Ok(pkg_raw) = fs::read_to_string(repo_root.join("package.json")) {
         if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&pkg_raw) {
             let has_exports = pkg.get("exports").is_some() || pkg.get("main").is_some();
@@ -393,8 +416,6 @@ fn infer_boundary_mode(
         }
     }
 
-    // Python library: pyproject.toml / setup.py with top-level package `__init__.py`
-    // and no top-level `main.py` / `__main__.py`.
     if repo_root.join("pyproject.toml").exists() || repo_root.join("setup.py").exists() {
         let has_pkg_init = extracted.keys().any(|k| is_top_level_python_pkg_init(k));
         let has_main = extracted
@@ -515,15 +536,6 @@ fn infer_roots(
     zero_in_degree_roots(nodes)
 }
 
-fn is_top_level_python_pkg_init(rel: &str) -> bool {
-    let parts: Vec<&str> = rel.split('/').collect();
-    match parts.as_slice() {
-        [_, "__init__.py"] => true,
-        ["src", _, "__init__.py"] => true,
-        _ => false,
-    }
-}
-
 fn is_test_file(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     let file = Path::new(&lower)
@@ -555,4 +567,3 @@ fn is_test_file(rel: &str) -> bool {
         || file.starts_with("test_")
         || file.ends_with("_test.py")
 }
-
