@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://code-complexity.local/schema/policy.schema.json",
+  "title": "ComplexityPolicy",
+  "description": "Repo-local governance policy (.complexity/policy.yaml) mirroring formal/CodeComplexity/Policy.lean and MultiAxis.lean.",
+  "type": "object",
+  "properties": {
+    "allowance": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0,
+      "description": "Maximum permitted unaccepted (actionable) certified complexity savings. 0 enables a strict CI ratchet."
+    },
+    "axis_weights": {
+      "type": "object",
+      "description": "Strictly positive policy weights for multi-axis scalarization (MultiAxisSystem.PosWeights).",
+      "properties": {
+        "code": { "type": "integer", "minimum": 1, "default": 1 },
+        "ops": { "type": "integer", "minimum": 1, "default": 2 },
+        "cognitive": { "type": "integer", "minimum": 1, "default": 1 }
+      }
+    },
+    "accepted": {
+      "type": "array",
+      "description": "Explicitly waived finding IDs (accepted technical debt; tracked honestly in acceptedSavings).",
+      "items": {
+        "type": "object",
+        "required": ["id", "reason"],
+        "properties": {
+          "id": { "type": "string" },
+          "reason": { "type": "string" },
+          "adr": { "type": "string" },
+          "owner": { "type": "string" },
+          "expires": { "type": "string" }
+        }
+      }
+    }
+  }
+}

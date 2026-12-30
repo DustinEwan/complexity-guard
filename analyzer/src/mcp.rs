@@ -1,0 +1,307 @@
+use crate::config::{AcceptedWaiver, load_policy, load_spec, save_policy};
+use crate::engine;
+use crate::extract::extract_repo;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonRpcResponse {
+    pub jsonrpc: &'static str,
+    pub id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<JsonRpcError>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonRpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+/// Run the stdio JSON-RPC 2.0 MCP server (`cx mcp`).
+pub fn serve_stdio() -> Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+
+    for line in stdin.lock().lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(e) => {
+                let err = JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id: Value::Null,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32700,
+                        message: format!("Parse error: {e}"),
+                    }),
+                };
+                writeln!(out, "{}", serde_json::to_string(&err)?)?;
+                out.flush()?;
+                continue;
+            }
+        };
+
+        // Notifications have no `id` and expect no response.
+        let Some(id) = req.id.clone() else {
+            continue;
+        };
+
+        let resp = handle_request(id, &req.method, &req.params);
+        writeln!(out, "{}", serde_json::to_string(&resp)?)?;
+        out.flush()?;
+    }
+
+    Ok(())
+}
+
+pub fn handle_request(id: Value, method: &str, params: &Value) -> JsonRpcResponse {
+    match method {
+        "initialize" => ok(
+            id,
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "code-complexity-analyzer",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        ),
+        "tools/list" => ok(id, json!({ "tools": tool_definitions() })),
+        "tools/call" => {
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match call_tool(name, &args) {
+                Ok(payload) => ok(
+                    id,
+                    json!({
+                        "content": [{
+                            "type": "text",
+                            "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                        }]
+                    }),
+                ),
+                Err(e) => ok(
+                    id,
+                    json!({
+                        "isError": true,
+                        "content": [{ "type": "text", "text": e.to_string() }]
+                    }),
+                ),
+            }
+        }
+        other => JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code: -32601,
+                message: format!("Method not found: {other}"),
+            }),
+        },
+    }
+}
+
+fn ok(id: Value, result: Value) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0",
+        id,
+        result: Some(result),
+        error: None,
+    }
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "analyze_repo",
+            "description": "Analyze a repository using Tree-sitter + Git + .complexity/{spec,policy}.yaml. Returns certified findings along a non-overlapping ReductionChain, protected Hexagonal ports, debt conservation (accepted vs. actionable), and policy gate verdict.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Repository path (defaults to '.')" }
+                }
+            }
+        },
+        {
+            "name": "explain_boundary",
+            "description": "Inspect a module or port node and explain whether it is a justified Hexagonal port (protected by coupling compression, information hiding, or volatility firewall) or a shallow/cargo-cult wrapper.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["node_id"],
+                "properties": {
+                    "path": { "type": "string", "description": "Repository path (defaults to '.')" },
+                    "node_id": { "type": "string", "description": "Relative module path (node ID)" }
+                }
+            }
+        },
+        {
+            "name": "extract_spec_context",
+            "description": "Extract entry points, detected feature flags, ports, high-churn dependencies, protected non-functional modules, and a draft .complexity/spec.yaml from a repository without a spec.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Repository path (defaults to '.')" }
+                }
+            }
+        },
+        {
+            "name": "diff_paths",
+            "description": "Compare two directory snapshots (base vs. head) to compute arch_cost delta, MultiAxis Pareto verdict (improvement vs. regression vs. complexity-shifting tradeoff), and new unwaived findings.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["base_path", "head_path"],
+                "properties": {
+                    "base_path": { "type": "string" },
+                    "head_path": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "policy_waive",
+            "description": "Record an explicit waiver in .complexity/policy.yaml for an acknowledged extrinsic complexity finding (preserves honest acceptedSavings accounting).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["finding_id", "reason"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "finding_id": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "adr": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "policy_ratchet",
+            "description": "Freeze all current findings as explicit baseline waivers with allowance = 0 in .complexity/policy.yaml so no new unwaived extrinsic complexity can be introduced.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
+                }
+            }
+        }
+    ])
+}
+
+fn call_tool(name: &str, args: &Value) -> Result<Value> {
+    let path_str = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    let repo_root = Path::new(path_str);
+
+    match name {
+        "analyze_repo" => {
+            let spec = load_spec(repo_root)?;
+            let policy = load_policy(repo_root)?;
+            let ir = extract_repo(repo_root, &spec)?;
+            let report = engine::analyze(&ir, &spec, &policy);
+            Ok(serde_json::to_value(report)?)
+        }
+        "explain_boundary" => {
+            let node_id = args
+                .get("node_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("missing required argument: node_id"))?;
+            let spec = load_spec(repo_root)?;
+            let ir = extract_repo(repo_root, &spec)?;
+            let exp = engine::explain_boundary(&ir, node_id)
+                .ok_or_else(|| anyhow::anyhow!("node not found in IR: {node_id}"))?;
+            Ok(serde_json::to_value(exp)?)
+        }
+        "extract_spec_context" => {
+            let spec = load_spec(repo_root)?;
+            let ir = extract_repo(repo_root, &spec)?;
+            let ctx = engine::extract_spec_context(&ir);
+            Ok(serde_json::to_value(ctx)?)
+        }
+        "diff_paths" => {
+            let base_p = Path::new(
+                args.get("base_path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("missing base_path"))?,
+            );
+            let head_p = Path::new(
+                args.get("head_path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("missing head_path"))?,
+            );
+            let base_spec = load_spec(base_p)?;
+            let head_spec = load_spec(head_p)?;
+            let policy = load_policy(head_p)?;
+            let base_ir = extract_repo(base_p, &base_spec)?;
+            let head_ir = extract_repo(head_p, &head_spec)?;
+            let diff = engine::diff_irs(&base_ir, &head_ir, &base_spec, &head_spec, &policy);
+            Ok(serde_json::to_value(diff)?)
+        }
+        "policy_waive" => {
+            let finding_id = args
+                .get("finding_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("missing finding_id"))?;
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("missing reason"))?;
+            let adr = args.get("adr").and_then(Value::as_str).map(String::from);
+            let mut policy = load_policy(repo_root)?;
+            policy.upsert_waiver(AcceptedWaiver {
+                id: finding_id.to_string(),
+                reason: reason.to_string(),
+                adr,
+                owner: None,
+                expires: None,
+            });
+            let saved = save_policy(repo_root, &policy)?;
+            Ok(json!({ "saved": saved.display().to_string(), "waived": finding_id }))
+        }
+        "policy_ratchet" => {
+            let spec = load_spec(repo_root)?;
+            let mut policy = load_policy(repo_root)?;
+            let ir = extract_repo(repo_root, &spec)?;
+            let report = engine::analyze(&ir, &spec, &policy);
+            policy.allowance = 0;
+            for f in &report.findings {
+                if !f.accepted {
+                    policy.upsert_waiver(AcceptedWaiver {
+                        id: f.id.clone(),
+                        reason: "Ratchet baseline freeze".to_string(),
+                        adr: None,
+                        owner: None,
+                        expires: None,
+                    });
+                }
+            }
+            let saved = save_policy(repo_root, &policy)?;
+            Ok(json!({
+                "saved": saved.display().to_string(),
+                "allowance": 0,
+                "frozen_waivers": policy.accepted.len()
+            }))
+        }
+        other => anyhow::bail!("unknown tool: {other}"),
+    }
+}

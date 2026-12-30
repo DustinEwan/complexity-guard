@@ -1,0 +1,610 @@
+use crate::config::{ComplexityPolicy, ComplexitySpec, FlagStatus};
+use crate::ir::{
+    AnalysisReport, BoundaryExplanation, BoundaryVerdict, CertifiedFinding, ComplexityIr,
+    DiffReport, FindingKind, IrNode, MultiAxisCost, NodeRole, ParetoDiffVerdict, SpecContext,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+/// Exact fixed-point reachability from `ir.roots` (`CodeGraph.reachable`).
+pub fn reachable_nodes(ir: &ComplexityIr) -> HashSet<String> {
+    let node_map: HashMap<&str, &IrNode> =
+        ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+
+    for r in &ir.roots {
+        if node_map.contains_key(r.as_str()) && visited.insert(r.clone()) {
+            queue.push_back(r.clone());
+        }
+    }
+
+    while let Some(u) = queue.pop_front() {
+        if let Some(node) = node_map.get(u.as_str()) {
+            for dep in &node.deps {
+                if node_map.contains_key(dep.as_str()) && visited.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+    }
+    visited
+}
+
+/// Bounded transitive volatility propagation (`Models/Architecture.lean`: `propagatedVolatility`).
+/// * Encapsulating node (`leaky == false`): firewall caps effective volatility at `node.volatility`.
+/// * Leaky node (`leaky == true`): propagates downstream effective volatility upward.
+pub fn propagated_volatility(ir: &ComplexityIr) -> HashMap<String, u64> {
+    let active: HashSet<&str> = ir.nodes.iter().map(|n| n.id.as_str()).collect();
+    let mut cur: HashMap<String, u64> = ir
+        .nodes
+        .iter()
+        .map(|n| (n.id.clone(), n.volatility))
+        .collect();
+
+    let steps = ir.nodes.len();
+    for _ in 0..steps {
+        let mut next = HashMap::with_capacity(cur.len());
+        let mut changed = false;
+        for n in &ir.nodes {
+            let val = if n.leaky {
+                let dep_sum: u64 = n
+                    .deps
+                    .iter()
+                    .filter(|d| active.contains(d.as_str()))
+                    .map(|d| cur.get(d).copied().unwrap_or(0))
+                    .fold(0u64, |acc, x| acc.saturating_add(x));
+                n.volatility.saturating_add(dep_sum).min(1000)
+            } else {
+                n.volatility
+            };
+            if cur.get(&n.id).copied() != Some(val) {
+                changed = true;
+            }
+            next.insert(n.id.clone(), val);
+        }
+        cur = next;
+        if !changed {
+            break;
+        }
+    }
+    cur
+}
+
+/// Architectural complexity cost (`ArchGraph.archCost` with propagated volatility):
+/// `∑ u ∈ nodes, (impl_cost(u) + ∑ v ∈ deps(u) ∩ nodes, (surface(v) + eff_volatility(v)))`.
+pub fn arch_cost(ir: &ComplexityIr) -> u64 {
+    let eff_vol = propagated_volatility(ir);
+    let node_map: HashMap<&str, &IrNode> =
+        ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+    ir.nodes
+        .iter()
+        .map(|u| {
+            let coupling: u64 = u
+                .deps
+                .iter()
+                .filter_map(|v| node_map.get(v.as_str()))
+                .map(|target| {
+                    target
+                        .surface
+                        .saturating_add(eff_vol.get(&target.id).copied().unwrap_or(0))
+                })
+                .fold(0u64, |a, b| a.saturating_add(b));
+            u.impl_cost.saturating_add(coupling)
+        })
+        .fold(0u64, |a, b| a.saturating_add(b))
+}
+
+/// Compute multi-axis complexity vector (`MultiAxisSystem`: Code × Ops × Cognitive).
+pub fn multi_axis_cost(ir: &ComplexityIr) -> MultiAxisCost {
+    let eff_vol = propagated_volatility(ir);
+    let node_map: HashMap<&str, &IrNode> =
+        ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+    let code: u64 = ir
+        .nodes
+        .iter()
+        .map(|n| n.impl_cost)
+        .fold(0u64, |a, b| a.saturating_add(b));
+
+    let cognitive: u64 = ir
+        .nodes
+        .iter()
+        .map(|u| {
+            u.deps
+                .iter()
+                .filter_map(|v| node_map.get(v.as_str()))
+                .map(|t| {
+                    t.surface
+                        .saturating_add(eff_vol.get(&t.id).copied().unwrap_or(0))
+                })
+                .fold(0u64, |a, b| a.saturating_add(b))
+        })
+        .fold(0u64, |a, b| a.saturating_add(b));
+
+    MultiAxisCost {
+        code,
+        ops: ir.ops_cost,
+        cognitive,
+    }
+}
+
+/// Check `ArchGraph.IsInlineablePort`: active pure `Port`, non-root, non-self-looping,
+/// and carrying no non-functional protection aspects.
+pub fn is_inlineable_port(ir: &ComplexityIr, port_id: &str) -> bool {
+    let Some(node) = ir.nodes.iter().find(|n| n.id == port_id) else {
+        return false;
+    };
+    node.role == NodeRole::Port
+        && node.protected_aspects.is_empty()
+        && !ir.roots.iter().any(|r| r == port_id)
+        && !node.deps.iter().any(|d| d == port_id)
+}
+
+/// Exact port-inlining transformation (`ArchGraph.inlinePort`).
+pub fn inline_port(ir: &ComplexityIr, port_id: &str) -> ComplexityIr {
+    let active: HashSet<&str> = ir.nodes.iter().map(|n| n.id.as_str()).collect();
+    let port_targets: Vec<String> = ir
+        .nodes
+        .iter()
+        .find(|n| n.id == port_id)
+        .map(|p| {
+            p.deps
+                .iter()
+                .filter(|d| active.contains(d.as_str()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut new_nodes: Vec<IrNode> = Vec::with_capacity(ir.nodes.len());
+    for n in &ir.nodes {
+        if n.id == port_id {
+            continue;
+        }
+        let mut updated = n.clone();
+        if updated.deps.iter().any(|d| d == port_id) {
+            let mut dep_set: BTreeSet<String> = updated
+                .deps
+                .into_iter()
+                .filter(|d| d != port_id)
+                .collect();
+            for t in &port_targets {
+                if t != &updated.id {
+                    dep_set.insert(t.clone());
+                }
+            }
+            updated.deps = dep_set.into_iter().collect();
+        }
+        new_nodes.push(updated);
+    }
+
+    let mut next = ir.clone();
+    next.nodes = new_nodes;
+    next
+}
+
+/// Remove a single dead node from the IR (used sequentially in `ReductionChain`).
+fn remove_node(ir: &ComplexityIr, node_id: &str) -> ComplexityIr {
+    let mut next = ir.clone();
+    next.nodes.retain(|n| n.id != node_id);
+    for n in &mut next.nodes {
+        n.deps.retain(|d| d != node_id);
+    }
+    next
+}
+
+/// Run the full certified analysis and evaluate `ComplexityPolicy` (`Policy.lean`).
+///
+/// Findings are constructed along a sequential **composable `ReductionChain`** so savings
+/// never double-count overlapping simplifications and obey exact Debt Conservation:
+/// `accepted_savings + actionable_savings == total_certified_savings`.
+pub fn analyze(
+    ir: &ComplexityIr,
+    spec: &ComplexitySpec,
+    policy: &ComplexityPolicy,
+) -> AnalysisReport {
+    let initial_arch_cost = arch_cost(ir);
+    let initial_axes = multi_axis_cost(ir);
+    let initial_scalar = initial_axes.scalarize(&policy.axis_weights);
+    let initial_reachable = reachable_nodes(ir);
+    let accepted_ids = policy.accepted_ids();
+
+    let mut working = ir.clone();
+    let mut findings: Vec<CertifiedFinding> = Vec::new();
+    let mut protected_ports: Vec<String> = Vec::new();
+
+    // Step 1: Certified Dead-Module Elimination (`Models/CallGraph.lean`).
+    let dead_candidates: Vec<String> = working
+        .nodes
+        .iter()
+        .filter(|n| {
+            !initial_reachable.contains(&n.id)
+                && n.protected_aspects.is_empty()
+                && n.impl_cost > 0
+        })
+        .map(|n| n.id.clone())
+        .collect();
+
+    for dead_id in dead_candidates {
+        let before = arch_cost(&working);
+        let after_ir = remove_node(&working, &dead_id);
+        let after = arch_cost(&after_ir);
+        if after < before {
+            let savings = before - after;
+            let fid = format!("dead:{dead_id}");
+            let is_accepted = accepted_ids.contains(fid.as_str());
+            findings.push(CertifiedFinding {
+                id: fid,
+                kind: FindingKind::DeadModule,
+                node_id: dead_id.clone(),
+                savings,
+                confidence: ir.confidence,
+                accepted: is_accepted,
+                reason: format!(
+                    "Unreachable from entry-point roots; pruning saves {savings} complexity units."
+                ),
+            });
+            working = after_ir;
+        }
+    }
+
+    // Step 2: Certified Port/Wrapper Inlining (`Models/Architecture.lean`).
+    // Automatically protects justified Hexagonal ports where inlining increases `arch_cost`.
+    let port_candidates: Vec<String> = working
+        .nodes
+        .iter()
+        .filter(|n| n.role == NodeRole::Port)
+        .map(|n| n.id.clone())
+        .collect();
+
+    for port_id in port_candidates {
+        if !is_inlineable_port(&working, &port_id) {
+            protected_ports.push(port_id);
+            continue;
+        }
+        let before = arch_cost(&working);
+        let inlined_ir = inline_port(&working, &port_id);
+        let after = arch_cost(&inlined_ir);
+        if after < before {
+            let savings = before - after;
+            let fid = format!("shallow-port:{port_id}");
+            let is_accepted = accepted_ids.contains(fid.as_str());
+            findings.push(CertifiedFinding {
+                id: fid,
+                kind: FindingKind::ShallowPort,
+                node_id: port_id.clone(),
+                savings,
+                confidence: ir.confidence,
+                accepted: is_accepted,
+                reason: format!(
+                    "Shallow/unjustified port wrapper; inlining lowers arch_cost from {before} to {after} (saves {savings})."
+                ),
+            });
+            working = inlined_ir;
+        } else {
+            // Formally protected by `inlinePortReduction_protects_justified`!
+            protected_ports.push(port_id);
+        }
+    }
+
+    // Step 3: Retired Feature-Flag Specialization (`Core.optimal_becomes_extrinsic_on_retirement`
+    // + `Boundary.specialization_savings_le_internalExtrinsic`).
+    let mut active_flags_set: BTreeSet<String> = BTreeSet::new();
+    for node in &working.nodes {
+        for flag in &node.flag_refs {
+            if let Some(flag_spec) = spec.feature_flags.get(&flag.name) {
+                match flag_spec.status {
+                    FlagStatus::ActiveAb => {
+                        active_flags_set.insert(flag.name.clone());
+                    }
+                    FlagStatus::Retired => {
+                        let fid = format!("retired-flag:{}:{}", flag.name, node.id);
+                        let is_accepted = accepted_ids.contains(fid.as_str());
+                        findings.push(CertifiedFinding {
+                            id: fid,
+                            kind: FindingKind::RetiredFeatureFlag,
+                            node_id: node.id.clone(),
+                            savings: flag.branch_cost,
+                            confidence: ir.confidence,
+                            accepted: is_accepted,
+                            reason: format!(
+                                "Feature flag '{}' is marked retired in spec.yaml; specializing removes {} units of extrinsic branching.",
+                                flag.name, flag.branch_cost
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Exact Debt Conservation (`acceptedSavings + actionableSavings == totalSavings`).
+    let total_certified_savings: u64 = findings.iter().map(|f| f.savings).sum();
+    let accepted_savings: u64 = findings
+        .iter()
+        .filter(|f| f.accepted)
+        .map(|f| f.savings)
+        .sum();
+    let actionable_savings: u64 = findings
+        .iter()
+        .filter(|f| !f.accepted)
+        .map(|f| f.savings)
+        .sum();
+    debug_assert_eq!(accepted_savings + actionable_savings, total_certified_savings);
+
+    let passes_policy = actionable_savings <= policy.allowance;
+
+    AnalysisReport {
+        root: ir.root.clone(),
+        boundary_mode: ir.boundary_mode,
+        confidence: ir.confidence,
+        node_count: ir.nodes.len(),
+        reachable_count: initial_reachable.len(),
+        total_arch_cost: initial_arch_cost,
+        axes: initial_axes,
+        scalar_cost: initial_scalar,
+        total_certified_savings,
+        accepted_savings,
+        actionable_savings,
+        allowance: policy.allowance,
+        passes_policy,
+        findings,
+        protected_ports,
+        active_flags: active_flags_set.into_iter().collect(),
+    }
+}
+
+/// Inspect a single module/port and return its exact architectural metrics and verdict.
+pub fn explain_boundary(ir: &ComplexityIr, node_id: &str) -> Option<BoundaryExplanation> {
+    let node = ir.nodes.iter().find(|n| n.id == node_id)?;
+    let eff_vol = propagated_volatility(ir);
+    let active: HashSet<&str> = ir.nodes.iter().map(|n| n.id.as_str()).collect();
+
+    let consumers_n = ir
+        .nodes
+        .iter()
+        .filter(|u| u.id != node_id && u.deps.iter().any(|d| d == node_id))
+        .count();
+    let adapters_m = node
+        .deps
+        .iter()
+        .filter(|d| active.contains(d.as_str()) && d.as_str() != node_id)
+        .count();
+
+    let current_arch_cost = arch_cost(ir);
+    let prop_vol = eff_vol.get(node_id).copied().unwrap_or(node.volatility);
+
+    if !node.protected_aspects.is_empty() {
+        return Some(BoundaryExplanation {
+            node_id: node.id.clone(),
+            role: node.role,
+            consumers_n,
+            adapters_m,
+            port_ceremony: node.impl_cost,
+            port_surface: node.surface,
+            port_volatility: node.volatility,
+            propagated_volatility: prop_vol,
+            leaky: node.leaky,
+            protected_aspects: node.protected_aspects.clone(),
+            current_arch_cost,
+            inlined_arch_cost: None,
+            verdict: BoundaryVerdict::ProtectedNonFunctional,
+            explanation: format!(
+                "Protected by non-functional boundary aspects ({:?}); functional-only inlining is disallowed.",
+                node.protected_aspects
+            ),
+        });
+    }
+
+    if node.role != NodeRole::Port {
+        return Some(BoundaryExplanation {
+            node_id: node.id.clone(),
+            role: node.role,
+            consumers_n,
+            adapters_m,
+            port_ceremony: node.impl_cost,
+            port_surface: node.surface,
+            port_volatility: node.volatility,
+            propagated_volatility: prop_vol,
+            leaky: node.leaky,
+            protected_aspects: Vec::new(),
+            current_arch_cost,
+            inlined_arch_cost: None,
+            verdict: BoundaryVerdict::ConcreteModule,
+            explanation: "Concrete module (not a pure forwarding port/interface).".to_string(),
+        });
+    }
+
+    if !is_inlineable_port(ir, node_id) {
+        return Some(BoundaryExplanation {
+            node_id: node.id.clone(),
+            role: node.role,
+            consumers_n,
+            adapters_m,
+            port_ceremony: node.impl_cost,
+            port_surface: node.surface,
+            port_volatility: node.volatility,
+            propagated_volatility: prop_vol,
+            leaky: node.leaky,
+            protected_aspects: Vec::new(),
+            current_arch_cost,
+            inlined_arch_cost: None,
+            verdict: BoundaryVerdict::ProtectedHexagonalPort,
+            explanation: "Port is an entry-point root or recursive boundary; protected from inlining."
+                .to_string(),
+        });
+    }
+
+    let inlined_cost = arch_cost(&inline_port(ir, node_id));
+    if inlined_cost < current_arch_cost {
+        let savings = current_arch_cost - inlined_cost;
+        Some(BoundaryExplanation {
+            node_id: node.id.clone(),
+            role: node.role,
+            consumers_n,
+            adapters_m,
+            port_ceremony: node.impl_cost,
+            port_surface: node.surface,
+            port_volatility: node.volatility,
+            propagated_volatility: prop_vol,
+            leaky: node.leaky,
+            protected_aspects: Vec::new(),
+            current_arch_cost,
+            inlined_arch_cost: Some(inlined_cost),
+            verdict: BoundaryVerdict::ShallowWrapperBloat,
+            explanation: format!(
+                "Inlining reduces arch_cost from {current_arch_cost} to {inlined_cost} (saves {savings}). N={consumers_n}, M={adapters_m}, ceremony={}, surface={}, leaky={}.",
+                node.impl_cost, node.surface, node.leaky
+            ),
+        })
+    } else {
+        let delta = inlined_cost - current_arch_cost;
+        Some(BoundaryExplanation {
+            node_id: node.id.clone(),
+            role: node.role,
+            consumers_n,
+            adapters_m,
+            port_ceremony: node.impl_cost,
+            port_surface: node.surface,
+            port_volatility: node.volatility,
+            propagated_volatility: prop_vol,
+            leaky: node.leaky,
+            protected_aspects: Vec::new(),
+            current_arch_cost,
+            inlined_arch_cost: Some(inlined_cost),
+            verdict: BoundaryVerdict::ProtectedHexagonalPort,
+            explanation: format!(
+                "Justified architectural boundary: inlining would increase arch_cost by {delta} ({current_arch_cost} -> {inlined_cost}). N={consumers_n}, M={adapters_m}, surface={}, eff_vol={prop_vol}.",
+                node.surface
+            ),
+        })
+    }
+}
+
+/// Diff accounting between a base IR and head IR (`Delta.lean` + `MultiAxis.lean`).
+pub fn diff_irs(
+    base_ir: &ComplexityIr,
+    head_ir: &ComplexityIr,
+    base_spec: &ComplexitySpec,
+    head_spec: &ComplexitySpec,
+    policy: &ComplexityPolicy,
+) -> DiffReport {
+    let base_report = analyze(base_ir, base_spec, policy);
+    let head_report = analyze(head_ir, head_spec, policy);
+
+    let pareto_verdict = if head_report.axes == base_report.axes {
+        ParetoDiffVerdict::NoChange
+    } else if head_report.axes.pareto_dominates(&base_report.axes) {
+        ParetoDiffVerdict::ParetoImprovement
+    } else if base_report.axes.pareto_dominates(&head_report.axes) {
+        ParetoDiffVerdict::ParetoRegression
+    } else {
+        ParetoDiffVerdict::ComplexityShiftingTradeoff
+    };
+
+    let base_ids: HashSet<&str> = base_report
+        .findings
+        .iter()
+        .map(|f| f.id.as_str())
+        .collect();
+    let head_ids: HashSet<&str> = head_report
+        .findings
+        .iter()
+        .map(|f| f.id.as_str())
+        .collect();
+
+    let new_unwaived_finding_ids: Vec<String> = head_report
+        .findings
+        .iter()
+        .filter(|f| !f.accepted && !base_ids.contains(f.id.as_str()))
+        .map(|f| f.id.clone())
+        .collect();
+
+    let resolved_finding_ids: Vec<String> = base_report
+        .findings
+        .iter()
+        .filter(|f| !head_ids.contains(f.id.as_str()))
+        .map(|f| f.id.clone())
+        .collect();
+
+    DiffReport {
+        base_arch_cost: base_report.total_arch_cost,
+        head_arch_cost: head_report.total_arch_cost,
+        arch_cost_delta: head_report.total_arch_cost as i64 - base_report.total_arch_cost as i64,
+        base_axes: base_report.axes,
+        head_axes: head_report.axes,
+        pareto_verdict,
+        base_scalar_cost: base_report.scalar_cost,
+        head_scalar_cost: head_report.scalar_cost,
+        scalar_delta: head_report.scalar_cost as i64 - base_report.scalar_cost as i64,
+        new_unwaived_finding_ids,
+        resolved_finding_ids,
+        head_passes_policy: head_report.passes_policy,
+    }
+}
+
+/// Direction B helper: extract structured spec context & draft `.complexity/spec.yaml`
+/// from a codebase without an existing spec.
+pub fn extract_spec_context(ir: &ComplexityIr) -> SpecContext {
+    let mut detected_flags = BTreeSet::new();
+    let mut detected_ports = Vec::new();
+    let mut high_volatility_modules = Vec::new();
+    let mut protected_candidates = Vec::new();
+
+    for n in &ir.nodes {
+        for f in &n.flag_refs {
+            detected_flags.insert(f.name.clone());
+        }
+        if n.role == NodeRole::Port {
+            detected_ports.push(n.id.clone());
+        }
+        if n.volatility >= 3 {
+            high_volatility_modules.push((n.id.clone(), n.volatility));
+        }
+        if !n.protected_aspects.is_empty() {
+            protected_candidates.push((n.id.clone(), n.protected_aspects.clone()));
+        }
+    }
+
+    let mut feature_flags = BTreeMap::new();
+    for f in &detected_flags {
+        feature_flags.insert(
+            f.clone(),
+            crate::config::FeatureFlagSpec {
+                status: FlagStatus::ActiveAb,
+                active_value: None,
+                owner: None,
+                expires: None,
+            },
+        );
+    }
+
+    let protected_paths = protected_candidates
+        .iter()
+        .map(|(p, aspects)| crate::config::ProtectedPathSpec {
+            path: p.clone(),
+            aspects: aspects.clone(),
+            reason: Some("Auto-detected non-functional invariant".to_string()),
+        })
+        .collect();
+
+    let draft_spec = ComplexitySpec {
+        boundary_mode: ir.boundary_mode,
+        entry_points: ir.roots.clone(),
+        protected_paths,
+        feature_flags,
+        volatility_axes: BTreeMap::new(),
+    };
+    let draft_spec_yaml = serde_yaml::to_string(&draft_spec).unwrap_or_default();
+
+    SpecContext {
+        boundary_mode: ir.boundary_mode,
+        inferred_entry_points: ir.roots.clone(),
+        detected_flags,
+        detected_ports,
+        high_volatility_modules,
+        protected_candidates,
+        draft_spec_yaml,
+    }
+}

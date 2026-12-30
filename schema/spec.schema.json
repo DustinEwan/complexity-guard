@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://code-complexity.local/schema/spec.schema.json",
+  "title": "ComplexitySpec",
+  "description": "Repo-local specification (.complexity/spec.yaml) defining intrinsic requirements, observation boundaries, active/retired feature flags, protected non-functional paths, and declared volatility axes.",
+  "type": "object",
+  "properties": {
+    "boundary_mode": {
+      "type": "string",
+      "enum": ["closed_world", "open_world"],
+      "default": "closed_world"
+    },
+    "entry_points": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Explicit entry-point module paths (relative to repo root). Auto-inferred if omitted."
+    },
+    "protected_paths": {
+      "type": "array",
+      "description": "Modules carrying non-functional invariants (obsFunc x obsSLA) protected from functional-only simplification.",
+      "items": {
+        "type": "object",
+        "required": ["path", "aspects"],
+        "properties": {
+          "path": { "type": "string" },
+          "aspects": {
+            "type": "array",
+            "items": { "type": "string", "enum": ["perf", "fault_tolerance", "crypto", "concurrency"] }
+          },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "feature_flags": {
+      "type": "object",
+      "description": "Feature flag lifecycle declarations. Active flags are intrinsic; retired flags flip to extrinsic.",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["status"],
+        "properties": {
+          "status": { "type": "string", "enum": ["active_ab", "retired"] },
+          "active_value": { "type": "boolean" },
+          "owner": { "type": "string" },
+          "expires": { "type": "string" }
+        }
+      }
+    },
+    "volatility_axes": {
+      "type": "object",
+      "description": "Declared intrinsic volatility weights by module path prefix (supplements git churn).",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["volatility"],
+        "properties": {
+          "volatility": { "type": "integer", "minimum": 0 },
+          "reason": { "type": "string" }
+        }
+      }
+    }
+  }
+}

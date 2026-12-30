@@ -1,55 +1,51 @@
 # CodeComplexity
 
-A Lean 4 (Mathlib) formalization of **intrinsic vs. extrinsic software complexity**, structured with a strict separation between:
-
-1. **`CodeComplexity`** — the pure, unified general specification and reusable certified checker frameworks (no ad-hoc edge-case clutter).
-2. **`Examples`** — concrete software-engineering scenarios that exercise the general theorems end-to-end to validate correctness.
-
-## Core Model
-
-Given a `ComplexitySystem Impl Problem` with faithfulness relation `Satisfies : Impl → Problem → Prop` and finite non-negative complexity measure `cost : Impl → NNReal`:
-
-- **Intrinsic complexity** of problem $P$ (including operational constraints such as scale, latency, compliance, multi-tenancy, and active A/B requirements):
-  $$I(P) = \inf \{ C(i) \mid \text{Satisfies}(i, P) \} \in \mathbb{R}_{\ge 0}^\infty$$
-- **Extrinsic complexity** of implementation $i$ relative to $P$:
-  $$E(i, P) = C(i) - I(P)$$
-
-### Unifying Spec-Driven and Spec-Free Analysis
-
-Given an **observation boundary** $O : \text{Impl} \to \text{Behavior}$ (equality or behavioral refinement preorder $O(i) \le O(j)$), code $i$ induces a canonical behavioral spec. For any external specification $P$ respecting $O$ and satisfied by $i$:
-
-$$C(i) = \underbrace{I(P)}_{\text{intrinsic}} \;+\; \underbrace{\bigl(I_O(i) - I(P)\bigr)}_{\text{spec-excess / gold-plating}} \;+\; \underbrace{\bigl(C(i) - I_O(i)\bigr)}_{\text{internal bloat}}$$
+A Lean 4 + Mathlib formalization of **intrinsic vs. extrinsic software complexity**, paired with a Tree-sitter + Git Rust analyzer (`cx` CLI + MCP server) built directly against the formal specification.
 
 ## Repository Layout
 
-### 1. General Specification (`CodeComplexity/`)
+```text
+code_complexity/
+├── formal/          # Lean 4 + Mathlib general specification (CodeComplexity/) & exercises (Examples/)
+├── schema/          # Shared JSON schemas: ComplexityIR, .complexity/spec.yaml, .complexity/policy.yaml
+├── analyzer/        # Rust CLI (`cx`) + stdio MCP server (`cx mcp`) for TypeScript, Rust, and Python
+└── README.md
+```
 
-| Module | Contents |
-|---|---|
-| `CodeComplexity/Core.lean` | `ComplexitySystem`, `intrinsic`, `extrinsic`, `IsOptimal`, exact additive decomposition, faithfulness lower bound, spec-strengthening monotonicity, **requirement retirement** (`optimal_becomes_extrinsic_on_retirement`), discrete optimal attainment. |
-| `CodeComplexity/Boundary.lean` | Observation boundaries, canonical spec extraction, 3-way decomposition, boundary coarsening, **domain-restricted observation & specialization** (`restrictDomain`, `specialization_savings_le_internalExtrinsic`), syntactic spec trap, substrate/tooling overhead split. |
-| `CodeComplexity/Refinement.lean` | Preorder observation boundaries (`O i ≤ O j`) for performance/SLA & non-determinism, `RefinementWitness`, multi-aspect boundary products (`O₁ × O₂`). |
-| `CodeComplexity/Witness.lean` | `ExtrinsicWitness`, spec-free `InternalWitness`, universal lifting to unknown specs, `SoundReduction` (zero-false-positive detector rules & combinators), prevention via `LocallyMinimal` and `IsNecessary`. |
-| `CodeComplexity/Delta.lean` | PR/agent edit accounting (same-spec refactoring, behavior-preserving edit guard, spec-evolution bloat criterion), problem conjunction & subadditivity. |
-| `CodeComplexity/MultiAxis.lean` | Multi-axis (Pareto) complexity (`Code × Ops × Runtime × Cognitive`), universal soundness of Pareto witnesses across all positive policy weights, complexity-shifting theorem. |
-| `CodeComplexity/Policy.lean` | Governance policies separating truth from enforcement: composable `ReductionChain` findings (zero double-counting), explicit waivers (`accepted`), allowance thresholds (`allowance`), debt conservation, zero-allowance CI ratchet theorem. |
-| `CodeComplexity/Models/CallGraph.lean` | Weighted call/dependency graph IR, executable reachability & certified `deadCodeReduction`, export-vs-caller boundary coarsening. |
-| `CodeComplexity/Models/StateMachine.lean` | Deterministic Moore machine IR with infinite trace semantics and executable proof-carrying bisimulation quotient checker (`checkQuotientCert`, `checkQuotientCert_sound`). |
-| `CodeComplexity/Models/Architecture.lean` | Architectural boundary IR unifying ceremony, exposed interface surface (Parnas/Ousterhout), volatility blast radius, transitive leakiness (`propagatedVolatility`), Master Boundary Theorem, and certified `inlinePortReduction`. |
+## 1. Formal Specification (`formal/`)
 
-### 2. Concrete Exercises (`Examples/`)
-
-| Module | What It Exercises |
-|---|---|
-| `Examples/Coupling.lean` | Strict superadditivity under cross-cutting coupling (`Delta.IsConjunction`). |
-| `Examples/BoundaryBlindness.lean` | Systems SIMD / aerospace TMR protection via `Refinement.prodBoundary`. |
-| `Examples/LibraryCatalog.lean` | On-Prem vs. SaaS Library Catalog (`Core.Refines`, `extrinsic_strict_anti`, `CallGraph.deadCodeReduction`). |
-| `Examples/RedundantStates.lean` | Reachable redundant states verified by `StateMachine.checkQuotientCert` via `decide`. |
-| `Examples/HexagonalPort.lean` | Justified deep Hexagonal port (protected) vs. cargo-cult shallow mirror (flagged) + encapsulating vs. leaky firewall (`Architecture`). |
-| `Examples/FeatureFlagLifecycle.lean` | A/B feature flag flipping from intrinsic (`E = 0`) to extrinsic (`E = 5`) on spec retirement (`Core`), domain specialization unifying retired flags & speculative generics (`Boundary`), and CI ratchet vs. temporary waiver (`Policy`). |
-
-## Build
+- **`CodeComplexity`** — pure, unified general theory (zero ad-hoc edge cases):
+  - `Core.lean`: `ComplexitySystem`, `intrinsic`, `extrinsic`, `IsOptimal`, exact additive decomposition, faithfulness lower bound, spec strengthening, requirement retirement (`optimal_becomes_extrinsic_on_retirement`), discrete attainment.
+  - `Boundary.lean`: Observation boundaries, canonical spec extraction, 3-way decomposition (`I + E_excess + E_int`), boundary coarsening, domain-restricted observation & specialization (`restrictDomain`), syntactic spec trap, substrate overhead split.
+  - `Refinement.lean`: Preorder boundaries (`O i ≤ O j`) for SLAs/non-determinism, `RefinementWitness`, multi-aspect boundary products (`O₁ × O₂`).
+  - `Witness.lean`: `ExtrinsicWitness`, spec-free `InternalWitness`, universal lifting, zero-false-positive `SoundReduction`, `LocallyMinimal`, `IsNecessary`.
+  - `Delta.lean`: Edit/diff accounting, behavior-preserving edit guard, spec-evolution bloat criterion, conjunction subadditivity.
+  - `MultiAxis.lean`: Multi-axis (Pareto) complexity, universal soundness of Pareto witnesses, complexity-shifting theorem.
+  - `Policy.lean`: Composable `ReductionChain` findings (zero double-counting), explicit waivers, allowance thresholds, debt conservation, zero-allowance CI ratchet.
+  - `Models/{CallGraph,StateMachine,Architecture}.lean`: Reusable IRs and certified checkers (dead-code elimination, proof-carrying bisimulation quotient checker, Hexagonal port vs. shallow wrapper boundary model with transitive leakiness).
+- **`Examples`** — concrete exercises validating the general spec (`Coupling`, `BoundaryBlindness`, `LibraryCatalog`, `RedundantStates`, `HexagonalPort`, `FeatureFlagLifecycle`).
 
 ```bash
-lake build
+cd formal && lake build
+```
+
+## 2. Analyzer CLI & MCP Server (`analyzer/`)
+
+Implements the formal IR and certified detectors across **TypeScript, Rust, and Python** via Tree-sitter + Git churn/co-change analysis, with optional repo-local `.complexity/spec.yaml` and `.complexity/policy.yaml`.
+
+```bash
+cd analyzer
+cargo test
+
+# Analyze a repository (zero-config spec-free mode, or with .complexity/{spec,policy}.yaml)
+cargo run -- analyze /path/to/repo
+
+# Explain whether a port/interface is a protected Hexagonal boundary or shallow wrapper
+cargo run -- explain-boundary src/bookPort.ts /path/to/repo
+
+# Draft .complexity/spec.yaml from a repo without a spec
+cargo run -- extract-spec /path/to/repo --write
+
+# Start stdio MCP server for coding agents
+cargo run -- mcp
 ```

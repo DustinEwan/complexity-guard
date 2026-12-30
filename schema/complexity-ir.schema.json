@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://code-complexity.local/schema/complexity-ir.schema.json",
+  "title": "ComplexityIR",
+  "description": "Language-agnostic intermediate representation mirroring formal/CodeComplexity (CodeGraph, ArchGraph, MultiAxisSystem, Boundary).",
+  "type": "object",
+  "required": ["schema_version", "root", "boundary_mode", "confidence", "roots", "nodes", "ops_cost"],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0.0" },
+    "root": { "type": "string" },
+    "boundary_mode": {
+      "type": "string",
+      "enum": ["closed_world", "open_world"],
+      "description": "closed_world for apps/services (callers are internal); open_world for public libraries/SDKs (all exports are observable)."
+    },
+    "confidence": {
+      "type": "string",
+      "enum": ["module_graph", "scip_certified", "heuristic_syntax"]
+    },
+    "roots": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Entry-point node IDs defining the observation boundary."
+    },
+    "ops_cost": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Operational/deployment topology complexity (Dockerfiles, K8s manifests, Terraform, CI workflows)."
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "path", "language", "role", "impl_cost", "surface", "volatility", "leaky", "deps"],
+        "properties": {
+          "id": { "type": "string" },
+          "path": { "type": "string" },
+          "language": { "type": "string", "enum": ["typescript", "rust", "python"] },
+          "role": { "type": "string", "enum": ["concrete", "port"] },
+          "impl_cost": { "type": "integer", "minimum": 0 },
+          "surface": { "type": "integer", "minimum": 0 },
+          "volatility": { "type": "integer", "minimum": 0 },
+          "leaky": { "type": "boolean" },
+          "deps": { "type": "array", "items": { "type": "string" } },
+          "protected_aspects": {
+            "type": "array",
+            "items": { "type": "string", "enum": ["perf", "fault_tolerance", "crypto", "concurrency"] }
+          },
+          "flag_refs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "branch_cost"],
+              "properties": {
+                "name": { "type": "string" },
+                "branch_cost": { "type": "integer", "minimum": 1 }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

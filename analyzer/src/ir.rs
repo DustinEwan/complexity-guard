@@ -1,0 +1,249 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+pub const IR_SCHEMA_VERSION: &str = "1.0.0";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    Typescript,
+    Rust,
+    Python,
+}
+
+/// Architectural role mirroring `CodeComplexity.Models.NodeRole`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeRole {
+    Concrete,
+    Port,
+}
+
+/// Closed-world (app/service) vs. open-world (public library/SDK).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundaryMode {
+    #[default]
+    ClosedWorld,
+    OpenWorld,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Confidence {
+    ModuleGraph,
+    ScipCertified,
+    HeuristicSyntax,
+}
+
+/// Non-functional observable aspects (`Refinement.prodBoundary`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectedAspect {
+    Perf,
+    FaultTolerance,
+    Crypto,
+    Concurrency,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlagRef {
+    pub name: String,
+    pub branch_cost: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrNode {
+    pub id: String,
+    pub path: String,
+    pub language: Language,
+    pub role: NodeRole,
+    pub impl_cost: u64,
+    pub surface: u64,
+    pub volatility: u64,
+    pub leaky: bool,
+    pub deps: Vec<String>,
+    #[serde(default)]
+    pub protected_aspects: Vec<ProtectedAspect>,
+    #[serde(default)]
+    pub flag_refs: Vec<FlagRef>,
+}
+
+/// Language-agnostic IR mirroring `CodeGraph` and `ArchGraph` in `formal/CodeComplexity/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComplexityIr {
+    pub schema_version: String,
+    pub root: String,
+    pub boundary_mode: BoundaryMode,
+    pub confidence: Confidence,
+    pub roots: Vec<String>,
+    pub ops_cost: u64,
+    pub nodes: Vec<IrNode>,
+}
+
+/// Multi-axis complexity vector mirroring `MultiAxisSystem` (`Code × Ops × Cognitive`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MultiAxisCost {
+    pub code: u64,
+    pub ops: u64,
+    pub cognitive: u64,
+}
+
+/// Strictly positive axis weights mirroring `MultiAxisSystem.PosWeights`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AxisWeights {
+    #[serde(default = "default_code_weight")]
+    pub code: u64,
+    #[serde(default = "default_ops_weight")]
+    pub ops: u64,
+    #[serde(default = "default_cognitive_weight")]
+    pub cognitive: u64,
+}
+
+fn default_code_weight() -> u64 {
+    1
+}
+fn default_ops_weight() -> u64 {
+    2
+}
+fn default_cognitive_weight() -> u64 {
+    1
+}
+
+impl Default for AxisWeights {
+    fn default() -> Self {
+        Self {
+            code: 1,
+            ops: 2,
+            cognitive: 1,
+        }
+    }
+}
+
+impl MultiAxisCost {
+    /// Strict Pareto dominance (`MultiAxisSystem.ParetoDominates`):
+    /// `self` is `≤ other` on every axis and `< other` on at least one axis.
+    pub fn pareto_dominates(&self, other: &Self) -> bool {
+        let le_all = self.code <= other.code
+            && self.ops <= other.ops
+            && self.cognitive <= other.cognitive;
+        let lt_any =
+            self.code < other.code || self.ops < other.ops || self.cognitive < other.cognitive;
+        le_all && lt_any
+    }
+
+    /// Weighted scalarization (`MultiAxisSystem.scalarize`).
+    pub fn scalarize(&self, w: &AxisWeights) -> u64 {
+        w.code
+            .saturating_mul(self.code)
+            .saturating_add(w.ops.saturating_mul(self.ops))
+            .saturating_add(w.cognitive.saturating_mul(self.cognitive))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingKind {
+    DeadModule,
+    ShallowPort,
+    RetiredFeatureFlag,
+}
+
+/// A single step in a composable `ReductionChain` (`formal/CodeComplexity/Policy.lean`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertifiedFinding {
+    pub id: String,
+    pub kind: FindingKind,
+    pub node_id: String,
+    pub savings: u64,
+    pub confidence: Confidence,
+    pub accepted: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundaryVerdict {
+    ProtectedHexagonalPort,
+    ProtectedNonFunctional,
+    ShallowWrapperBloat,
+    ConcreteModule,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundaryExplanation {
+    pub node_id: String,
+    pub role: NodeRole,
+    pub consumers_n: usize,
+    pub adapters_m: usize,
+    pub port_ceremony: u64,
+    pub port_surface: u64,
+    pub port_volatility: u64,
+    pub propagated_volatility: u64,
+    pub leaky: bool,
+    pub protected_aspects: Vec<ProtectedAspect>,
+    pub current_arch_cost: u64,
+    pub inlined_arch_cost: Option<u64>,
+    pub verdict: BoundaryVerdict,
+    pub explanation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalysisReport {
+    pub root: String,
+    pub boundary_mode: BoundaryMode,
+    pub confidence: Confidence,
+    pub node_count: usize,
+    pub reachable_count: usize,
+    pub total_arch_cost: u64,
+    pub axes: MultiAxisCost,
+    pub scalar_cost: u64,
+    /// Sum of certified savings along the composable `ReductionChain` (zero double-counting).
+    pub total_certified_savings: u64,
+    /// Explicitly waived portion of `total_certified_savings`.
+    pub accepted_savings: u64,
+    /// Unaccepted portion gated against `allowance`.
+    pub actionable_savings: u64,
+    pub allowance: u64,
+    pub passes_policy: bool,
+    pub findings: Vec<CertifiedFinding>,
+    pub protected_ports: Vec<String>,
+    pub active_flags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParetoDiffVerdict {
+    ParetoImprovement,
+    ParetoRegression,
+    ComplexityShiftingTradeoff,
+    NoChange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffReport {
+    pub base_arch_cost: u64,
+    pub head_arch_cost: u64,
+    pub arch_cost_delta: i64,
+    pub base_axes: MultiAxisCost,
+    pub head_axes: MultiAxisCost,
+    pub pareto_verdict: ParetoDiffVerdict,
+    pub base_scalar_cost: u64,
+    pub head_scalar_cost: u64,
+    pub scalar_delta: i64,
+    pub new_unwaived_finding_ids: Vec<String>,
+    pub resolved_finding_ids: Vec<String>,
+    pub head_passes_policy: bool,
+}
+
+/// Structured context returned to an agent to draft `.complexity/spec.yaml` (Direction B).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecContext {
+    pub boundary_mode: BoundaryMode,
+    pub inferred_entry_points: Vec<String>,
+    pub detected_flags: BTreeSet<String>,
+    pub detected_ports: Vec<String>,
+    pub high_volatility_modules: Vec<(String, u64)>,
+    pub protected_candidates: Vec<(String, Vec<ProtectedAspect>)>,
+    pub draft_spec_yaml: String,
+}
