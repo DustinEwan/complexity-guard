@@ -86,7 +86,7 @@ pub fn handle_request(id: Value, method: &str, params: &Value) -> JsonRpcRespons
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {} },
                 "serverInfo": {
-                    "name": "code-complexity-analyzer",
+                    "name": "complexity-guard",
                     "version": env!("CARGO_PKG_VERSION")
                 }
             }),
@@ -142,17 +142,18 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "analyze_repo",
-            "description": "Analyze a repository using Tree-sitter + Git + .complexity/{spec,policy}.yaml. Returns certified findings along a non-overlapping ReductionChain, protected Hexagonal ports, debt conservation (accepted vs. actionable), and policy gate verdict.",
+            "description": "Analyze a repository against .complexity/{spec,map,policy}.yaml. Finds unused code, retired feature flags, pass-through wrappers, dependency cycles, mixed-responsibility files/folders/requirements, and readability cap violations, and reports whether the policy gate passes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Repository path (defaults to '.')" }
+                    "path": { "type": "string", "description": "Repository path (defaults to '.')" },
+                    "no_cache": { "type": "boolean", "description": "Bypass .complexity/cache.cx incremental cache" }
                 }
             }
         },
         {
             "name": "explain_boundary",
-            "description": "Inspect a module or port node and explain whether it is a justified Hexagonal port (protected by coupling compression, information hiding, or volatility firewall) or a shallow/cargo-cult wrapper.",
+            "description": "Inspect an abstraction/boundary module and explain whether it pays for itself (reducing coupling, hiding internals, or isolating high-churn dependencies) or is an unnecessary pass-through wrapper.",
             "inputSchema": {
                 "type": "object",
                 "required": ["node_id"],
@@ -164,7 +165,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "extract_spec_context",
-            "description": "Extract entry points, detected feature flags, ports, high-churn dependencies, protected non-functional modules, and a draft .complexity/spec.yaml from a repository without a spec.",
+            "description": "Scan a repository without a spec to discover entry points, feature flags, abstraction boundaries, and high-churn dependencies, and draft an initial .complexity/spec.yaml.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -174,7 +175,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "diff_paths",
-            "description": "Compare two directory snapshots (base vs. head) to compute arch_cost delta, MultiAxis Pareto verdict (improvement vs. regression vs. complexity-shifting tradeoff), and new unwaived findings.",
+            "description": "Compare two repository snapshots (base vs. head) and report complexity changes, whether complexity improved, regressed, or shifted across axes (code/ops/cognitive), and any new unwaived findings.",
             "inputSchema": {
                 "type": "object",
                 "required": ["base_path", "head_path"],
@@ -186,7 +187,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "policy_waive",
-            "description": "Record an explicit waiver in .complexity/policy.yaml for an acknowledged extrinsic complexity finding (preserves honest acceptedSavings accounting).",
+            "description": "Record an explicit waiver in .complexity/policy.yaml for an acknowledged complexity finding with a reason and optional ADR link.",
             "inputSchema": {
                 "type": "object",
                 "required": ["finding_id", "reason"],
@@ -200,7 +201,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "policy_ratchet",
-            "description": "Freeze all current findings as explicit baseline waivers with allowance = 0 in .complexity/policy.yaml so no new unwaived extrinsic complexity can be introduced.",
+            "description": "Freeze all current findings as baseline waivers with allowance = 0 in .complexity/policy.yaml so no new unwaived complexity can be introduced.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -210,7 +211,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "verify_with_lean",
-            "description": "Extract ComplexityIR and pipe it directly into the compiled Lean 4 native verifier binary (cx-verify) for formally verified dead-code and Hexagonal port certification.",
+            "description": "Run the compiled Lean 4 verifier binary (cx-verify) against the repository's extracted dependency graph for formally checked dead-code and boundary results.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

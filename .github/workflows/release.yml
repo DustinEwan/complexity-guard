@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build cx (${{ matrix.asset }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: cx-linux-x86_64
+            ext: tar.gz
+            bin: cx
+            test: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: cx-linux-aarch64
+            ext: tar.gz
+            bin: cx
+            test: true
+          - os: macos-14
+            target: aarch64-apple-darwin
+            asset: cx-darwin-aarch64
+            ext: tar.gz
+            bin: cx
+            test: true
+          - os: macos-14
+            target: x86_64-apple-darwin
+            asset: cx-darwin-x86_64
+            ext: tar.gz
+            bin: cx
+            test: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: cx-windows-x86_64
+            ext: zip
+            bin: cx.exe
+            test: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Run tests
+        if: matrix.test
+        working-directory: analyzer
+        run: cargo test --locked
+
+      - name: Build release binary
+        working-directory: analyzer
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin cx
+
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "analyzer/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          chmod +x "dist/${{ matrix.bin }}"
+          tar -czf "${{ matrix.asset }}.${{ matrix.ext }}" -C dist "${{ matrix.bin }}"
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "analyzer/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          Compress-Archive -Path "dist/${{ matrix.bin }}" -DestinationPath "${{ matrix.asset }}.${{ matrix.ext }}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}.${{ matrix.ext }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-artifacts
+        run: sha256sum cx-* > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-artifacts/*
+          generate_release_notes: true

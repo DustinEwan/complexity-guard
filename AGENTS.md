@@ -1,0 +1,74 @@
+# ComplexityGuard (`cx`) — Agent Guide
+
+ComplexityGuard maps a codebase's symbol and dependency graph to an explicit spec of active requirements, catching unnecessary complexity (dead code, retired feature flags, pass-through wrappers, dependency cycles, and mixed-responsibility files/folders/requirements) while protecting hard domain logic and useful abstraction boundaries.
+
+For the full workflow, `.complexity/` schema details, and finding fix recipes, read [skills/cx/SKILL.md](skills/cx/SKILL.md).
+
+## Repository Layout
+
+```text
+complexity-guard/
+├── analyzer/        # Rust CLI (`cx`) + stdio MCP server (`cx mcp`) for TypeScript, Rust, and Python
+├── formal/          # Lean 4 + Mathlib formal theory (`CodeComplexity/`) & exercises (`Examples/`)
+├── packs/           # Built-in requirement packs (hipaa, multi-tenant, high-availability)
+├── schema/          # Shared JSON schemas for ComplexityIR and .complexity/{spec,map,policy}.yaml
+├── skills/cx/       # Agent Skill (`SKILL.md`) teaching coding agents how to use `cx`
+├── docs/            # Interactive agent setup runbook (`agent-setup.md`)
+└── AGENTS.md
+```
+
+## MCP Server (`cx mcp`)
+
+Newline-delimited JSON-RPC 2.0 over stdio (`serverInfo.name = "complexity-guard"`):
+
+| Tool | Purpose | Key Parameters |
+|---|---|---|
+| `analyze_repo` | Full analysis, certified debt, readability checks, and gate verdict | `path`, `no_cache` |
+| `query_graph` | Query code symbols, requirements (`own`/`subtree`/`total` rollups), or intersection | `path`, `target`, `req`, `limit`, `top`, `all`, `fuzzy`, `no_cache` |
+| `trace_target` | Trace a module or `file::symbol` upward to active requirements | `path`, `target`, `req`, `top`, `all`, `no_cache` |
+| `explain_boundary` | Explain whether an abstraction module pulls its weight or is a pass-through wrapper | `path`, `node_id` |
+| `extract_spec_context` | Scan a repo without a spec and draft an initial `.complexity/spec.yaml` | `path` |
+| `diff_paths` | Compare base vs. head snapshots for complexity improvements, regressions, or tradeoffs | `base_path`, `head_path` |
+| `policy_waive` | Record an explicitly approved waiver in `.complexity/policy.yaml` | `path`, `finding_id`, `reason`, `adr` |
+| `policy_ratchet` | Freeze current baseline waivers with `allowance: 0` | `path` |
+| `verify_with_lean` | Run the optional native Lean 4 verifier (`cx-verify`) on the extracted graph | `path`, `verifier_bin` |
+
+## CLI Quick Reference
+
+```bash
+cx analyze [path] --check [--json] [--no-cache]
+cx query --req <pattern> [path] [--all] [--json]
+cx query --target <pattern> [path] [--req <pattern>] [--fuzzy] [--json]
+cx trace <file[::symbol]> [path] [--req <pattern>] [--all]
+cx explain-boundary <node_id> [path]
+cx extract-spec [path] [--write]
+cx diff <base_path> <head_path> [--json]
+cx policy waive <finding_id> --reason "..." [--adr "..."] [path]
+cx policy ratchet [path]
+cx policy retire-requirement <req_id> [path]
+cx verify-lean [path] [--verifier-bin <path>]
+cx hooks install [path] [--subdir <dir>]
+cx mcp
+```
+
+## Contributing to This Repository
+
+### Verification Commands
+
+```bash
+# 1. Formal Lean 4 proofs & native verifier (must compile with zero `sorry` and zero warnings)
+cd formal && lake build
+
+# 2. Rust analyzer test suite
+cd analyzer && cargo test
+
+# 3. Self-check dogfooding gate (also enforced by .githooks/pre-commit)
+cd analyzer && cargo run -- analyze . --check --no-cache
+```
+
+### Non-Negotiable Invariants
+
+- **Principles in Lean, not magic knobs in Rust:** General definitions and theorems live in `formal/CodeComplexity/`; concrete scenarios live in `formal/Examples/`. Avoid ad-hoc heuristic thresholds in `analyzer/` when a principled formal model should drive the detector.
+- **Keep dogfooding strictly green:** `analyzer/.complexity/policy.yaml` runs at `allowance: 0` with `accepted: []`. Keep `Debt: certified=0 | policy_checks=0` and update `analyzer/.complexity/{spec,map}.yaml` whenever adding or restructuring modules.
+- **Keep certified debt and readability checks separate:** `HighCognitive` / `HighCyclomatic` are `policy_checks` — never add them to `total_certified_savings`.
+- **Never push to git remotes** unless explicitly requested by the user.
