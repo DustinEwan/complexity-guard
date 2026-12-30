@@ -7,5 +7,3 @@ requirements:
   - id: soc2.encryption-at-rest
     summary: "Cryptographic protection of sensitive persisted data"
     protects: [crypto]
-  - id: soc2.change-tracking
-    summary: "Auditable deployment and configuration change governance"

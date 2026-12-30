@@ -10,6 +10,7 @@ pub const SPEC_FILE: &str = "spec.yaml";
 pub const MAP_FILE: &str = "map.yaml";
 pub const POLICY_FILE: &str = "policy.yaml";
 
+const STD_HIPAA_YAML: &str = include_str!("../../packs/hipaa.yaml");
 const STD_SOC2_YAML: &str = include_str!("../../packs/soc2.yaml");
 const STD_MULTI_TENANT_YAML: &str = include_str!("../../packs/multi-tenant.yaml");
 const STD_HIGH_AVAILABILITY_YAML: &str = include_str!("../../packs/high-availability.yaml");
@@ -76,6 +77,16 @@ pub struct TraceMapping {
     pub satisfies: Vec<String>,
 }
 
+/// Explicit declaration in `.complexity/map.yaml` that a requirement from `spec.yaml`
+/// (or an imported pack) is demanded by the overall system, but its complexity lives in
+/// another layer outside this repository (e.g., managed cloud infra, API gateway, IdP).
+/// Mutually exclusive with local `mappings`: delegated requirements justify zero local code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegatedRequirement {
+    pub requirement: String,
+    pub layer: String,
+}
+
 /// Repo-local traceability map (`.complexity/map.yaml`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ComplexityMap {
@@ -83,6 +94,14 @@ pub struct ComplexityMap {
     pub entry_points: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mappings: Vec<TraceMapping>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegated: Vec<DelegatedRequirement>,
+}
+
+impl ComplexityMap {
+    pub fn delegated_ids(&self) -> HashSet<&str> {
+        self.delegated.iter().map(|d| d.requirement.as_str()).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +213,7 @@ pub fn resolve_spec(repo_root: &Path, spec: &ComplexitySpec) -> Result<ResolvedS
 fn load_pack(repo_root: &Path, import_ref: &str) -> Result<RequirementPack> {
     let normalized = import_ref.split('@').next().unwrap_or(import_ref).trim();
     match normalized {
+        "std/hipaa" => return Ok(serde_yaml::from_str(STD_HIPAA_YAML)?),
         "std/soc2" => return Ok(serde_yaml::from_str(STD_SOC2_YAML)?),
         "std/multi-tenant" => return Ok(serde_yaml::from_str(STD_MULTI_TENANT_YAML)?),
         "std/high-availability" => return Ok(serde_yaml::from_str(STD_HIGH_AVAILABILITY_YAML)?),

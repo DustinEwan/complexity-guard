@@ -27,6 +27,24 @@
           }
         }
       }
+    },
+    "delegated": {
+      "type": "array",
+      "description": "Requirements from .complexity/spec.yaml (or imported packs) whose intrinsic complexity is real for the overall system, but borne by another layer outside this repository (e.g., managed cloud infra, API gateway, IdP). Mutually exclusive with local mappings.",
+      "items": {
+        "type": "object",
+        "required": ["requirement", "layer"],
+        "properties": {
+          "requirement": {
+            "type": "string",
+            "description": "Requirement ID declared in .complexity/spec.yaml or an imported pack."
+          },
+          "layer": {
+            "type": "string",
+            "description": "External system layer or platform responsible for bearing this requirement's complexity."
+          }
+        }
+      }
     }
   }
 }

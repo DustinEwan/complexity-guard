@@ -78,12 +78,16 @@ fn apply_spec_mappings(
     protected: &mut BTreeSet<ProtectedAspect>,
     volatility: &mut u64,
 ) {
+    let delegated_ids = map.delegated_ids();
     let sym_prefix = format!("{id}::");
     for mapping in &map.mappings {
         if mapping.target != id && !mapping.target.starts_with(&sym_prefix) {
             continue;
         }
         for req_id in &mapping.satisfies {
+            if delegated_ids.contains(req_id.as_str()) {
+                continue;
+            }
             if let Some(req) = spec.requirements.get(req_id) {
                 protected.extend(req.protects.iter().copied());
                 if let Some(v) = req.volatility {

@@ -1,6 +1,6 @@
 use code_complexity_analyzer::config::{
-    AcceptedWaiver, ComplexityMap, ComplexityPolicy, ComplexitySpec, Requirement, ResolvedSpec,
-    TraceMapping, resolve_spec, save_policy, save_spec,
+    AcceptedWaiver, ComplexityMap, ComplexityPolicy, ComplexitySpec, DelegatedRequirement,
+    Requirement, ResolvedSpec, TraceMapping, resolve_spec, save_policy, save_spec,
 };
 use code_complexity_analyzer::engine;
 use code_complexity_analyzer::extract::extract_repo;
@@ -116,6 +116,7 @@ export function main(h: IHelper) {
             target: "src/postgres.ts".to_string(),
             satisfies: vec!["storage.swappable".to_string()],
         }],
+        delegated: vec![],
     };
     let spec = resolve_spec(root, &raw_spec).unwrap();
     let policy = ComplexityPolicy::default();
@@ -269,6 +270,7 @@ def run():
             target: "main.py".to_string(),
             satisfies: vec!["checkout.core".to_string()],
         }],
+        delegated: vec![],
     };
     let mut policy = ComplexityPolicy::default();
 
@@ -354,10 +356,7 @@ export function main() {
         mappings: vec![
             TraceMapping {
                 target: "src/index.ts".to_string(),
-                satisfies: vec![
-                    "soc2.change-tracking".to_string(),
-                    "multi-tenant.routing".to_string(),
-                ],
+                satisfies: vec!["multi-tenant.routing".to_string()],
             },
             TraceMapping {
                 target: "src/audit.ts".to_string(),
@@ -375,6 +374,7 @@ export function main() {
                 ],
             },
         ],
+        delegated: vec![],
     };
     let policy = ComplexityPolicy::default();
 
@@ -485,6 +485,7 @@ export function searchBooks(x: number): number {
             target: "src/service.ts::searchBooks".to_string(),
             satisfies: vec!["catalog.search".to_string()],
         }],
+        delegated: vec![],
     };
     let policy = ComplexityPolicy {
         max_cyclomatic: 5,
@@ -916,6 +917,7 @@ export function main(h: IHelper) { if (h) { console.log(r1, r2, r3); } }
             target: "src/postgres.ts".to_string(),
             satisfies: vec!["storage.swappable".to_string()],
         }],
+        delegated: vec![],
     };
     let spec = resolve_spec(root, &raw_spec).unwrap();
     let ir = extract_repo(root, &spec, &map).unwrap();
@@ -1015,6 +1017,7 @@ export function unusedExportedXml() { return "<xml/>"; }
             target: "src/catalog.ts::searchBooks".to_string(),
             satisfies: vec!["catalog.search".to_string()],
         }],
+        delegated: vec![],
     };
     let spec = resolve_spec(root, &raw_spec).unwrap();
     let policy = ComplexityPolicy::default();
@@ -1051,6 +1054,166 @@ export function unusedExportedXml() { return "<xml/>"; }
             .iter()
             .any(|f| f.node_id == "src/util.ts"),
         "transitive dependency src/util.ts must be justified, not flagged: {report:#?}"
+    );
+}
+
+#[test]
+fn hipaa_pack_with_external_layer_delegation_and_mutual_exclusion() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("src/index.ts"),
+        r#"
+import { checkAccess, projectMinimum, logPhiEvent, expireSession, scrubPhi, purgeExpired } from "./hipaa";
+export function main() {
+    checkAccess("doc1");
+    projectMinimum("rec1");
+    logPhiEvent("read");
+    expireSession("s1");
+    scrubPhi("err");
+    purgeExpired(365);
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("src/hipaa.ts"),
+        r#"
+export function checkAccess(u: string) { return u.length > 0; }
+export function projectMinimum(r: string) { return r; }
+export function logPhiEvent(e: string) { return e; }
+export function expireSession(s: string) { return s.length === 0; }
+export function scrubPhi(msg: string) { return msg.replace("ssn", "***"); }
+export function purgeExpired(days: number) { return days > 0; }
+"#,
+    )
+    .unwrap();
+
+    let spec = resolve_spec(
+        root,
+        &ComplexitySpec {
+            imports: vec!["std/hipaa@1.0".to_string()],
+            requirements: vec![Requirement {
+                id: "app.entrypoint".to_string(),
+                summary: "Wire clinical API entrypoint".to_string(),
+                protects: vec![],
+                volatility: None,
+                flag: None,
+                verify: None,
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let policy = ComplexityPolicy::default();
+
+    // 1. Clean split: 6 app-level HIPAA controls mapped locally, 2 infra controls explicitly delegated -> PASS!
+    let clean_map = ComplexityMap {
+        entry_points: vec!["src/index.ts".to_string()],
+        mappings: vec![
+            TraceMapping {
+                target: "src/index.ts".to_string(),
+                satisfies: vec!["app.entrypoint".to_string()],
+            },
+            TraceMapping {
+                target: "src/hipaa.ts::checkAccess".to_string(),
+                satisfies: vec!["hipaa.access-control".to_string()],
+            },
+            TraceMapping {
+                target: "src/hipaa.ts::projectMinimum".to_string(),
+                satisfies: vec!["hipaa.minimum-necessary".to_string()],
+            },
+            TraceMapping {
+                target: "src/hipaa.ts::logPhiEvent".to_string(),
+                satisfies: vec!["hipaa.audit-controls".to_string()],
+            },
+            TraceMapping {
+                target: "src/hipaa.ts::expireSession".to_string(),
+                satisfies: vec!["hipaa.automatic-logoff".to_string()],
+            },
+            TraceMapping {
+                target: "src/hipaa.ts::scrubPhi".to_string(),
+                satisfies: vec!["hipaa.phi-redaction".to_string()],
+            },
+            TraceMapping {
+                target: "src/hipaa.ts::purgeExpired".to_string(),
+                satisfies: vec!["hipaa.retention-purge".to_string()],
+            },
+        ],
+        delegated: vec![
+            DelegatedRequirement {
+                requirement: "hipaa.encryption-at-rest".to_string(),
+                layer: "AWS RDS KMS (managed infrastructure)".to_string(),
+            },
+            DelegatedRequirement {
+                requirement: "hipaa.transmission-security".to_string(),
+                layer: "API Gateway / ALB TLS termination".to_string(),
+            },
+        ],
+    };
+
+    let ir_clean = extract_repo(root, &spec, &clean_map).unwrap();
+    let rep_clean = engine::analyze(&ir_clean, &spec, &clean_map, &policy);
+    assert!(
+        rep_clean.passes_policy && rep_clean.findings.is_empty(),
+        "expected clean HIPAA split (local + delegated) to pass with 0 findings: {rep_clean:#?}"
+    );
+
+    // 2. Mutual exclusion: local code STILL claiming a delegated requirement MUST fail!
+    fs::write(
+        root.join("src/legacyCrypto.ts"),
+        "export function oldEncrypt(s: string) { return s; }\n",
+    )
+    .unwrap();
+    let mut conflict_map = clean_map.clone();
+    conflict_map.mappings.push(TraceMapping {
+        target: "src/legacyCrypto.ts".to_string(),
+        satisfies: vec!["hipaa.encryption-at-rest".to_string()],
+    });
+    let ir_conflict = extract_repo(root, &spec, &conflict_map).unwrap();
+    // Delegated requirement must NOT grant `protects: [crypto]` to local code!
+    let legacy_node = ir_conflict
+        .nodes
+        .iter()
+        .find(|n| n.id == "src/legacyCrypto.ts")
+        .unwrap();
+    assert!(
+        legacy_node.protected_aspects.is_empty(),
+        "delegated requirement must not protect local code: {legacy_node:#?}"
+    );
+    let rep_conflict = engine::analyze(&ir_conflict, &spec, &conflict_map, &policy);
+    assert!(
+        rep_conflict.findings.iter().any(|f| {
+            f.kind == FindingKind::OrphanedRequirement && f.node_id == "src/legacyCrypto.ts"
+        }),
+        "local target bound to delegated requirement must fail as OrphanedRequirement: {rep_conflict:#?}"
+    );
+
+    // 3. Stale delegation: dropping `std/hipaa` from spec flags stale `delegated` entries!
+    let spec_no_hipaa = resolve_spec(
+        root,
+        &ComplexitySpec {
+            requirements: vec![Requirement {
+                id: "app.entrypoint".to_string(),
+                summary: "Wire API entrypoint".to_string(),
+                protects: vec![],
+                volatility: None,
+                flag: None,
+                verify: None,
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let rep_stale = engine::analyze(&ir_clean, &spec_no_hipaa, &clean_map, &policy);
+    assert!(
+        rep_stale.findings.iter().any(|f| {
+            f.kind == FindingKind::OrphanedRequirement && f.node_id == "hipaa.encryption-at-rest"
+        }),
+        "dropping std/hipaa must flag stale delegated entry hipaa.encryption-at-rest: {rep_stale:#?}"
     );
 }
 

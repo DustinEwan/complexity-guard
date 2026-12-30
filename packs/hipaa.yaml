@@ -1,0 +1,20 @@
+requirements:
+  - id: hipaa.access-control
+    summary: "Unique user identification, role-based access control, and emergency access gating for ePHI"
+    protects: [crypto]
+  - id: hipaa.minimum-necessary
+    summary: "Field- and scope-level projection restricting ePHI exposure to the minimum necessary per workflow"
+  - id: hipaa.audit-controls
+    summary: "Tamper-evident audit logging of ePHI creation, access, modification, and deletion events"
+  - id: hipaa.encryption-at-rest
+    summary: "Cryptographic encryption and key-management boundary for persisted ePHI"
+    protects: [crypto]
+  - id: hipaa.transmission-security
+    summary: "End-to-end transport encryption and integrity verification for ePHI in transit"
+    protects: [crypto]
+  - id: hipaa.automatic-logoff
+    summary: "Idle session timeout and token revocation terminating inactive ePHI sessions"
+  - id: hipaa.phi-redaction
+    summary: "De-identification and scrubbing of ePHI from logs, telemetry, error payloads, and non-clinical exports"
+  - id: hipaa.retention-purge
+    summary: "Policy-driven archival, retention enforcement, and verifiable deletion of ePHI records"

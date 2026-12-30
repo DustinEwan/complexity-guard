@@ -609,6 +609,37 @@ fn detect_retired_flags(
     active_flags_set.into_iter().collect()
 }
 
+fn is_locally_active(spec: &ResolvedSpec, delegated_ids: &HashSet<&str>, req_id: &str) -> bool {
+    spec.requirements.contains_key(req_id) && !delegated_ids.contains(req_id)
+}
+
+fn detect_orphaned_delegations(
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+    accepted_ids: &HashSet<&str>,
+    confidence: Confidence,
+    findings: &mut Vec<CertifiedFinding>,
+) {
+    for d in &map.delegated {
+        if spec.requirements.contains_key(&d.requirement) {
+            continue;
+        }
+        let fid = format!("orphaned-delegated:{}", d.requirement);
+        findings.push(CertifiedFinding {
+            accepted: accepted_ids.contains(fid.as_str()),
+            id: fid,
+            kind: FindingKind::OrphanedRequirement,
+            node_id: d.requirement.clone(),
+            savings: 1,
+            confidence,
+            reason: format!(
+                "Delegated requirement '{}' (layer: '{}') is no longer present in spec.yaml; remove stale delegation.",
+                d.requirement, d.layer
+            ),
+        });
+    }
+}
+
 fn detect_orphaned_mappings(
     working: &ComplexityIr,
     spec: &ResolvedSpec,
@@ -620,31 +651,54 @@ fn detect_orphaned_mappings(
     if !spec.is_defined {
         return;
     }
+    detect_orphaned_delegations(spec, map, accepted_ids, confidence, findings);
+
+    let delegated_ids = map.delegated_ids();
     let work_map: HashMap<&str, &IrNode> =
         working.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     for mapping in &map.mappings {
+        if mapping.satisfies.is_empty() {
+            continue;
+        }
         let has_active_req = mapping
             .satisfies
             .iter()
-            .any(|req_id| spec.requirements.contains_key(req_id));
-        if has_active_req || mapping.satisfies.is_empty() {
+            .any(|req_id| is_locally_active(spec, &delegated_ids, req_id));
+        if !has_active_req {
+            let savings = estimate_target_savings(&mapping.target, &work_map);
+            let fid = format!("orphaned-req:{}", mapping.target);
+            findings.push(CertifiedFinding {
+                accepted: accepted_ids.contains(fid.as_str()),
+                id: fid,
+                kind: FindingKind::OrphanedRequirement,
+                node_id: mapping.target.clone(),
+                savings,
+                confidence,
+                reason: format!(
+                    "Target '{}' maps only to retired, missing, or externally delegated requirement(s) [{}]; complexity does not belong in this layer.",
+                    mapping.target,
+                    mapping.satisfies.join(", ")
+                ),
+            });
             continue;
         }
-        let savings = estimate_target_savings(&mapping.target, &work_map);
-        let fid = format!("orphaned-req:{}", mapping.target);
-        findings.push(CertifiedFinding {
-            accepted: accepted_ids.contains(fid.as_str()),
-            id: fid,
-            kind: FindingKind::OrphanedRequirement,
-            node_id: mapping.target.clone(),
-            savings,
-            confidence,
-            reason: format!(
-                "Target '{}' maps only to retired/missing requirement(s) [{}]; complexity flipped from intrinsic to extrinsic.",
-                mapping.target,
-                mapping.satisfies.join(", ")
-            ),
-        });
+        for req_id in &mapping.satisfies {
+            if delegated_ids.contains(req_id.as_str()) {
+                let fid = format!("delegated-conflict:{}::{req_id}", mapping.target);
+                findings.push(CertifiedFinding {
+                    accepted: accepted_ids.contains(fid.as_str()),
+                    id: fid,
+                    kind: FindingKind::OrphanedRequirement,
+                    node_id: mapping.target.clone(),
+                    savings: 1,
+                    confidence,
+                    reason: format!(
+                        "Target '{}' claims requirement '{}' which is declared delegated to another layer in map.yaml (mutually exclusive).",
+                        mapping.target, req_id
+                    ),
+                });
+            }
+        }
     }
 }
 
@@ -692,11 +746,14 @@ fn detect_unmapped_requirements(
         return;
     }
     let active_flag_set: HashSet<&str> = active_flags.iter().map(String::as_str).collect();
+    let delegated_ids = map.delegated_ids();
     let mut covered_reqs: HashSet<&str> = HashSet::new();
     for m in &map.mappings {
         if target_exists_in_ir(&m.target, working) {
             for req_id in &m.satisfies {
-                covered_reqs.insert(req_id.as_str());
+                if !delegated_ids.contains(req_id.as_str()) {
+                    covered_reqs.insert(req_id.as_str());
+                }
             }
         }
     }
@@ -706,7 +763,10 @@ fn detect_unmapped_requirements(
             .flag
             .as_deref()
             .is_some_and(|f| active_flag_set.contains(f));
-        if covered_reqs.contains(req_id.as_str()) || covered_by_flag {
+        if covered_reqs.contains(req_id.as_str())
+            || delegated_ids.contains(req_id.as_str())
+            || covered_by_flag
+        {
             continue;
         }
         let fid = format!("unmapped-req:{req_id}");
@@ -718,19 +778,20 @@ fn detect_unmapped_requirements(
             savings: 1,
             confidence,
             reason: format!(
-                "Requirement '{}' ({}) is declared in spec.yaml but has no implementing target mapped in map.yaml (faithfulness deficit).",
+                "Requirement '{}' ({}) is declared in spec.yaml but has neither a local target in mappings nor an external layer entry in delegated.",
                 req_id, req.summary
             ),
         });
     }
 }
 
-/// Compute modules reachable downward from active mapped targets in `map.yaml`.
+/// Compute modules reachable downward from locally active mapped targets in `map.yaml`.
 fn reachable_from_mapped_modules(
     working: &ComplexityIr,
     spec: &ResolvedSpec,
     map: &ComplexityMap,
 ) -> HashSet<String> {
+    let delegated_ids = map.delegated_ids();
     let node_map: HashMap<&str, &IrNode> =
         working.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut visited: HashSet<String> = HashSet::new();
@@ -740,7 +801,7 @@ fn reachable_from_mapped_modules(
         let is_active = m
             .satisfies
             .iter()
-            .any(|r| spec.requirements.contains_key(r));
+            .any(|r| is_locally_active(spec, &delegated_ids, r));
         if !is_active {
             continue;
         }
@@ -773,7 +834,7 @@ fn detect_unmapped_targets_and_symbols(
     confidence: Confidence,
     findings: &mut Vec<CertifiedFinding>,
 ) {
-    if !spec.is_defined || map.mappings.is_empty() {
+    if !spec.is_defined || (map.mappings.is_empty() && map.delegated.is_empty()) {
         return;
     }
 
@@ -825,6 +886,7 @@ fn detect_unmapped_symbols_in_mapped_files(
     confidence: Confidence,
     findings: &mut Vec<CertifiedFinding>,
 ) {
+    let delegated_ids = map.delegated_ids();
     let mut whole_file_mapped: HashSet<&str> = HashSet::new();
     let mut file_mapped_syms: HashMap<&str, HashSet<&str>> = HashMap::new();
 
@@ -832,7 +894,7 @@ fn detect_unmapped_symbols_in_mapped_files(
         let is_active = m
             .satisfies
             .iter()
-            .any(|r| spec.requirements.contains_key(r));
+            .any(|r| is_locally_active(spec, &delegated_ids, r));
         if !is_active {
             continue;
         }
@@ -1286,6 +1348,7 @@ pub fn extract_spec_context(ir: &ComplexityIr) -> SpecContext {
     let draft_map = ComplexityMap {
         entry_points: ir.roots.clone(),
         mappings,
+        delegated: Vec::new(),
     };
     let draft_spec_yaml = serde_yaml::to_string(&draft_spec).unwrap_or_default();
     let draft_map_yaml = serde_yaml::to_string(&draft_map).unwrap_or_default();

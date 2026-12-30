@@ -34,7 +34,7 @@ Separating these axes defines a sharp boundary across three distinct questions�
 ```text
 code_complexity/
 ├── formal/          # Lean 4 + Mathlib general specification (CodeComplexity/) & exercises (Examples/)
-├── packs/           # Reusable composable requirement packs (soc2, multi-tenant, high-availability)
+├── packs/           # Reusable composable requirement packs (hipaa, soc2, multi-tenant, high-availability)
 ├── schema/          # Shared JSON schemas: ComplexityIR, spec.yaml, map.yaml, policy.yaml
 ├── analyzer/        # Rust CLI (`cx`) + stdio MCP server (`cx mcp`) for TypeScript, Rust, and Python
 └── README.md
@@ -59,8 +59,8 @@ cd formal && lake build          # builds CodeComplexity, Examples, and native v
 
 ## 2. Inverted 3-File Repo Contract
 
-- **`.complexity/spec.yaml`** — Implementation-agnostic problem $P$ (zero file paths). Composes reusable packs via `imports: [std/soc2, std/multi-tenant]` and uniform `requirements`. Removing a requirement or pack automatically retires it, flipping bound code/flags from intrinsic to extrinsic.
-- **`.complexity/map.yaml`** — Bidirectional traceability mapping symbols (`src/service.ts::searchBooks`), modules, or infra files upward to requirement IDs in `spec.yaml`. Mapping justifies *existence* (`E_excess`), never *internal bloat* (`E_int`); unmapped requirements, orphaned mappings, and modules/symbols unreachable from any mapped target all fail the gate.
+- **`.complexity/spec.yaml`** — Implementation-agnostic problem $P$ (zero file paths). Composes reusable packs via `imports: [std/hipaa, std/multi-tenant]` and uniform `requirements`. Removing a requirement or pack automatically retires it, flipping bound code/flags from intrinsic to extrinsic.
+- **`.complexity/map.yaml`** — Bidirectional traceability placing each requirement in either `mappings` (symbols `src/service.ts::searchBooks`, modules, or infra files borne by *this* layer) or `delegated` (requirements borne by *another* layer of the system, justifying zero local code). Mapping justifies *existence* (`E_excess`), never *internal bloat* (`E_int`); unmapped requirements, orphaned/conflicting mappings, and modules/symbols unreachable from any mapped target all fail the gate.
 - **`.complexity/policy.yaml`** — Governance (`allowance` threshold / `0` ratchet, dual anti-gaming caps `max_cognitive` + `max_cyclomatic`, positive `axis_weights`, and explicit `accepted` waivers).
 
 ## 3. Analyzer CLI, Native Lean Verifier & MCP Server (`analyzer/`)
