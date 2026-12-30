@@ -2,6 +2,7 @@ pub mod git;
 pub mod metrics;
 pub mod python;
 pub mod rust;
+pub mod symbols;
 pub mod typescript;
 
 pub use metrics::ExtractedModule;

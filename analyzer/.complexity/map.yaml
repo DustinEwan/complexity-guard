@@ -17,6 +17,8 @@ mappings:
     satisfies: [cx.extract-ir]
   - target: src/extract/metrics.rs
     satisfies: [cx.extract-ir]
+  - target: src/extract/symbols.rs
+    satisfies: [cx.extract-ir]
   - target: src/extract/typescript/mod.rs
     satisfies: [cx.extract-ir.typescript]
   - target: src/extract/typescript/project.rs
@@ -43,9 +45,13 @@ mappings:
     satisfies: [cx.certified-engine.traceability]
   - target: src/engine/cohesion.rs
     satisfies: [cx.certified-engine.cohesion]
+  - target: src/engine/partition.rs
+    satisfies: [cx.certified-engine.cohesion]
   - target: src/engine/trace.rs
     satisfies: [cx.certified-engine.query-trace]
-  - target: src/engine/query.rs
+  - target: src/engine/query/mod.rs
+    satisfies: [cx.certified-engine.query-trace]
+  - target: src/engine/query/req.rs
     satisfies: [cx.certified-engine.query-trace]
   - target: src/lean_verify.rs
     satisfies: [cx.certified-engine.lean-verify]

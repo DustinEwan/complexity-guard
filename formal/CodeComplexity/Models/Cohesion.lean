@@ -346,6 +346,7 @@ structure PartitionGraph where
   nodes : Finset ℕ
   demand : ℕ → ℕ
   exposure : ℕ → ℕ
+  unrelated : ℕ → ℕ → Bool
   edgeWeight : ℕ → ℕ → ℕ
   boundaryCeremony : ℕ
 
@@ -357,19 +358,25 @@ def trivialPart : ℕ → ℕ := fun _ => 0
 /-- Bipartition isolating a single node `s` into cluster `1` and all other nodes in `0`. -/
 def splitOffPart (s : ℕ) : ℕ → ℕ := fun u => if u = s then 1 else 0
 
-/-- Co-location cross-contamination paid by pairs of distinct nodes placed in the **same**
-cluster under `part`. -/
+/-- Pairwise co-location cross-contamination between `u` and `v`:
+`demand u * exposure v` when `u` and `v` are dependency-unrelated (`unrelated u v = true`),
+and `0` when one transitively serves the other. -/
+def pairCoLocation (G : PartitionGraph) (u v : ℕ) : ℕ :=
+  if G.unrelated u v then G.demand u * G.exposure v else 0
+
+/-- Co-location cross-contamination paid by pairs of distinct **unrelated** nodes placed in
+the **same** cluster under `part`. -/
 def coLocationCost (G : PartitionGraph) (part : ℕ → ℕ) : ℕ :=
   G.nodes.sum fun u =>
     (G.nodes.erase u).sum fun v =>
-      if part v = part u then G.demand u * G.exposure v else 0
+      if part v = part u then G.pairCoLocation u v else 0
 
-/-- Co-location cross-contamination **eliminated** by separating distinct nodes into
-different clusters under `part`. -/
+/-- Co-location cross-contamination **eliminated** by separating distinct **unrelated** nodes
+into different clusters under `part`. -/
 def coLocationSaved (G : PartitionGraph) (part : ℕ → ℕ) : ℕ :=
   G.nodes.sum fun u =>
     (G.nodes.erase u).sum fun v =>
-      if part v ≠ part u then G.demand u * G.exposure v else 0
+      if part v ≠ part u then G.pairCoLocation u v else 0
 
 /-- Cross-boundary coupling cost incurred by internal edges forced across distinct clusters. -/
 def cutCost (G : PartitionGraph) (part : ℕ → ℕ) : ℕ :=
@@ -449,7 +456,7 @@ for every distinct active pair `u ≠ v`), **no** partition can beat the unsplit
 `trivialPart`: `G.partitionCost trivialPart ≤ G.partitionCost part` unconditionally. -/
 theorem trivial_optimal_of_coupling_ge_coLocation (G : PartitionGraph)
     (hcoup : ∀ u ∈ G.nodes, ∀ v ∈ G.nodes.erase u,
-      G.demand u * G.exposure v ≤ G.edgeWeight u v)
+      G.pairCoLocation u v ≤ G.edgeWeight u v)
     (part : ℕ → ℕ) :
     G.partitionCost trivialPart ≤ G.partitionCost part := by
   have hle : G.coLocationSaved part ≤ G.cutCost part := by
@@ -466,22 +473,30 @@ theorem trivial_optimal_of_coupling_ge_coLocation (G : PartitionGraph)
   unfold partitionCost
   omega
 
-/-- **Small-Node / Trivial-Cluster Absorption Theorem (Eliminating Arbitrary Size Floors):**
-Separating a single node `s ∈ G.nodes` into its own container (`splitOffPart s`) has
-exact eliminated co-location `∑ u ∈ G.nodes.erase s, (d(s)·e(u) + d(u)·e(s))` and exact
-cut cost `∑ u ∈ G.nodes.erase s, (w(s, u) + w(u, s))`. Whenever a low-exposure helper's
-cross-exposure does not exceed `boundaryCeremony + cut`, splitting it off **never** wins! -/
+/-- **Vertical Call-Chain & SCC Zero-Cross-Contamination Theorem:**
+Whenever every pair of distinct nodes in `G` is dependency-related (`unrelated u v = false`,
+e.g. a top-down vertical call chain `f₁ → f₂ → … → fₙ` or a strongly connected component),
+`coLocationSaved = 0` for **every** partition—so splitting can *never* reduce cost,
+even with zero edge weights or zero boundary ceremony! -/
+theorem trivial_optimal_of_all_related (G : PartitionGraph)
+    (hrel : ∀ u ∈ G.nodes, ∀ v ∈ G.nodes.erase u, G.unrelated u v = false)
+    (part : ℕ → ℕ) :
+    G.partitionCost trivialPart ≤ G.partitionCost part := by
+  apply G.trivial_optimal_of_coupling_ge_coLocation
+  intro u hu v hv
+  simp [pairCoLocation, hrel u hu v hv]
+
 theorem coLocationSaved_splitOff (G : PartitionGraph) {s : ℕ} (hs : s ∈ G.nodes) :
     G.coLocationSaved (splitOffPart s) =
-      (G.nodes.erase s).sum fun u => G.demand s * G.exposure u + G.demand u * G.exposure s := by
+      (G.nodes.erase s).sum fun u => G.pairCoLocation s u + G.pairCoLocation u s := by
   unfold coLocationSaved splitOffPart
   rw [← Finset.add_sum_erase _ _ hs]
   have hfirst :
       (G.nodes.erase s).sum (fun v =>
         if (if v = s then (1 : ℕ) else 0) ≠ (if s = s then 1 else 0) then
-          G.demand s * G.exposure v
+          G.pairCoLocation s v
         else 0) =
-      (G.nodes.erase s).sum (fun u => G.demand s * G.exposure u) := by
+      (G.nodes.erase s).sum (fun u => G.pairCoLocation s u) := by
     apply Finset.sum_congr rfl
     intro v hv
     have hne : v ≠ s := (Finset.mem_erase.mp hv).1
@@ -490,9 +505,9 @@ theorem coLocationSaved_splitOff (G : PartitionGraph) {s : ℕ} (hs : s ∈ G.no
       (G.nodes.erase s).sum (fun u =>
         (G.nodes.erase u).sum fun v =>
           if (if v = s then (1 : ℕ) else 0) ≠ (if u = s then 1 else 0) then
-            G.demand u * G.exposure v
+            G.pairCoLocation u v
           else 0) =
-      (G.nodes.erase s).sum (fun u => G.demand u * G.exposure s) := by
+      (G.nodes.erase s).sum (fun u => G.pairCoLocation u s) := by
     apply Finset.sum_congr rfl
     intro u hu
     have hus : u ≠ s := (Finset.mem_erase.mp hu).1
@@ -500,7 +515,7 @@ theorem coLocationSaved_splitOff (G : PartitionGraph) {s : ℕ} (hs : s ∈ G.no
     rw [← Finset.add_sum_erase _ _ hs_in]
     have hzero : ((G.nodes.erase u).erase s).sum (fun v =>
         if (if v = s then (1 : ℕ) else 0) ≠ (if u = s then 1 else 0) then
-          G.demand u * G.exposure v
+          G.pairCoLocation u v
         else 0) = 0 := by
       apply Finset.sum_eq_zero
       intro v hv
@@ -550,7 +565,7 @@ theorem cutCost_splitOff (G : PartitionGraph) {s : ℕ} (hs : s ∈ G.nodes) :
 theorem small_node_never_splits_off (G : PartitionGraph) {s : ℕ}
     (hs : s ∈ G.nodes) (hother : (G.nodes.erase s).Nonempty)
     (hsmall :
-      (G.nodes.erase s).sum (fun u => G.demand s * G.exposure u + G.demand u * G.exposure s) ≤
+      (G.nodes.erase s).sum (fun u => G.pairCoLocation s u + G.pairCoLocation u s) ≤
       G.boundaryCeremony +
         (G.nodes.erase s).sum (fun u => G.edgeWeight s u + G.edgeWeight u s)) :
     G.partitionCost trivialPart ≤ G.partitionCost (splitOffPart s) := by
@@ -593,7 +608,7 @@ theorem hub_and_spoke_split_lt_trivial (G : PartitionGraph) (H : Finset ℕ) (pa
         (H.sum fun h => (G.nodes \ H).sum fun b => G.edgeWeight h b + G.edgeWeight b h) <
       (G.nodes \ H).sum fun u =>
         ((G.nodes \ H).erase u).sum fun v =>
-          if part v ≠ part u then G.demand u * G.exposure v else 0) :
+          if part v ≠ part u then G.pairCoLocation u v else 0) :
     G.partitionCost part < G.partitionCost trivialPart := by
   rw [G.partitionCost_lt_trivial_iff]
   set B := G.nodes \ H
@@ -676,23 +691,23 @@ theorem hub_and_spoke_split_lt_trivial (G : PartitionGraph) (H : Finset ℕ) (pa
   -- 2. Lower-bound `coLocationSaved` by inter-branch cross-contamination within `B`.
   have hsaved_ge :
       (B.sum fun u => (B.erase u).sum fun v =>
-        if part v ≠ part u then G.demand u * G.exposure v else 0) ≤
+        if part v ≠ part u then G.pairCoLocation u v else 0) ≤
       G.coLocationSaved part := by
     have hsplit_saved : G.coLocationSaved part =
         H.sum (fun u => (G.nodes.erase u).sum fun v =>
-          if part v ≠ part u then G.demand u * G.exposure v else 0) +
+          if part v ≠ part u then G.pairCoLocation u v else 0) +
         B.sum (fun u => (G.nodes.erase u).sum fun v =>
-          if part v ≠ part u then G.demand u * G.exposure v else 0) := by
+          if part v ≠ part u then G.pairCoLocation u v else 0) := by
       let f : ℕ → ℕ := fun u =>
-        (G.nodes.erase u).sum fun v => if part v ≠ part u then G.demand u * G.exposure v else 0
+        (G.nodes.erase u).sum fun v => if part v ≠ part u then G.pairCoLocation u v else 0
       change G.nodes.sum f = H.sum f + B.sum f
       rw [← Finset.sum_union hdisj, hunion]
     rw [hsplit_saved]
     have hB_le :
         (B.sum fun u => (B.erase u).sum fun v =>
-          if part v ≠ part u then G.demand u * G.exposure v else 0) ≤
+          if part v ≠ part u then G.pairCoLocation u v else 0) ≤
         B.sum fun u => (G.nodes.erase u).sum fun v =>
-          if part v ≠ part u then G.demand u * G.exposure v else 0 := by
+          if part v ≠ part u then G.pairCoLocation u v else 0 := by
       apply Finset.sum_le_sum
       intro u _
       apply Finset.sum_le_sum_of_subset

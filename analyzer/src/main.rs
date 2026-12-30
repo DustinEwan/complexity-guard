@@ -280,11 +280,13 @@ fn print_analysis_report(report: &AnalysisReport) {
         report.scalar_cost
     );
     println!(
-        "Debt:        certified={} (accepted={}, actionable={}, allowance={})",
+        "Debt:        certified={} (accepted={}, actionable={}, allowance={}) | policy_checks={} (actionable={})",
         report.total_certified_savings,
         report.accepted_savings,
         report.actionable_savings,
-        report.allowance
+        report.allowance,
+        report.policy_violations,
+        report.actionable_policy_violations
     );
     println!(
         "Policy Gate: {}",
@@ -296,11 +298,28 @@ fn print_analysis_report(report: &AnalysisReport) {
     if !report.active_flags.is_empty() {
         println!("Active Intrinsic Flags: {}", report.active_flags.join(", "));
     }
-    if !report.findings.is_empty() {
+    let certified: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| !f.kind.is_policy_check())
+        .collect();
+    let policy_checks: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.kind.is_policy_check())
+        .collect();
+    if !certified.is_empty() {
         println!("\nCertified Findings (ReductionChain):");
-        for f in &report.findings {
+        for f in certified {
             let tag = if f.accepted { "[WAIVED]" } else { "[ACTIONABLE]" };
             println!("  {tag} {} (savings={}) — {}", f.id, f.savings, f.reason);
+        }
+    }
+    if !policy_checks.is_empty() {
+        println!("\nStructural Policy Checks (Readability Invariants):");
+        for f in policy_checks {
+            let tag = if f.accepted { "[WAIVED]" } else { "[ACTIONABLE]" };
+            println!("  {tag} {} — {}", f.id, f.reason);
         }
     }
 }

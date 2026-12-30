@@ -1,90 +1,14 @@
+use super::{is_subsequence, levenshtein};
 use crate::config::{ComplexityMap, ResolvedSpec};
-use crate::engine::trace::{short_ident, trace_target};
+use crate::engine::trace::short_ident;
 use crate::ir::{
-    ChildRequirementRollup, ComplexityIr, IrNode, QueryReport, RequirementQueryMatch,
-    RequirementQueryReport, RequirementSymbolSummary, SymbolQueryMatch,
+    ChildRequirementRollup, ComplexityIr, IrNode, RequirementQueryMatch, RequirementQueryReport,
+    RequirementSymbolSummary,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-pub fn query_symbols(
-    ir: &ComplexityIr,
-    spec: &ResolvedSpec,
-    map: &ComplexityMap,
-    query: &str,
-    req_filter: Option<&str>,
-    limit: usize,
-    include_fuzzy: bool,
-) -> QueryReport {
-    let q_trimmed = query.trim();
-    if q_trimmed.is_empty() {
-        return QueryReport {
-            query: query.to_string(),
-            total_matches: 0,
-            matches: Vec::new(),
-        };
-    }
-
-    let matched_reqs: Option<HashSet<String>> = req_filter.map(|rf| {
-        matching_requirement_ids(spec, rf, include_fuzzy)
-            .into_iter()
-            .collect()
-    });
-
-    let q_lower = q_trimmed.to_ascii_lowercase();
-    let mut ranked: Vec<(u8, usize, usize, &IrNode, &crate::ir::IrSymbol)> = Vec::new();
-    for node in &ir.nodes {
-        for sym in &node.symbols {
-            if let Some((tier, dist)) = rank_symbol_match(&q_lower, &sym.id, &sym.name) {
-                ranked.push((tier, dist, sym.name.len(), node, sym));
-            }
-        }
-    }
-    ranked.sort_by(|a, b| (a.0, a.1, a.2, &a.4.id).cmp(&(b.0, b.1, b.2, &b.4.id)));
-
-    if !include_fuzzy && ranked.iter().any(|r| r.0 == 0) {
-        ranked.retain(|r| r.0 == 0);
-    }
-
-    let node_map: HashMap<&str, &IrNode> = ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let mut all_matches: Vec<SymbolQueryMatch> = Vec::new();
-    for (_, _, _, node, sym) in ranked {
-        let mut trace = trace_target(ir, spec, map, &sym.id);
-        if let Some(allowed) = &matched_reqs {
-            trace
-                .requirements
-                .retain(|r| allowed.contains(&r.requirement_id));
-            if trace.requirements.is_empty() {
-                continue;
-            }
-        }
-        let callees = direct_symbol_callees(node, sym, &node_map);
-        all_matches.push(SymbolQueryMatch {
-            id: sym.id.clone(),
-            name: sym.name.clone(),
-            kind: sym.kind,
-            exported: sym.exported,
-            cyclomatic: sym.cyclomatic,
-            cognitive: sym.cognitive,
-            reachable_from_roots: trace.reachable_from_roots,
-            callees,
-            requirements: trace.requirements,
-            unattributed_callers: trace.unattributed_callers,
-        });
-    }
-
-    let total_matches = all_matches.len();
-    let matches = all_matches.into_iter().take(limit).collect();
-
-    QueryReport {
-        query: query.to_string(),
-        total_matches,
-        matches,
-    }
-}
-
 /// Requirement-side query (`--req <pat>`): finds matching requirements (exact-first, then
-/// distance-ranked fuzzy fallback) and reports whether delegated or which targets,
-/// transitive modules, and symbols serve each requirement.
+/// distance-ranked fuzzy fallback) and reports hierarchical `own`/`subtree`/`total` rollups.
 pub fn query_requirements(
     ir: &ComplexityIr,
     spec: &ResolvedSpec,
@@ -110,8 +34,6 @@ pub fn query_requirements(
         .collect();
     let direct_req_files = collect_direct_req_files(spec, map);
 
-    // Check if `q_trimmed` is a hierarchical parent prefix (e.g. `cx` or `cx.extract-ir`)
-    // that has descendant leaf requirements `"{prefix}.*"`.
     let prefix_dot = format!("{q_trimmed}.");
     let descendants: Vec<String> = spec
         .requirements
@@ -138,7 +60,6 @@ pub fn query_requirements(
 
     let ids = matching_requirement_ids(spec, q_trimmed, include_fuzzy);
     let total_matches = ids.len();
-
     let matches = ids
         .into_iter()
         .take(limit)
@@ -216,7 +137,6 @@ fn build_parent_requirement_rollup(
     let mut mod_set: BTreeSet<String> = BTreeSet::new();
     let mut all_syms: BTreeMap<String, RequirementSymbolSummary> = BTreeMap::new();
 
-    // Include cross-cutting targets mapped directly to the parent requirement `prefix` itself.
     let (self_cyclomatic, self_cognitive) = if spec.requirements.contains_key(prefix) {
         let own = build_requirement_query_match(
             prefix,
@@ -329,12 +249,12 @@ fn build_parent_requirement_rollup(
 }
 
 fn collect_group_self_symbols(
-    leaf_ids: &[String],
+    req_ids: &[String],
     map: &ComplexityMap,
     node_map: &HashMap<&str, &IrNode>,
     direct_req_files: &HashMap<&str, BTreeSet<&str>>,
 ) -> Vec<RequirementSymbolSummary> {
-    let group_set: HashSet<&str> = leaf_ids.iter().map(String::as_str).collect();
+    let group_set: HashSet<&str> = req_ids.iter().map(String::as_str).collect();
     let direct_targets: Vec<String> = map
         .mappings
         .iter()
@@ -350,7 +270,7 @@ fn collect_group_self_symbols(
     syms
 }
 
-fn matching_requirement_ids(
+pub(super) fn matching_requirement_ids(
     spec: &ResolvedSpec,
     query: &str,
     include_fuzzy: bool,
@@ -468,9 +388,7 @@ fn build_requirement_query_match(
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum DownNode {
-    /// Concrete symbol (`file`, `sym_name`) reached downward.
     Sym(String, String),
-    /// Named symbol lookup passing through a barrel module (`file`, `ident`).
     BarrelLookup(String, String),
 }
 
@@ -504,7 +422,6 @@ fn enqueue_downward_ident(
     if matched {
         return;
     }
-    // Forward ONLY the specific requested identifier through barrel re-exports (do not pull siblings).
     if !dep_node.star_reexports.is_empty()
         || dep_node.top_level_external_refs.iter().any(|r| r == ident)
     {
@@ -743,80 +660,4 @@ fn collect_requirement_footprint(
     });
 
     (modules.into_iter().map(|(m, _)| m).collect(), symbols)
-}
-
-fn rank_symbol_match(q_lower: &str, sym_id: &str, sym_name: &str) -> Option<(u8, usize)> {
-    let id_lower = sym_id.to_ascii_lowercase();
-    let name_lower = sym_name.to_ascii_lowercase();
-    let short_lower = short_ident(sym_name).to_ascii_lowercase();
-
-    if id_lower == q_lower || name_lower == q_lower || short_lower == q_lower {
-        return Some((0, 0));
-    }
-
-    let dist = levenshtein(q_lower, &name_lower).min(levenshtein(q_lower, &short_lower));
-    if name_lower.starts_with(q_lower) || short_lower.starts_with(q_lower) {
-        Some((1, dist))
-    } else if name_lower.contains(q_lower) || id_lower.contains(q_lower) {
-        Some((2, dist))
-    } else if is_subsequence(q_lower, &name_lower) {
-        Some((3, dist))
-    } else {
-        let max_typo = (q_lower.chars().count() / 3).clamp(1, 3);
-        if q_lower.len() >= 3 && dist <= max_typo {
-            Some((3, dist))
-        } else {
-            None
-        }
-    }
-}
-
-fn levenshtein(a: &str, b: &str) -> usize {
-    let b_chars: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
-    let mut curr: Vec<usize> = vec![0; b_chars.len() + 1];
-
-    for (i, ac) in a.chars().enumerate() {
-        curr[0] = i + 1;
-        for (j, &bc) in b_chars.iter().enumerate() {
-            let cost = usize::from(ac != bc);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[b_chars.len()]
-}
-
-fn is_subsequence(needle: &str, haystack: &str) -> bool {
-    let mut hay = haystack.chars();
-    for nc in needle.chars() {
-        if !hay.any(|hc| hc == nc) {
-            return false;
-        }
-    }
-    true
-}
-
-fn direct_symbol_callees(
-    node: &IrNode,
-    sym: &crate::ir::IrSymbol,
-    node_map: &HashMap<&str, &IrNode>,
-) -> Vec<String> {
-    let mut out: BTreeSet<String> = BTreeSet::new();
-    for r in &sym.local_refs {
-        out.insert(format!("{}::{r}", node.id));
-    }
-    let ext_set: HashSet<&str> = sym.external_refs.iter().map(String::as_str).collect();
-    for dep in &node.deps {
-        let Some(&dep_node) = node_map.get(dep.as_str()) else {
-            continue;
-        };
-        for ds in &dep_node.symbols {
-            let visible = ds.exported || dep_node.top_level_refs.iter().any(|r| r == &ds.name);
-            if visible && ext_set.contains(short_ident(&ds.name)) {
-                out.insert(ds.id.clone());
-            }
-        }
-    }
-    out.into_iter().collect()
 }

@@ -2110,52 +2110,88 @@ fn responsibility_cohesion_catches_mixed_module_and_directory_without_punishing_
     )
     .unwrap();
 
-    // Cluster 1 in `adapters/`: Billing (2 collaborating files with cog >= 15)
-    fs::write(
-        root.join("src/adapters/billingRepo.ts"),
-        r#"
-import { fetchJson } from "./http";
-export function loadInvoice(id: string, a: boolean, b: boolean, c: boolean) {
-    if (a) { if (b) { if (c) { return fetchJson(id); } } }
-    if (b) { if (c) { return "x"; } }
-    return "";
-}
-"#,
-    )
-    .unwrap();
+    // Cluster 1 in `adapters/`: Billing (7 collaborating files)
+    for i in 1..=7 {
+        fs::write(
+            root.join(format!("src/adapters/billingPart{i}.ts")),
+            format!(
+                r#"
+import {{ fetchJson }} from "./http";
+export function billPart{i}(id: string, a: boolean, b: boolean, c: boolean) {{
+    let x = 0;
+    if (a) {{ if (b) {{ if (c) {{ x += 1; }} else {{ x += 2; }} }} }}
+    if (b) {{ if (c) {{ x += 3; }} }}
+    if (c) {{ if (a) {{ x += 4; }} }}
+    return fetchJson(id) + x;
+}}
+export function billAux{i}(a: boolean, b: boolean, c: boolean) {{
+    let x = 0;
+    if (a) {{ if (b) {{ if (c) {{ x += 1; }} }} }}
+    if (c) {{ if (b) {{ x += 2; }} }}
+    return x;
+}}
+"#
+            ),
+        )
+        .unwrap();
+    }
     fs::write(
         root.join("src/adapters/billingApi.ts"),
         r#"
 import { fetchJson } from "./http";
-import { loadInvoice } from "./billingRepo";
+import { billPart1, billAux1 } from "./billingPart1";
+import { billPart2, billAux2 } from "./billingPart2";
+import { billPart3, billAux3 } from "./billingPart3";
+import { billPart4, billAux4 } from "./billingPart4";
+import { billPart5, billAux5 } from "./billingPart5";
+import { billPart6, billAux6 } from "./billingPart6";
+import { billPart7, billAux7 } from "./billingPart7";
 export function handleBilling(id: string, a: boolean, b: boolean, c: boolean) {
-    if (a) { if (b) { if (c) { return loadInvoice(id, a, b, c); } } }
+    if (a) { if (b) { if (c) { return billPart1(id, a, b, c) + billPart2(id, a, b, c) + billPart3(id, a, b, c) + billPart4(id, a, b, c) + billPart5(id, a, b, c) + billPart6(id, a, b, c) + billPart7(id, a, b, c) + billAux1(a, b, c) + billAux2(a, b, c) + billAux3(a, b, c) + billAux4(a, b, c) + billAux5(a, b, c) + billAux6(a, b, c) + billAux7(a, b, c); } } }
     return fetchJson(id);
 }
 "#,
     )
     .unwrap();
 
-    // Cluster 2 in `adapters/`: Automation (2 collaborating files with cog >= 15, disjoint from Billing!)
-    fs::write(
-        root.join("src/adapters/autoWorker.ts"),
-        r#"
-import { fetchJson } from "./http";
-export function runJob(id: string, a: boolean, b: boolean, c: boolean) {
-    if (a) { if (b) { if (c) { return fetchJson(id); } } }
-    if (b) { if (c) { return "y"; } }
-    return "";
-}
-"#,
-    )
-    .unwrap();
+    // Cluster 2 in `adapters/`: Automation (7 collaborating files, disjoint from Billing!)
+    for i in 1..=7 {
+        fs::write(
+            root.join(format!("src/adapters/autoPart{i}.ts")),
+            format!(
+                r#"
+import {{ fetchJson }} from "./http";
+export function autoPart{i}(id: string, a: boolean, b: boolean, c: boolean) {{
+    let x = 0;
+    if (a) {{ if (b) {{ if (c) {{ x += 1; }} else {{ x += 2; }} }} }}
+    if (b) {{ if (c) {{ x += 3; }} }}
+    if (c) {{ if (a) {{ x += 4; }} }}
+    return fetchJson(id) + x;
+}}
+export function autoAux{i}(a: boolean, b: boolean, c: boolean) {{
+    let x = 0;
+    if (a) {{ if (b) {{ if (c) {{ x += 1; }} }} }}
+    if (c) {{ if (b) {{ x += 2; }} }}
+    return x;
+}}
+"#
+            ),
+        )
+        .unwrap();
+    }
     fs::write(
         root.join("src/adapters/autoApi.ts"),
         r#"
 import { fetchJson } from "./http";
-import { runJob } from "./autoWorker";
+import { autoPart1, autoAux1 } from "./autoPart1";
+import { autoPart2, autoAux2 } from "./autoPart2";
+import { autoPart3, autoAux3 } from "./autoPart3";
+import { autoPart4, autoAux4 } from "./autoPart4";
+import { autoPart5, autoAux5 } from "./autoPart5";
+import { autoPart6, autoAux6 } from "./autoPart6";
+import { autoPart7, autoAux7 } from "./autoPart7";
 export function handleAuto(id: string, a: boolean, b: boolean, c: boolean) {
-    if (a) { if (b) { if (c) { return runJob(id, a, b, c); } } }
+    if (a) { if (b) { if (c) { return autoPart1(id, a, b, c) + autoPart2(id, a, b, c) + autoPart3(id, a, b, c) + autoPart4(id, a, b, c) + autoPart5(id, a, b, c) + autoPart6(id, a, b, c) + autoPart7(id, a, b, c) + autoAux1(a, b, c) + autoAux2(a, b, c) + autoAux3(a, b, c) + autoAux4(a, b, c) + autoAux5(a, b, c) + autoAux6(a, b, c) + autoAux7(a, b, c); } } }
     return fetchJson(id);
 }
 "#,
@@ -2208,31 +2244,33 @@ export function webauthnEndpoint(a: boolean, b: boolean, c: boolean) {
     )
     .unwrap();
 
-    // Kitchen-sink module mixing Billing + Automation clusters inside ONE file!
-    fs::write(
-        root.join("src/kitchenSink.ts"),
-        r#"
-function billStep1(a: boolean, b: boolean, c: boolean) {
-    if (a) { if (b) { if (c) { return 1; } } }
-    return 0;
-}
-export function runBillingSink(a: boolean, b: boolean, c: boolean) {
-    if (a) { if (b) { if (c) { return billStep1(a, b, c); } } }
-    return 0;
-}
-function autoStep1(a: boolean, b: boolean, c: boolean) {
-    if (a) { if (b) { if (c) { return 2; } } }
-    return 0;
-}
-export function runAutoSink(a: boolean, b: boolean, c: boolean) {
-    if (a) { if (b) { if (c) { return autoStep1(a, b, c); } } }
-    return 0;
-}
-function unusedGlue(x: number) { return x; }
-export function keepGlue() { return unusedGlue(1); }
-"#,
-    )
-    .unwrap();
+    // Kitchen-sink module mixing substantial Billing + Automation clusters inside ONE file!
+    let mut sink_src = String::new();
+    for (p, fname) in [("bill", "runBillingSink"), ("auto", "runAutoSink")] {
+        for i in 1..=8 {
+            sink_src.push_str(&format!(
+                r#"
+function {p}Step{i}(a: boolean, b: boolean, c: boolean) {{
+    let x = 0;
+    if (a) {{ if (b) {{ if (c) {{ x += {i}; }} else {{ x += 2; }} }} }}
+    if (b) {{ if (c) {{ x += 3; }} }}
+    return x;
+}}
+"#
+            ));
+        }
+        sink_src.push_str(&format!(
+            r#"
+export function {fname}(a: boolean, b: boolean, c: boolean) {{
+    let s = {p}Step1(a, b, c) + {p}Step2(a, b, c) + {p}Step3(a, b, c) + {p}Step4(a, b, c) + {p}Step5(a, b, c) + {p}Step6(a, b, c) + {p}Step7(a, b, c) + {p}Step8(a, b, c);
+    if (a) {{ if (b) {{ if (c) {{ s += 1; }} }} }}
+    return s;
+}}
+"#
+        ));
+    }
+    sink_src.push_str("function unusedGlue(x: number) { return x; }\nexport function keepGlue() { return unusedGlue(1); }\n");
+    fs::write(root.join("src/kitchenSink.ts"), sink_src).unwrap();
 
     fs::write(
         root.join("src/index.ts"),
@@ -2499,41 +2537,51 @@ fn mixed_responsibility_requirement_flags_coarse_god_requirement_and_clears_when
     let root = dir.path();
     fs::create_dir_all(root.join("src")).unwrap();
 
-    // Three independent, non-collaborating language subgraphs each with >= 25 cognitive complexity
+    // Three independent, non-collaborating language subgraphs with substantial multi-file mass
     for (lang, prefix) in [("ts", "Ts"), ("rust", "Rust"), ("py", "Py")] {
-        fs::write(
-            root.join(format!("src/{lang}_parse.ts")),
-            format!(
-                r#"
-export function parse{prefix}A(a: boolean, b: boolean, c: boolean) {{
+        for part in 1..=5 {
+            fs::write(
+                root.join(format!("src/{lang}_parse{part}.ts")),
+                format!(
+                    r#"
+export function parse{prefix}{part}A(a: boolean, b: boolean, c: boolean) {{
     let x = 0;
     if (a) {{ if (b) {{ if (c) {{ x += 1; }} else {{ x += 2; }} }} }}
     if (b) {{ if (c) {{ x += 3; }} }}
     return x;
 }}
-export function parse{prefix}B(a: boolean, b: boolean, c: boolean) {{
+export function parse{prefix}{part}B(a: boolean, b: boolean, c: boolean) {{
     let x = 0;
     if (a) {{ if (b) {{ if (c) {{ x += 1; }} }} }}
     if (c) {{ if (a) {{ x += 2; }} }}
     return x;
 }}
-export function parse{prefix}C(a: boolean, b: boolean, c: boolean) {{
+export function parse{prefix}{part}C(a: boolean, b: boolean, c: boolean) {{
     let x = 0;
     if (a) {{ if (b) {{ x += 1; }} }}
     if (b) {{ if (c) {{ x += 2; }} }}
     return x;
 }}
 "#
-            ),
-        )
-        .unwrap();
+                ),
+            )
+            .unwrap();
+        }
         fs::write(
             root.join(format!("src/{lang}_resolve.ts")),
             format!(
                 r#"
-import {{ parse{prefix}A, parse{prefix}B, parse{prefix}C }} from "./{lang}_parse";
+import {{ parse{prefix}1A, parse{prefix}1B, parse{prefix}1C }} from "./{lang}_parse1";
+import {{ parse{prefix}2A, parse{prefix}2B, parse{prefix}2C }} from "./{lang}_parse2";
+import {{ parse{prefix}3A, parse{prefix}3B, parse{prefix}3C }} from "./{lang}_parse3";
+import {{ parse{prefix}4A, parse{prefix}4B, parse{prefix}4C }} from "./{lang}_parse4";
+import {{ parse{prefix}5A, parse{prefix}5B, parse{prefix}5C }} from "./{lang}_parse5";
 export function resolve{prefix}(a: boolean, b: boolean, c: boolean) {{
-    let s = parse{prefix}A(a, b, c) + parse{prefix}B(a, b, c) + parse{prefix}C(a, b, c);
+    let s = parse{prefix}1A(a, b, c) + parse{prefix}1B(a, b, c) + parse{prefix}1C(a, b, c)
+        + parse{prefix}2A(a, b, c) + parse{prefix}2B(a, b, c) + parse{prefix}2C(a, b, c)
+        + parse{prefix}3A(a, b, c) + parse{prefix}3B(a, b, c) + parse{prefix}3C(a, b, c)
+        + parse{prefix}4A(a, b, c) + parse{prefix}4B(a, b, c) + parse{prefix}4C(a, b, c)
+        + parse{prefix}5A(a, b, c) + parse{prefix}5B(a, b, c) + parse{prefix}5C(a, b, c);
     if (a) {{ if (b) {{ if (c) {{ s += 1; }} }} }}
     if (c) {{ if (b) {{ s += 2; }} }}
     return s;
@@ -2598,23 +2646,11 @@ export function main() {
                 satisfies: vec!["extract.all".to_string()],
             },
             TraceMapping {
-                target: "src/ts_parse.ts".to_string(),
-                satisfies: vec!["extract.all".to_string()],
-            },
-            TraceMapping {
                 target: "src/rust_resolve.ts".to_string(),
                 satisfies: vec!["extract.all".to_string()],
             },
             TraceMapping {
-                target: "src/rust_parse.ts".to_string(),
-                satisfies: vec!["extract.all".to_string()],
-            },
-            TraceMapping {
                 target: "src/py_resolve.ts".to_string(),
-                satisfies: vec!["extract.all".to_string()],
-            },
-            TraceMapping {
-                target: "src/py_parse.ts".to_string(),
                 satisfies: vec!["extract.all".to_string()],
             },
         ],
@@ -2762,79 +2798,46 @@ fn three_way_parallel_dispatch_module_is_flagged_as_mixed_responsibility() {
     let root = dir.path();
     fs::create_dir_all(root.join("src")).unwrap();
 
-    // Horizontal kitchen-sink: thin dispatcher + shared helper + 3 parallel language clusters
-    fs::write(
-        root.join("src/visitors.ts"),
+    // Horizontal kitchen-sink: thin dispatcher + shared helper + 3 substantial parallel language clusters
+    let mut src = String::from("function helper(x: number) { return x + 1; }\n");
+    for (lang, prefix) in [("ts", "Ts"), ("rust", "Rust"), ("py", "Py")] {
+        for part in 1..=5 {
+            src.push_str(&format!(
+                r#"
+function {lang}Leaf{part}(a: boolean, b: boolean, c: boolean) {{
+    let s = 0;
+    if (a) {{ if (b) {{ if (c) {{ s += helper({part}); }} else {{ s += 2; }} }} }}
+    if (b) {{ if (a) {{ s += 3; }} }}
+    return s;
+}}
+"#
+            ));
+        }
+        src.push_str(&format!(
+            r#"
+function visit{prefix}(a: boolean, b: boolean, c: boolean) {{
+    let r = {lang}Leaf1(a, b, c) + {lang}Leaf2(a, b, c) + {lang}Leaf3(a, b, c) + {lang}Leaf4(a, b, c) + {lang}Leaf5(a, b, c);
+    if (a) {{ if (b) {{ r += 1; }} }}
+    return r;
+}}
+"#
+        ));
+    }
+    src.push_str(
         r#"
-function helper(x: number) { return x + 1; }
-
-function tsLeafA(a: boolean, b: boolean) {
-    let s = 0;
-    if (a) { if (b) { s += helper(1); } }
-    if (b) { if (a) { s += 2; } }
-    return s;
-}
-function tsLeafB(a: boolean, b: boolean) {
-    let s = 0;
-    if (a) { if (b) { s += helper(2); } }
-    if (b) { if (a) { s += 3; } }
-    return s;
-}
-function visitTs(a: boolean, b: boolean) {
-    let r = tsLeafA(a, b) + tsLeafB(a, b);
-    if (a) { if (b) { r += 1; } }
-    return r;
-}
-
-function rustLeafA(a: boolean, b: boolean) {
-    let s = 0;
-    if (a) { if (b) { s += helper(3); } }
-    if (b) { if (a) { s += 2; } }
-    return s;
-}
-function rustLeafB(a: boolean, b: boolean) {
-    let s = 0;
-    if (a) { if (b) { s += helper(4); } }
-    if (b) { if (a) { s += 3; } }
-    return s;
-}
-function visitRust(a: boolean, b: boolean) {
-    let r = rustLeafA(a, b) + rustLeafB(a, b);
-    if (a) { if (b) { r += 1; } }
-    return r;
-}
-
-function pyLeafA(a: boolean, b: boolean) {
-    let s = 0;
-    if (a) { if (b) { s += helper(5); } }
-    if (b) { if (a) { s += 2; } }
-    return s;
-}
-function pyLeafB(a: boolean, b: boolean) {
-    let s = 0;
-    if (a) { if (b) { s += helper(6); } }
-    if (b) { if (a) { s += 3; } }
-    return s;
-}
-function visitPy(a: boolean, b: boolean) {
-    let r = pyLeafA(a, b) + pyLeafB(a, b);
-    if (a) { if (b) { r += 1; } }
-    return r;
-}
-
-export function dispatch(lang: string, a: boolean, b: boolean) {
+export function dispatch(lang: string, a: boolean, b: boolean, c: boolean) {
     switch (lang) {
-        case "ts": return visitTs(a, b);
-        case "rust": return visitRust(a, b);
-        default: return visitPy(a, b);
+        case "ts": return visitTs(a, b, c);
+        case "rust": return visitRust(a, b, c);
+        default: return visitPy(a, b, c);
     }
 }
 "#,
-    )
-    .unwrap();
+    );
+    fs::write(root.join("src/visitors.ts"), src).unwrap();
     fs::write(
         root.join("src/index.ts"),
-        "import { dispatch } from \"./visitors\";\nexport function main() { dispatch(\"ts\", true, true); }\n",
+        "import { dispatch } from \"./visitors\";\nexport function main() { dispatch(\"ts\", true, true, true); }\n",
     )
     .unwrap();
 
@@ -2850,6 +2853,54 @@ export function dispatch(lang: string, a: boolean, b: boolean) {
         }),
         "expected 3-way horizontal dispatcher src/visitors.ts to be flagged: {report:#?}"
     );
+}
+
+#[test]
+fn structural_policy_checks_do_not_corrupt_certified_extrinsic_debt() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    // A single reachable, mapped function exceeding cognitive cap (> 20) with ZERO dead code / ports / cycles.
+    fs::write(
+        root.join("src/index.ts"),
+        r#"
+export function deepNested(a: boolean, b: boolean, c: boolean, d: boolean, e: boolean) {
+    let x = 0;
+    if (a) {
+        if (b) {
+            if (c) {
+                if (d) {
+                    if (e) { x += 1; }
+                }
+            }
+        }
+    }
+    if (b) {
+        if (c) {
+            if (d) { x += 2; }
+        }
+    }
+    return x;
+}
+"#,
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+
+    // Epistemic separation (`CombinedPolicy.certified_debt_independent_of_style` in `Policy.lean`):
+    // `HighCognitive` is tracked in `policy_violations`, NEVER corrupting `total_certified_savings`,
+    // while still failing the gate (`passes_policy == false`) until waived!
+    assert_eq!(report.total_certified_savings, 0);
+    assert_eq!(report.actionable_savings, 0);
+    assert_eq!(report.policy_violations, 1);
+    assert_eq!(report.actionable_policy_violations, 1);
+    assert!(!report.passes_policy);
 }
 
 

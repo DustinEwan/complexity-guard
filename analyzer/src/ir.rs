@@ -210,6 +210,15 @@ pub enum FindingKind {
     MixedResponsibilityRequirement,
 }
 
+impl FindingKind {
+    /// Structural readability/style policy checks (`CombinedPolicy.acceptedStyleViolations`
+    /// in `Policy.lean`) enforce team conventions without claiming a certified lower bound
+    /// on global extrinsic complexity `E(i, P)`.
+    pub fn is_policy_check(&self) -> bool {
+        matches!(self, Self::HighCognitive | Self::HighCyclomatic)
+    }
+}
+
 /// A single step in a composable `ReductionChain` (`formal/CodeComplexity/Policy.lean`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CertifiedFinding {
@@ -267,6 +276,12 @@ pub struct AnalysisReport {
     /// Unaccepted portion gated against `allowance`.
     pub actionable_savings: u64,
     pub allowance: u64,
+    /// Total structural/readability policy violations (`CombinedPolicy` in `Policy.lean`).
+    #[serde(default)]
+    pub policy_violations: usize,
+    /// Unwaived structural/readability policy violations.
+    #[serde(default)]
+    pub actionable_policy_violations: usize,
     pub passes_policy: bool,
     pub findings: Vec<CertifiedFinding>,
     pub protected_ports: Vec<String>,

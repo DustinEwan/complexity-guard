@@ -1,9 +1,10 @@
 pub mod resolve;
 
 use crate::extract::metrics::{
-    ExtractedModule, RawSymbol, WalkStats, add_param_surface, detect_flag_call, finalize_module,
-    finalize_symbols, is_tiny_forwarder, node_text, push_named_symbol, record_common_ast_node,
+    ExtractedModule, WalkStats, add_param_surface, detect_flag_call, finalize_module,
+    is_tiny_forwarder, node_text, record_common_ast_node,
 };
+use crate::extract::symbols::{RawSymbol, finalize_symbols, push_named_symbol};
 use crate::ir::{Language, ProtectedAspect, SymbolKind};
 use anyhow::{Context, Result};
 use tree_sitter::{Node, Parser};

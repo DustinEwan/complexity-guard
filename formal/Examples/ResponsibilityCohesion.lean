@@ -200,16 +200,16 @@ def kalmanPartitionGraph : PartitionGraph where
   nodes := {0, 1, 2}
   demand := fun _ => 3
   exposure := fun _ => 3
+  unrelated := fun _ _ => false
   edgeWeight := fun u v => if u = v then 0 else 20
   boundaryCeremony := 10
 
 theorem kalmanPartitionGraph_never_splits (part : ℕ → ℕ) :
     kalmanPartitionGraph.partitionCost PartitionGraph.trivialPart ≤
       kalmanPartitionGraph.partitionCost part := by
-  apply kalmanPartitionGraph.trivial_optimal_of_coupling_ge_coLocation
-  intro u hu v hv
-  have hne : u ≠ v := (Finset.mem_erase.mp hv).1.symm
-  simp [kalmanPartitionGraph, hne]
+  apply kalmanPartitionGraph.trivial_optimal_of_all_related
+  intro _ _ _ _
+  rfl
 
 /-- **Tiny Helper Absorption:** Splitting a small helper (`node 2`, demand = 1, exposure = 1)
 out of a cohesive pair (`nodes 0, 1`) pays ceremony `15` + cut `2` > saved `12`, so
@@ -222,6 +222,7 @@ def tinyHelperGraph : PartitionGraph where
   exposure
     | 2 => 1
     | _ => 3
+  unrelated := fun u v => u != v
   edgeWeight
     | 0, 2 => 1
     | 1, 2 => 1
@@ -248,6 +249,9 @@ def hubAndSpokeExtractors : PartitionGraph where
     | 0 => 2
     | 1 => 2
     | _ => 10
+  -- Only the 3 language branches `{2, 3, 4}` are mutually unrelated; hub `0` reaches all
+  -- branches and all branches reach utility leaf `1`!
+  unrelated := fun u v => u >= 2 && v >= 2 && u != v
   edgeWeight
     | 0, 2 => 2
     | 0, 3 => 2

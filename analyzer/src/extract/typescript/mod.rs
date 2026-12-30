@@ -2,10 +2,13 @@ pub mod jsonc;
 pub mod project;
 
 use crate::extract::metrics::{
-    ExtractedModule, RawSymbol, WalkStats, add_param_surface, clean_join, collect_identifiers,
-    count_cognitive, count_decisions, detect_flag_call, extract_first_quoted_literal,
-    finalize_module, finalize_symbols, is_tiny_forwarder, node_text, push_named_symbol,
+    ExtractedModule, WalkStats, add_param_surface, clean_join, detect_flag_call,
+    extract_first_quoted_literal, finalize_module, is_tiny_forwarder, node_text,
     record_common_ast_node, strip_quotes,
+};
+use crate::extract::symbols::{
+    RawSymbol, collect_identifiers, count_cognitive, count_decisions, finalize_symbols,
+    push_named_symbol,
 };
 use crate::extract::typescript::project::TsProject;
 use crate::ir::{Language, SymbolKind};

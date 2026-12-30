@@ -1,6 +1,7 @@
 pub mod cohesion;
 pub mod detect;
 pub mod graph;
+pub mod partition;
 pub mod query;
 pub mod trace;
 pub mod traceability;
@@ -114,20 +115,32 @@ pub fn analyze(
     detect_mixed_responsibility_directories(&working, spec, map, &accepted_ids, &mut findings);
     detect_mixed_responsibility_requirements(&working, spec, map, &accepted_ids, &mut findings);
 
-    let total_certified_savings: u64 = findings.iter().map(|f| f.savings).sum();
+    // Epistemic separation (`CombinedPolicy.certified_debt_independent_of_style` in `Policy.lean`):
+    // certified extrinsic savings never include structural readability policy checks.
+    let total_certified_savings: u64 = findings
+        .iter()
+        .filter(|f| !f.kind.is_policy_check())
+        .map(|f| f.savings)
+        .sum();
     let accepted_savings: u64 = findings
         .iter()
-        .filter(|f| f.accepted)
+        .filter(|f| !f.kind.is_policy_check() && f.accepted)
         .map(|f| f.savings)
         .sum();
     let actionable_savings: u64 = findings
         .iter()
-        .filter(|f| !f.accepted)
+        .filter(|f| !f.kind.is_policy_check() && !f.accepted)
         .map(|f| f.savings)
         .sum();
     debug_assert_eq!(accepted_savings + actionable_savings, total_certified_savings);
 
-    let passes_policy = actionable_savings <= policy.allowance;
+    let policy_violations = findings.iter().filter(|f| f.kind.is_policy_check()).count();
+    let actionable_policy_violations = findings
+        .iter()
+        .filter(|f| f.kind.is_policy_check() && !f.accepted)
+        .count();
+
+    let passes_policy = actionable_savings <= policy.allowance && actionable_policy_violations == 0;
 
     AnalysisReport {
         root: ir.root.clone(),
@@ -142,6 +155,8 @@ pub fn analyze(
         accepted_savings,
         actionable_savings,
         allowance: policy.allowance,
+        policy_violations,
+        actionable_policy_violations,
         passes_policy,
         findings,
         protected_ports,

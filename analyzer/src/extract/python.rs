@@ -1,7 +1,9 @@
 use crate::extract::metrics::{
-    ExtractedModule, RawSymbol, WalkStats, clean_join, collect_identifiers, detect_flag_call,
-    finalize_module, finalize_symbols, is_tiny_forwarder, node_text, push_named_symbol,
-    record_common_ast_node,
+    ExtractedModule, WalkStats, clean_join, detect_flag_call, finalize_module, is_tiny_forwarder,
+    node_text, record_common_ast_node,
+};
+use crate::extract::symbols::{
+    RawSymbol, collect_identifiers, finalize_symbols, push_named_symbol,
 };
 use crate::ir::{Language, SymbolKind};
 use anyhow::{Context, Result};
