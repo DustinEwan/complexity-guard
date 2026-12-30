@@ -1721,11 +1721,8 @@ export function main() { return setupTwoFactor() && disableTwoFactor("123"); }
     assert_eq!(t_gen.requirements.len(), 1, "got: {t_gen:#?}");
     assert_eq!(t_gen.requirements[0].requirement_id, "auth.2fa-setup");
     assert_eq!(
-        t_gen.requirements[0].via_chain,
-        vec![
-            "src/totp.ts::TotpEngine.generateSecret",
-            "src/setup.ts::setupTwoFactor"
-        ]
+        t_gen.requirements[0].via_paths,
+        vec![vec!["src/setup.ts::setupTwoFactor"]]
     );
 
     // 2. Tracing method `TotpEngine.verifyToken` attributes ONLY to `auth.2fa-disable`!
@@ -1739,6 +1736,35 @@ export function main() { return setupTwoFactor() && disableTwoFactor("123"); }
     assert!(
         t_unused.requirements.is_empty(),
         "unused sibling export must not inherit callers of other exports: {t_unused:#?}"
+    );
+
+    // 4. Fuzzy `query_symbols` ("genSec") and typo fallback ("verfyToken") find exact targets with unified caller paths!
+    let q = engine::query_symbols(&ir, &spec, &map, "genSec", 10, false);
+    assert_eq!(q.matches.len(), 1, "expected 1 fuzzy match for genSec: {q:#?}");
+    assert_eq!(q.matches[0].id, "src/totp.ts::TotpEngine.generateSecret");
+    assert_eq!(q.matches[0].requirements.len(), 1);
+    assert_eq!(q.matches[0].requirements[0].requirement_id, "auth.2fa-setup");
+    assert_eq!(
+        q.matches[0].requirements[0].via_paths,
+        vec![vec!["src/setup.ts::setupTwoFactor"]]
+    );
+
+    let q_typo = engine::query_symbols(&ir, &spec, &map, "verfyToken", 10, false);
+    assert_eq!(
+        q_typo.matches.first().map(|m| m.id.as_str()),
+        Some("src/totp.ts::TotpEngine.verifyToken"),
+        "expected distance-ranked typo fallback to match verifyToken: {q_typo:#?}"
+    );
+
+    // 5. Exact query returns ONLY exact matches (not noisy fuzzy matches) unless include_fuzzy=true!
+    let q_caller = engine::query_symbols(&ir, &spec, &map, "setupTwoFactor", 10, false);
+    assert_eq!(q_caller.matches.len(), 1);
+    assert!(
+        q_caller.matches[0]
+            .callees
+            .iter()
+            .any(|c| c == "src/totp.ts::TotpEngine.generateSecret"),
+        "expected TotpEngine.generateSecret in callees: {q_caller:#?}"
     );
 }
 

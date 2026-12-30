@@ -51,6 +51,40 @@ enum Commands {
         target: String,
         #[arg(default_value = ".")]
         path: PathBuf,
+        /// Max caller paths to show per requirement (ignored with --all).
+        #[arg(long, default_value_t = 5)]
+        top: usize,
+        /// Show all caller paths without truncation.
+        #[arg(long)]
+        all: bool,
+        /// Filter output to a specific requirement ID (or substring).
+        #[arg(long)]
+        req: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        no_cache: bool,
+    },
+    /// Query functions, classes, or methods (exact-first, then distance-ranked fuzzy fallback).
+    Query {
+        pattern: String,
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Max symbol matches to show (ignored with --all).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Max caller paths to show per requirement (ignored with --all).
+        #[arg(long, default_value_t = 5)]
+        top: usize,
+        /// Show all matches and all caller paths without truncation.
+        #[arg(long)]
+        all: bool,
+        /// Filter requirement traces to a specific requirement ID (or substring).
+        #[arg(long)]
+        req: Option<String>,
+        /// Include fuzzy matches even when exact matches exist.
+        #[arg(long)]
+        fuzzy: bool,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -133,9 +167,39 @@ fn main() -> Result<ExitCode> {
         Commands::Trace {
             target,
             path,
+            top,
+            all,
+            req,
             json,
             no_cache,
-        } => cmd_trace(&target, &path, json, !no_cache),
+        } => cmd_trace(
+            &target,
+            &path,
+            if all { usize::MAX } else { top },
+            req.as_deref(),
+            json,
+            !no_cache,
+        ),
+        Commands::Query {
+            pattern,
+            path,
+            limit,
+            top,
+            all,
+            req,
+            fuzzy,
+            json,
+            no_cache,
+        } => cmd_query(
+            &pattern,
+            &path,
+            if all { usize::MAX } else { limit },
+            if all { usize::MAX } else { top },
+            req.as_deref(),
+            fuzzy,
+            json,
+            !no_cache,
+        ),
         Commands::ExtractSpec { path, write, json } => cmd_extract_spec(&path, write, json),
         Commands::Diff {
             base_path,
@@ -248,12 +312,25 @@ fn cmd_explain_boundary(node_id: &str, path: &Path, json: bool) -> Result<ExitCo
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_trace(target: &str, path: &Path, json: bool, use_cache: bool) -> Result<ExitCode> {
+fn cmd_trace(
+    target: &str,
+    path: &Path,
+    top_paths: usize,
+    req_filter: Option<&str>,
+    json: bool,
+    use_cache: bool,
+) -> Result<ExitCode> {
     let spec = resolve_spec(path, &load_spec(path)?)?;
     let map = load_map(path)?;
     let policy = load_policy(path)?;
     let cached = cache::run_cached_analysis(path, &spec, &map, &policy, use_cache)?;
-    let report = engine::trace_target(&cached.ir, &spec, &map, target);
+    let mut report = engine::trace_target(&cached.ir, &spec, &map, target);
+    if let Some(rf) = req_filter {
+        let rf_lower = rf.to_ascii_lowercase();
+        report
+            .requirements
+            .retain(|r| r.requirement_id.to_ascii_lowercase().contains(&rf_lower));
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(ExitCode::SUCCESS);
@@ -270,16 +347,111 @@ fn cmd_trace(target: &str, path: &Path, json: bool, use_cache: bool) -> Result<E
             "no (unreachable from roots)"
         }
     );
-    if report.requirements.is_empty() {
-        println!("In service of 0 requirement(s) — NOT attributed to any active requirement.");
-    } else {
-        println!("In service of {} requirement(s):", report.requirements.len());
-        for attr in &report.requirements {
-            println!("  • {} — {}", attr.requirement_id, attr.summary);
-            println!("      via: {}", attr.via_chain.join(" <- "));
+    print_requirement_attributions(&report.requirements, &report.unattributed_callers, top_paths);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_query(
+    pattern: &str,
+    path: &Path,
+    limit: usize,
+    top_paths: usize,
+    req_filter: Option<&str>,
+    include_fuzzy: bool,
+    json: bool,
+    use_cache: bool,
+) -> Result<ExitCode> {
+    let spec = resolve_spec(path, &load_spec(path)?)?;
+    let map = load_map(path)?;
+    let policy = load_policy(path)?;
+    let cached = cache::run_cached_analysis(path, &spec, &map, &policy, use_cache)?;
+    let mut report = engine::query_symbols(&cached.ir, &spec, &map, pattern, limit, include_fuzzy);
+    if let Some(rf) = req_filter {
+        let rf_lower = rf.to_ascii_lowercase();
+        for m in &mut report.matches {
+            m.requirements
+                .retain(|r| r.requirement_id.to_ascii_lowercase().contains(&rf_lower));
         }
     }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!("Query '{}' -> {} match(es)", report.query, report.total_matches);
+    for m in &report.matches {
+        print_query_match(m, top_paths);
+    }
+    if report.total_matches > report.matches.len() {
+        println!(
+            "\nShowing {} of {} matches. Use --limit N, --all, or refine your query to see more.",
+            report.matches.len(),
+            report.total_matches
+        );
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+fn print_query_match(m: &code_complexity_analyzer::ir::SymbolQueryMatch, top_paths: usize) {
+    println!(
+        "\n{} [{:?}, exported={}, reachable={}, cyclomatic={}, cognitive={}]",
+        m.id, m.kind, m.exported, m.reachable_from_roots, m.cyclomatic, m.cognitive
+    );
+    if !m.callees.is_empty() {
+        let shown = m.callees.len().min(top_paths);
+        println!("  callees ({}): {}", m.callees.len(), m.callees[..shown].join(", "));
+        if m.callees.len() > shown {
+            println!(
+                "    Showing {} of {} callees. Use --top N or --all to see more.",
+                shown,
+                m.callees.len()
+            );
+        }
+    }
+    print_requirement_attributions(&m.requirements, &m.unattributed_callers, top_paths);
+}
+
+fn print_requirement_attributions(
+    requirements: &[code_complexity_analyzer::ir::RequirementAttribution],
+    unattributed: &[String],
+    top_paths: usize,
+) {
+    if requirements.is_empty() {
+        println!("  requirements: none (NOT attributed to any active requirement)");
+    } else {
+        println!("  requirements ({}):", requirements.len());
+        for attr in requirements {
+            println!("    • {} — {}", attr.requirement_id, attr.summary);
+            let shown = attr.via_paths.len().min(top_paths);
+            for path in &attr.via_paths[..shown] {
+                if path.is_empty() {
+                    println!("        (direct mapping)");
+                } else {
+                    println!("        <- {}", path.join(" <- "));
+                }
+            }
+            if attr.via_paths.len() > shown {
+                println!(
+                    "        Showing {} of {} caller paths. Use --top N, --all, or --req <id> to see more.",
+                    shown,
+                    attr.via_paths.len()
+                );
+            }
+        }
+    }
+    if !unattributed.is_empty() {
+        let shown = unattributed.len().min(top_paths);
+        println!("  unattributed callers ({}):", unattributed.len());
+        for c in &unattributed[..shown] {
+            println!("    <- {c}");
+        }
+        if unattributed.len() > shown {
+            println!(
+                "    Showing {} of {} unattributed callers. Use --top N or --all to see more.",
+                shown,
+                unattributed.len()
+            );
+        }
+    }
 }
 
 fn cmd_extract_spec(path: &Path, write: bool, json: bool) -> Result<ExitCode> {

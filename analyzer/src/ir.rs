@@ -295,13 +295,14 @@ pub struct DiffReport {
     pub head_passes_policy: bool,
 }
 
-/// Reverse attribution explaining which active requirement(s) a module or symbol serves.
+/// Reverse attribution explaining which active requirement(s) a module or symbol serves,
+/// with one shortest upward path per direct caller (empty path = directly mapped target).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequirementAttribution {
     pub requirement_id: String,
     pub summary: String,
-    /// Shortest reverse dependency chain from the queried target upward to the mapped anchor.
-    pub via_chain: Vec<String>,
+    /// Shortest upward caller paths (`[direct_caller, ..., mapped_anchor]`; empty = direct mapping).
+    pub via_paths: Vec<Vec<String>>,
 }
 
 /// Output of `cx trace <target>`: reverse dependency attribution to active requirements.
@@ -311,6 +312,33 @@ pub struct TraceReport {
     pub exists: bool,
     pub reachable_from_roots: bool,
     pub requirements: Vec<RequirementAttribution>,
+    /// Direct callers that do not reach any active requirement in `spec.yaml`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unattributed_callers: Vec<String>,
+}
+
+/// A single matched symbol from `cx query <pattern>` with callees and requirement-grouped caller paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolQueryMatch {
+    pub id: String,
+    pub name: String,
+    pub kind: SymbolKind,
+    pub exported: bool,
+    pub cyclomatic: u64,
+    pub cognitive: u64,
+    pub reachable_from_roots: bool,
+    pub callees: Vec<String>,
+    pub requirements: Vec<RequirementAttribution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unattributed_callers: Vec<String>,
+}
+
+/// Output of `cx query <pattern>`: fuzzy symbol search + callers/callees + requirement traces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryReport {
+    pub query: String,
+    pub total_matches: usize,
+    pub matches: Vec<SymbolQueryMatch>,
 }
 
 /// Structured context returned to an agent to draft `.complexity/spec.yaml` (Direction B).

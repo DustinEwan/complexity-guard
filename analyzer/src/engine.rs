@@ -4,7 +4,7 @@ use crate::config::{
 use crate::ir::{
     AnalysisReport, BoundaryExplanation, BoundaryVerdict, CertifiedFinding, ComplexityIr,
     Confidence, DiffReport, FindingKind, IrNode, MultiAxisCost, NodeRole, ParetoDiffVerdict,
-    RequirementAttribution, SpecContext, TraceReport,
+    QueryReport, RequirementAttribution, SpecContext, SymbolQueryMatch, TraceReport,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -1312,8 +1312,8 @@ pub fn diff_irs(
 }
 
 /// Reverse-graph attribution query: given a module (`src/util.ts`) or symbol
-/// (`src/catalog.ts::normalize`), walk upward through intra-file callers and reverse module
-/// dependencies to report every active requirement in `spec.yaml` that it serves.
+/// (`src/catalog.ts::normalize`), trace every direct caller upward to report all active
+/// requirements it serves (grouped by requirement) plus any unattributed callers.
 pub fn trace_target(
     ir: &ComplexityIr,
     spec: &ResolvedSpec,
@@ -1329,6 +1329,7 @@ pub fn trace_target(
             exists: false,
             reachable_from_roots: false,
             requirements: Vec::new(),
+            unattributed_callers: Vec::new(),
         };
     };
     if let Some(sym_name) = sym_opt {
@@ -1338,6 +1339,7 @@ pub fn trace_target(
                 exists: false,
                 reachable_from_roots: false,
                 requirements: Vec::new(),
+                unattributed_callers: Vec::new(),
             };
         }
     }
@@ -1354,20 +1356,37 @@ pub fn trace_target(
 
     let anchors = collect_active_anchors(spec, map);
     let rev_deps = build_reverse_module_deps(ir);
-    let mut best_chains: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut req_paths: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
+    let mut unattributed_callers: BTreeSet<String> = BTreeSet::new();
 
     match sym_opt {
         None => {
-            trace_module_upward(file_id, &rev_deps, &anchors, &mut best_chains);
+            trace_module_grouped(
+                file_id,
+                &rev_deps,
+                &anchors,
+                &mut req_paths,
+                &mut unattributed_callers,
+            );
         }
         Some(sym_name) => {
-            trace_symbol_cross_file(ir, file_id, sym_name, &rev_deps, &anchors, &mut best_chains);
+            trace_symbol_grouped(
+                ir,
+                file_id,
+                sym_name,
+                &rev_deps,
+                &anchors,
+                &mut req_paths,
+                &mut unattributed_callers,
+            );
         }
     }
 
-    let requirements = best_chains
+    let requirements = req_paths
         .into_iter()
-        .map(|(req_id, via_chain)| {
+        .map(|(req_id, mut via_paths)| {
+            via_paths.sort_by(|a, b| (a.len(), a).cmp(&(b.len(), b)));
+            via_paths.dedup();
             let summary = spec
                 .requirements
                 .get(&req_id)
@@ -1376,7 +1395,7 @@ pub fn trace_target(
             RequirementAttribution {
                 requirement_id: req_id,
                 summary,
-                via_chain,
+                via_paths,
             }
         })
         .collect();
@@ -1386,6 +1405,7 @@ pub fn trace_target(
         exists: true,
         reachable_from_roots,
         requirements,
+        unattributed_callers: unattributed_callers.into_iter().collect(),
     }
 }
 
@@ -1575,7 +1595,7 @@ fn enqueue_cross_file_symbol_callers(
             }
         }
         let is_barrel = caller_node.star_reexports.iter().any(|r| r == file_id)
-            || caller_node.top_level_external_refs.iter().any(|r| r == ident);
+            || (!matched_sym && caller_node.top_level_external_refs.iter().any(|r| r == ident));
         if is_barrel || (!matched_sym && caller_node.symbols.is_empty()) {
             let next = SymTraceNode::Barrel(caller_file.to_string(), ident.to_string());
             if visited.insert(next.clone()) {
@@ -1605,24 +1625,53 @@ fn enqueue_intra_file_callers(
     }
 }
 
-fn trace_symbol_cross_file(
-    ir: &ComplexityIr,
-    start_file: &str,
-    start_sym: &str,
+fn collect_direct_sym_callers(
+    start: &SymTraceNode,
+    node: &IrNode,
+    sym_name: &str,
+    node_map: &HashMap<&str, &IrNode>,
     rev_deps: &HashMap<&str, Vec<&str>>,
-    anchors: &HashMap<&str, Vec<ActiveAnchor<'_>>>,
-    best: &mut BTreeMap<String, Vec<String>>,
-) {
-    let node_map: HashMap<&str, &IrNode> = ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let start = SymTraceNode::Sym(start_file.to_string(), start_sym.to_string());
-    let mut visited: HashSet<SymTraceNode> = HashSet::new();
+) -> Vec<SymTraceNode> {
+    let mut visited: HashSet<SymTraceNode> = HashSet::from([start.clone()]);
     let mut parent: HashMap<SymTraceNode, SymTraceNode> = HashMap::new();
     let mut queue: VecDeque<SymTraceNode> = VecDeque::new();
-    visited.insert(start.clone());
-    queue.push_back(start.clone());
+
+    enqueue_intra_file_callers(start, node, sym_name, &mut visited, &mut parent, &mut queue);
+    let escapes = node
+        .symbols
+        .iter()
+        .find(|s| s.name == sym_name)
+        .is_some_and(|s| s.exported)
+        || node.top_level_refs.iter().any(|r| r == sym_name);
+    if escapes {
+        enqueue_cross_file_symbol_callers(
+            start,
+            &node.id,
+            short_ident(sym_name),
+            node_map,
+            rev_deps,
+            &mut visited,
+            &mut parent,
+            &mut queue,
+        );
+    }
+    queue.into_iter().collect()
+}
+
+fn bfs_symbol_reqs_from(
+    seed: &SymTraceNode,
+    exclude: &SymTraceNode,
+    node_map: &HashMap<&str, &IrNode>,
+    rev_deps: &HashMap<&str, Vec<&str>>,
+    anchors: &HashMap<&str, Vec<ActiveAnchor<'_>>>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut best: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut visited: HashSet<SymTraceNode> = HashSet::from([exclude.clone(), seed.clone()]);
+    let mut parent: HashMap<SymTraceNode, SymTraceNode> = HashMap::new();
+    let mut queue: VecDeque<SymTraceNode> = VecDeque::from([seed.clone()]);
 
     while let Some(cur) = queue.pop_front() {
-        record_sym_trace_anchors(&start, &cur, &parent, anchors, best);
+        record_sym_trace_anchors(seed, &cur, &parent, anchors, &mut best);
         match &cur {
             SymTraceNode::Sym(file_id, sym_name) => {
                 let Some(&node) = node_map.get(file_id.as_str()) else {
@@ -1640,7 +1689,7 @@ fn trace_symbol_cross_file(
                         &cur,
                         file_id,
                         short_ident(sym_name),
-                        &node_map,
+                        node_map,
                         rev_deps,
                         &mut visited,
                         &mut parent,
@@ -1653,12 +1702,54 @@ fn trace_symbol_cross_file(
                     &cur,
                     file_id,
                     ident,
-                    &node_map,
+                    node_map,
                     rev_deps,
                     &mut visited,
                     &mut parent,
                     &mut queue,
                 );
+            }
+        }
+    }
+    best
+}
+
+fn trace_symbol_grouped(
+    ir: &ComplexityIr,
+    start_file: &str,
+    start_sym: &str,
+    rev_deps: &HashMap<&str, Vec<&str>>,
+    anchors: &HashMap<&str, Vec<ActiveAnchor<'_>>>,
+    req_paths: &mut BTreeMap<String, Vec<Vec<String>>>,
+    unattributed: &mut BTreeSet<String>,
+) {
+    let node_map: HashMap<&str, &IrNode> = ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let Some(&node) = node_map.get(start_file) else {
+        return;
+    };
+    let start = SymTraceNode::Sym(start_file.to_string(), start_sym.to_string());
+
+    // Direct anchors on `start_file::start_sym` (or whole-file anchor on `start_file`).
+    if let Some(file_anchors) = anchors.get(start_file) {
+        let start_label = start.label();
+        for a in file_anchors {
+            if (!a.is_symbol) || a.target == start_label {
+                for &req in &a.reqs {
+                    req_paths.entry(req.to_string()).or_default().push(Vec::new());
+                }
+            }
+        }
+    }
+
+    // Trace every direct caller individually so each caller is grouped under the requirement(s) it serves.
+    let direct = collect_direct_sym_callers(&start, node, start_sym, &node_map, rev_deps);
+    for caller in direct {
+        let reached = bfs_symbol_reqs_from(&caller, &start, &node_map, rev_deps, anchors);
+        if reached.is_empty() {
+            unattributed.insert(caller.label());
+        } else {
+            for (req, path) in reached {
+                req_paths.entry(req).or_default().push(path);
             }
         }
     }
@@ -1683,21 +1774,20 @@ fn record_module_trace_anchors(
     }
 }
 
-fn trace_module_upward(
-    start_file: &str,
+fn bfs_module_reqs_from(
+    seed: &str,
+    exclude: &str,
     rev_deps: &HashMap<&str, Vec<&str>>,
     anchors: &HashMap<&str, Vec<ActiveAnchor<'_>>>,
-    best: &mut BTreeMap<String, Vec<String>>,
-) {
-    let mut visited: HashSet<&str> = HashSet::new();
+) -> BTreeMap<String, Vec<String>> {
+    let mut best: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut visited: HashSet<&str> = HashSet::from([exclude, seed]);
     let mut parent: HashMap<&str, &str> = HashMap::new();
-    let mut queue: VecDeque<&str> = VecDeque::new();
-    visited.insert(start_file);
-    queue.push_back(start_file);
+    let mut queue: VecDeque<&str> = VecDeque::from([seed]);
 
     while let Some(cur) = queue.pop_front() {
         if let Some(file_anchors) = anchors.get(cur) {
-            record_module_trace_anchors(start_file, cur, file_anchors, &parent, best);
+            record_module_trace_anchors(seed, cur, file_anchors, &parent, &mut best);
         }
         if let Some(callers) = rev_deps.get(cur) {
             for &c in callers {
@@ -1708,6 +1798,178 @@ fn trace_module_upward(
             }
         }
     }
+    best
+}
+
+fn trace_module_grouped(
+    start_file: &str,
+    rev_deps: &HashMap<&str, Vec<&str>>,
+    anchors: &HashMap<&str, Vec<ActiveAnchor<'_>>>,
+    req_paths: &mut BTreeMap<String, Vec<Vec<String>>>,
+    unattributed: &mut BTreeSet<String>,
+) {
+    if let Some(file_anchors) = anchors.get(start_file) {
+        for a in file_anchors {
+            for &req in &a.reqs {
+                req_paths.entry(req.to_string()).or_default().push(Vec::new());
+            }
+        }
+    }
+    let Some(callers) = rev_deps.get(start_file) else {
+        return;
+    };
+    for &caller in callers {
+        let reached = bfs_module_reqs_from(caller, start_file, rev_deps, anchors);
+        if reached.is_empty() {
+            unattributed.insert(caller.to_string());
+        } else {
+            for (req, path) in reached {
+                req_paths.entry(req).or_default().push(path);
+            }
+        }
+    }
+}
+
+/// Symbol query across the cached graph:
+/// - Exact-first: if exact matches exist (and `include_fuzzy == false`), returns only exact matches.
+/// - Fuzzy fallback: ranks prefix, substring, subsequence, and typo matches by Levenshtein edit distance.
+pub fn query_symbols(
+    ir: &ComplexityIr,
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+    query: &str,
+    limit: usize,
+    include_fuzzy: bool,
+) -> QueryReport {
+    let q_trimmed = query.trim();
+    if q_trimmed.is_empty() {
+        return QueryReport {
+            query: query.to_string(),
+            total_matches: 0,
+            matches: Vec::new(),
+        };
+    }
+
+    let q_lower = q_trimmed.to_ascii_lowercase();
+    let mut ranked: Vec<(u8, usize, usize, &IrNode, &crate::ir::IrSymbol)> = Vec::new();
+    for node in &ir.nodes {
+        for sym in &node.symbols {
+            if let Some((tier, dist)) = rank_symbol_match(&q_lower, &sym.id, &sym.name) {
+                ranked.push((tier, dist, sym.name.len(), node, sym));
+            }
+        }
+    }
+    ranked.sort_by(|a, b| (a.0, a.1, a.2, &a.4.id).cmp(&(b.0, b.1, b.2, &b.4.id)));
+
+    if !include_fuzzy && ranked.iter().any(|r| r.0 == 0) {
+        ranked.retain(|r| r.0 == 0);
+    }
+
+    let total_matches = ranked.len();
+    let node_map: HashMap<&str, &IrNode> = ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+    let matches = ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, _, node, sym)| {
+            let trace = trace_target(ir, spec, map, &sym.id);
+            let callees = direct_symbol_callees(node, sym, &node_map);
+            SymbolQueryMatch {
+                id: sym.id.clone(),
+                name: sym.name.clone(),
+                kind: sym.kind,
+                exported: sym.exported,
+                cyclomatic: sym.cyclomatic,
+                cognitive: sym.cognitive,
+                reachable_from_roots: trace.reachable_from_roots,
+                callees,
+                requirements: trace.requirements,
+                unattributed_callers: trace.unattributed_callers,
+            }
+        })
+        .collect();
+
+    QueryReport {
+        query: query.to_string(),
+        total_matches,
+        matches,
+    }
+}
+
+fn rank_symbol_match(q_lower: &str, sym_id: &str, sym_name: &str) -> Option<(u8, usize)> {
+    let id_lower = sym_id.to_ascii_lowercase();
+    let name_lower = sym_name.to_ascii_lowercase();
+    let short_lower = short_ident(sym_name).to_ascii_lowercase();
+
+    if id_lower == q_lower || name_lower == q_lower || short_lower == q_lower {
+        return Some((0, 0));
+    }
+
+    let dist = levenshtein(q_lower, &name_lower).min(levenshtein(q_lower, &short_lower));
+    if name_lower.starts_with(q_lower) || short_lower.starts_with(q_lower) {
+        Some((1, dist))
+    } else if name_lower.contains(q_lower) || id_lower.contains(q_lower) {
+        Some((2, dist))
+    } else if is_subsequence(q_lower, &name_lower) {
+        Some((3, dist))
+    } else {
+        let max_typo = (q_lower.chars().count() / 3).clamp(1, 3);
+        if q_lower.len() >= 3 && dist <= max_typo {
+            Some((3, dist))
+        } else {
+            None
+        }
+    }
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr: Vec<usize> = vec![0; b_chars.len() + 1];
+
+    for (i, ac) in a.chars().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b_chars.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut hay = haystack.chars();
+    for nc in needle.chars() {
+        if !hay.any(|hc| hc == nc) {
+            return false;
+        }
+    }
+    true
+}
+
+fn direct_symbol_callees(
+    node: &IrNode,
+    sym: &crate::ir::IrSymbol,
+    node_map: &HashMap<&str, &IrNode>,
+) -> Vec<String> {
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    for r in &sym.local_refs {
+        out.insert(format!("{}::{r}", node.id));
+    }
+    let ext_set: HashSet<&str> = sym.external_refs.iter().map(String::as_str).collect();
+    for dep in &node.deps {
+        let Some(&dep_node) = node_map.get(dep.as_str()) else {
+            continue;
+        };
+        for ds in &dep_node.symbols {
+            let visible = ds.exported || dep_node.top_level_refs.iter().any(|r| r == &ds.name);
+            if visible && ext_set.contains(short_ident(&ds.name)) {
+                out.insert(ds.id.clone());
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// Direction B helper: extract structured spec context, a clean implementation-agnostic
