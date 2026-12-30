@@ -340,7 +340,7 @@ fn build_ir(
             &go_index,
         );
         let mut volatility = git_signals.volatility_for(id);
-        let leaky = git_signals.is_leaky(id, &deps);
+        let leaky = m.is_reexport_barrel || git_signals.is_leaky(id, &deps);
         let mut protected: BTreeSet<ProtectedAspect> =
             m.protected_aspects.iter().copied().collect();
         apply_spec_mappings(id, spec, map, &mut protected, &mut volatility);
@@ -376,8 +376,20 @@ fn build_ir(
             symbols: m.symbols.clone(),
             top_level_refs,
             top_level_external_refs: m.top_level_external_refs.clone(),
+            is_reexport_barrel: m.is_reexport_barrel,
+            declared_idents: m.declared_idents.clone(),
         });
     }
+
+    propagate_barrel_surfaces(
+        &mut nodes,
+        extracted,
+        &all_ids,
+        rust_crate_name.as_deref(),
+        &ts_project,
+        &go_project,
+        &go_index,
+    );
 
     let boundary_mode = infer_boundary_mode(canonical_root, extracted, spec);
     let roots = infer_roots(extracted, &nodes, map, boundary_mode, &ts_project);
@@ -391,6 +403,85 @@ fn build_ir(
         ops_cost,
         nodes,
     }
+}
+
+fn propagate_barrel_surfaces(
+    nodes: &mut [IrNode],
+    extracted: &BTreeMap<String, ExtractedModule>,
+    all_ids: &BTreeSet<String>,
+    rust_crate_name: Option<&str>,
+    ts_project: &TsProject,
+    go_project: &GoProject,
+    go_index: &GoPackageIndex,
+) {
+    let mut barrel_target_counts: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    for (id, m) in extracted {
+        if !m.is_reexport_barrel {
+            continue;
+        }
+        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+        for (raw, cnt) in &m.reexport_counts {
+            let targets = resolve_imports(
+                id,
+                m.language,
+                std::slice::from_ref(raw),
+                all_ids,
+                rust_crate_name,
+                ts_project,
+                go_project,
+                go_index,
+            );
+            for t in targets {
+                counts
+                    .entry(t)
+                    .and_modify(|c| *c = c.saturating_add(*cnt))
+                    .or_insert(*cnt);
+            }
+        }
+        barrel_target_counts.insert(id.clone(), counts);
+    }
+    if barrel_target_counts.is_empty() {
+        return;
+    }
+
+    // Fixpoint pass (handles stacked barrels like state-machine.ts -> checkout.ts -> leaf.ts)
+    // so re-export barrels cannot claim fake surface compression while passing symbols verbatim.
+    for _ in 0..6 {
+        let snap_surface: BTreeMap<String, u64> =
+            nodes.iter().map(|n| (n.id.clone(), n.surface)).collect();
+        let mut changed = false;
+        for node in nodes.iter_mut() {
+            let Some(tcounts) = barrel_target_counts.get(&node.id) else {
+                continue;
+            };
+            let pass_through = compute_barrel_pass_through(tcounts, &snap_surface, extracted);
+            if pass_through > node.surface {
+                node.surface = pass_through;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn compute_barrel_pass_through(
+    tcounts: &BTreeMap<String, u64>,
+    snap_surface: &BTreeMap<String, u64>,
+    extracted: &BTreeMap<String, ExtractedModule>,
+) -> u64 {
+    tcounts
+        .iter()
+        .map(|(target_id, &reexp_cnt)| {
+            let t_surf = snap_surface.get(target_id).copied().unwrap_or(0);
+            let t_decls = extracted
+                .get(target_id)
+                .map_or(1, |m| m.exported_decl_count.max(1));
+            let k = reexp_cnt.min(t_decls);
+            t_surf.saturating_mul(k).div_ceil(t_decls)
+        })
+        .fold(0u64, |a, b| a.saturating_add(b))
 }
 
 fn normalize_rel(p: &Path) -> String {

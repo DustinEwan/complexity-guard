@@ -118,6 +118,12 @@ pub struct IrNode {
     /// External identifiers referenced at top-level module scope (e.g. re-exports, module init).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub top_level_external_refs: Vec<String>,
+    /// True when this module is a pure re-export barrel (zero concrete logic or type definitions).
+    #[serde(default)]
+    pub is_reexport_barrel: bool,
+    /// Top-level declared or re-exported identifiers (functions, classes, types, consts) for precise barrel inlining.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_idents: Vec<String>,
 }
 
 /// Language-agnostic IR mirroring `CodeGraph` and `ArchGraph` in `formal/CodeComplexity/`.

@@ -28,6 +28,15 @@ pub struct ExtractedModule {
     /// True when the module defines a package initializer executed on import (e.g. Go `func init()`).
     #[serde(default)]
     pub has_init_fn: bool,
+    /// True when the module is a pure re-export barrel (zero local logic or type definitions).
+    #[serde(default)]
+    pub is_reexport_barrel: bool,
+    /// Count of top-level exported declarations (used to compute proportional pass-through surface for barrels).
+    #[serde(default)]
+    pub exported_decl_count: u64,
+    /// Raw import specifier -> count of re-exported items (`u64::MAX` for wildcard `export *`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reexport_counts: Vec<(String, u64)>,
 }
 
 #[derive(Default)]
@@ -36,6 +45,7 @@ pub(crate) struct WalkStats {
     pub port_decls: u64,
     pub schema_decls: u64,
     pub forwarding_wrappers: u64,
+    pub reexports: u64,
     pub branch_points: u64,
     pub exported_surface: u64,
     pub imports: BTreeSet<String>,
@@ -48,6 +58,8 @@ pub(crate) struct WalkStats {
     pub package_name: Option<String>,
     pub declared_idents: BTreeSet<String>,
     pub has_init_fn: bool,
+    pub exported_decl_count: u64,
+    pub reexport_counts: std::collections::BTreeMap<String, u64>,
 }
 
 pub fn detect_language(path: &str) -> Option<Language> {
@@ -129,7 +141,7 @@ pub(crate) fn is_tiny_forwarder(text: &str) -> bool {
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with('#'))
         .collect();
-    if lines.len() > 4 {
+    if lines.len() > 5 {
         return false;
     }
     let joined = lines.join(" ");
@@ -137,7 +149,10 @@ pub(crate) fn is_tiny_forwarder(text: &str) -> bool {
         && !joined.contains("for ")
         && !joined.contains("while ")
         && !joined.contains("match ")
-        && (joined.contains("self.") || joined.contains("this.") || joined.contains("inner."))
+        && (joined.contains("self.")
+            || joined.contains("this.")
+            || joined.contains("inner.")
+            || joined.contains("return new "))
 }
 
 pub(crate) fn detect_flag_call(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
@@ -202,9 +217,15 @@ pub(crate) fn finalize_module(
     top_level_refs: Vec<String>,
     top_level_external_refs: Vec<String>,
 ) -> ExtractedModule {
-    let role = if stats.forwarding_wrappers > 0
+    let is_reexport_barrel = stats.reexports > 0
+        && stats.concrete_bodies == 0
+        && stats.port_decls == 0
+        && stats.schema_decls == 0
+        && stats.branch_points == 0;
+    let role = if (stats.forwarding_wrappers > 0
         && stats.forwarding_wrappers >= stats.concrete_bodies
-        && stats.branch_points == 0
+        && stats.branch_points == 0)
+        || is_reexport_barrel
     {
         NodeRole::Port
     } else if stats.port_decls > 0 && stats.concrete_bodies == 0 && stats.branch_points == 0 {
@@ -219,9 +240,13 @@ pub(crate) fn finalize_module(
         NodeRole::Concrete
     };
 
-    let impl_cost =
-        (1 + stats.concrete_bodies + stats.port_decls + stats.schema_decls + stats.branch_points)
-            .max(1);
+    let impl_cost = (1
+        + stats.concrete_bodies
+        + stats.port_decls
+        + stats.schema_decls
+        + stats.reexports
+        + stats.branch_points)
+        .max(1);
     let surface = stats.exported_surface.max(1);
 
     ExtractedModule {
@@ -241,6 +266,9 @@ pub(crate) fn finalize_module(
         package_name: stats.package_name,
         declared_idents: stats.declared_idents.into_iter().collect(),
         has_init_fn: stats.has_init_fn,
+        is_reexport_barrel,
+        exported_decl_count: stats.exported_decl_count.max(1),
+        reexport_counts: stats.reexport_counts.into_iter().collect(),
     }
 }
 

@@ -100,8 +100,8 @@ fn visit_ts_import_export(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
             let is_type_only =
                 trimmed.starts_with("import type ") || trimmed.starts_with("export type ");
             stats.imports.insert(raw.clone());
-            if node.kind() == "export_statement" && trimmed.starts_with("export *") {
-                stats.star_reexports.insert(raw.clone());
+            if node.kind() == "export_statement" {
+                record_ts_reexport(node, src, &raw, trimmed, stats);
             }
             if !is_type_only {
                 stats.runtime_imports.insert(raw);
@@ -110,10 +110,115 @@ fn visit_ts_import_export(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
                 }
             }
         }
+    } else if node.kind() == "export_statement" {
+        record_ts_exported_decls(node, src, stats);
     }
     if node.kind() == "export_statement" {
-        stats.exported_surface += 1;
+        stats.exported_surface += count_ts_export_items(node);
     }
+}
+
+fn record_ts_reexport(
+    node: Node<'_>,
+    src: &[u8],
+    raw: &str,
+    trimmed: &str,
+    stats: &mut WalkStats,
+) {
+    stats.reexports += 1;
+    let is_star = trimmed.starts_with("export *");
+    if is_star {
+        stats.star_reexports.insert(raw.to_string());
+    }
+    let count = if is_star {
+        u64::MAX
+    } else {
+        collect_ts_reexported_names(node, src, &mut stats.declared_idents)
+    };
+    stats
+        .reexport_counts
+        .entry(raw.to_string())
+        .and_modify(|cur| *cur = cur.saturating_add(count))
+        .or_insert(count);
+    stats.exported_decl_count = stats.exported_decl_count.saturating_add(count.min(1000));
+}
+
+fn collect_ts_reexported_names(
+    node: Node<'_>,
+    src: &[u8],
+    declared: &mut BTreeSet<String>,
+) -> u64 {
+    let mut count = 0u64;
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() != "export_clause" {
+            continue;
+        }
+        let mut clause_cursor = child.walk();
+        for spec in child.children(&mut clause_cursor) {
+            if spec.kind() != "export_specifier" {
+                continue;
+            }
+            count += 1;
+            let exported = spec
+                .child_by_field_name("alias")
+                .or_else(|| spec.child_by_field_name("name"));
+            if let Some(name_node) = exported {
+                let text = node_text(name_node, src).trim();
+                if !text.is_empty() {
+                    declared.insert(text.to_string());
+                }
+            }
+        }
+    }
+    count.max(1)
+}
+
+fn record_ts_exported_decls(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "function_declaration"
+            | "class_declaration"
+            | "interface_declaration"
+            | "type_alias_declaration"
+            | "enum_declaration" => record_named_ts_export(child, src, stats),
+            "lexical_declaration" | "variable_declaration" => {
+                let mut vcur = child.walk();
+                for decl in child.children(&mut vcur) {
+                    if decl.kind() == "variable_declarator" {
+                        record_named_ts_export(decl, src, stats);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn record_named_ts_export(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
+    if let Some(name) = node.child_by_field_name("name") {
+        let text = node_text(name, src).trim();
+        if !text.is_empty() {
+            stats.declared_idents.insert(text.to_string());
+            stats.exported_decl_count += 1;
+        }
+    }
+}
+
+fn count_ts_export_items(node: Node<'_>) -> u64 {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "export_clause" {
+            let mut clause_cursor = child.walk();
+            let specs = child
+                .children(&mut clause_cursor)
+                .filter(|c| c.kind() == "export_specifier")
+                .count() as u64;
+            return specs.max(1);
+        }
+    }
+    1
 }
 
 fn visit_ts_interface(node: Node<'_>, stats: &mut WalkStats) {

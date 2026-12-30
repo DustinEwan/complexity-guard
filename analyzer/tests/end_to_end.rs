@@ -716,6 +716,8 @@ fn cyclic_leaky_schemas_do_not_blow_up_volatility_and_flag_scc() {
                 symbols: vec![],
                 top_level_refs: vec![],
                 top_level_external_refs: vec![],
+                is_reexport_barrel: false,
+                declared_idents: vec![],
             },
             IrNode {
                 id: "b.ts".to_string(),
@@ -734,6 +736,8 @@ fn cyclic_leaky_schemas_do_not_blow_up_volatility_and_flag_scc() {
                 symbols: vec![],
                 top_level_refs: vec![],
                 top_level_external_refs: vec![],
+                is_reexport_barrel: false,
+                declared_idents: vec![],
             },
         ],
     };
@@ -1471,6 +1475,8 @@ fn type_only_import_cycle_is_not_flagged_as_runtime_cyclic_coupling() {
                 symbols: vec![],
                 top_level_refs: vec![],
                 top_level_external_refs: vec![],
+                is_reexport_barrel: false,
+                declared_idents: vec![],
             },
             IrNode {
                 id: "types.ts".to_string(),
@@ -1489,6 +1495,8 @@ fn type_only_import_cycle_is_not_flagged_as_runtime_cyclic_coupling() {
                 symbols: vec![],
                 top_level_refs: vec![],
                 top_level_external_refs: vec![],
+                is_reexport_barrel: false,
+                declared_idents: vec![],
             },
         ],
     };
@@ -3382,6 +3390,91 @@ export function handle(ok: boolean): string {
         "genuinely unused unexported class must still be flagged as DeadSymbol: {report:#?}"
     );
 }
+
+#[test]
+fn reexport_barrel_shims_are_flagged_as_shallow_ports_while_open_world_root_is_protected() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/billing")).unwrap();
+
+    fs::write(
+        root.join("src/billing/plan.ts"),
+        r#"
+export interface BillingPlan { id: string; name: string; seats: number; priceCents: number; }
+export function createPlan(id: string, name: string): BillingPlan {
+    return { id, name, seats: 1, priceCents: 100 };
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/billing/checkout.ts"),
+        r#"
+export interface CheckoutInput { orgId: string; planId: string; returnUrl: string; }
+export function startCheckout(input: CheckoutInput): string {
+    return input.orgId + ":" + input.planId;
+}
+"#,
+    )
+    .unwrap();
+    // Pure internal re-export barrel: zero logic, hides nothing, each caller only uses one target!
+    fs::write(
+        root.join("src/billing/index.ts"),
+        r#"
+export type { BillingPlan } from "./plan.ts";
+export { createPlan } from "./plan.ts";
+export type { CheckoutInput } from "./checkout.ts";
+export { startCheckout } from "./checkout.ts";
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/plan-caller.ts"),
+        "import { createPlan } from \"./billing/index.ts\";\nexport function runPlan() { return createPlan(\"p1\", \"Pro\"); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/checkout-caller.ts"),
+        "import { startCheckout } from \"./billing/index.ts\";\nexport function runCheckout() { return startCheckout({ orgId: \"o\", planId: \"p\", returnUrl: \"/\" }); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.ts"),
+        "import { runPlan } from \"./plan-caller.ts\";\nimport { runCheckout } from \"./checkout-caller.ts\";\nexport function main() { return [runPlan(), runCheckout()]; }\n",
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap {
+        entry_points: vec!["src/main.ts".to_string()],
+        ..Default::default()
+    };
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::ShallowPort && f.node_id == "src/billing/index.ts"
+        }),
+        "internal pass-through re-export barrel src/billing/index.ts must be flagged as ShallowPort: {report:#?}"
+    );
+
+    // Now treat src/billing/index.ts as an explicit OpenWorld package entry point: must be protected!
+    let open_map = ComplexityMap {
+        entry_points: vec!["src/billing/index.ts".to_string()],
+        ..Default::default()
+    };
+    let open_ir = extract_repo(root, &spec, &open_map).unwrap();
+    let open_report = engine::analyze(&open_ir, &spec, &open_map, &policy);
+    assert!(
+        !open_report.findings.iter().any(|f| {
+            f.kind == FindingKind::ShallowPort && f.node_id == "src/billing/index.ts"
+        }),
+        "entry-point package root barrel must NOT be flagged as ShallowPort: {open_report:#?}"
+    );
+}
+
 
 
 
