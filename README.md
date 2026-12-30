@@ -65,13 +65,13 @@ cd formal && lake build          # builds CodeComplexity, Examples, and native v
 
 ## 3. Analyzer CLI, Native Lean Verifier & MCP Server (`analyzer/`)
 
-Supports **TypeScript, Rust, and Python** via Tree-sitter + Git churn/co-change analysis, with symbol-level cognitive + cyclomatic complexity, intra-file dead helpers, Hexagonal port protection, Tarjan co-changing SCC cycles, bidirectional requirement/symbol traceability, and direct verification via the compiled Lean 4 `cx-verify` binary.
+Supports **TypeScript, Rust, and Python** via Tree-sitter + Git churn/co-change analysis, with function/class/method symbol extraction, cross-file reverse attribution (`cx trace`), cognitive + cyclomatic complexity, intra-file dead helpers, Hexagonal port protection, Tarjan runtime SCC cycles, compact binary incremental caching (`.complexity/cache.cx` using BLAKE3 + MessagePack + zlib), and direct verification via the compiled Lean 4 `cx-verify` binary.
 
 ```bash
 cd analyzer
 cargo test
 
-# Analyze a repository (zero-config spec-free mode, or with .complexity/{spec,map,policy}.yaml)
+# Analyze a repository (uses .complexity/cache.cx incremental cache; pass --no-cache for a cold run)
 cargo run -- analyze /path/to/repo --check
 
 # Pipe ComplexityIR directly into the native Lean 4 verifier (`formal/.lake/build/bin/cx-verify`)
@@ -80,8 +80,8 @@ cargo run -- verify-lean /path/to/repo
 # Explain whether a module/port is a protected Hexagonal boundary, domain schema, or shallow wrapper
 cargo run -- explain-boundary src/bookPort.ts /path/to/repo
 
-# Query which active requirement(s) a utility module or symbol is in service of
-cargo run -- trace src/util.ts::normalize /path/to/repo
+# Query which active requirement(s) a module, function, class, or method is in service of
+cargo run -- trace src/lib/two-factor/totp.ts::generateTotpSecret /path/to/repo
 
 # Draft .complexity/spec.yaml + .complexity/map.yaml from a repo without a spec
 cargo run -- extract-spec /path/to/repo --write

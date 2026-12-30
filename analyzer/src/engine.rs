@@ -1358,20 +1358,10 @@ pub fn trace_target(
 
     match sym_opt {
         None => {
-            trace_module_upward(file_id, None, false, &rev_deps, &anchors, &mut best_chains);
+            trace_module_upward(file_id, &rev_deps, &anchors, &mut best_chains);
         }
         Some(sym_name) => {
-            let escapes = trace_symbol_in_file(node, sym_name, &anchors, &mut best_chains);
-            if escapes {
-                trace_module_upward(
-                    file_id,
-                    Some(target),
-                    true,
-                    &rev_deps,
-                    &anchors,
-                    &mut best_chains,
-                );
-            }
+            trace_symbol_cross_file(ir, file_id, sym_name, &rev_deps, &anchors, &mut best_chains);
         }
     }
 
@@ -1482,77 +1472,219 @@ fn reconstruct_chain<'a>(
     chain
 }
 
-fn record_symbol_anchors(
-    file_id: &str,
-    sym_name: &str,
-    cur: &str,
-    parent: &HashMap<&str, &str>,
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SymTraceNode {
+    /// Concrete symbol (`file`, `sym_name`).
+    Sym(String, String),
+    /// Barrel re-export or top-level module reference (`file`, `exported_ident`).
+    Barrel(String, String),
+}
+
+impl SymTraceNode {
+    fn label(&self) -> String {
+        match self {
+            Self::Sym(f, s) => format!("{f}::{s}"),
+            Self::Barrel(f, _) => f.clone(),
+        }
+    }
+
+    fn file_id(&self) -> &str {
+        match self {
+            Self::Sym(f, _) | Self::Barrel(f, _) => f.as_str(),
+        }
+    }
+}
+
+fn short_ident(sym_name: &str) -> &str {
+    sym_name
+        .rsplit_once("::")
+        .or_else(|| sym_name.rsplit_once('.'))
+        .map_or(sym_name, |(_, tail)| tail)
+}
+
+fn reconstruct_sym_chain(
+    start: &SymTraceNode,
+    end: &SymTraceNode,
+    parent: &HashMap<SymTraceNode, SymTraceNode>,
+) -> Vec<String> {
+    let mut chain = vec![end.label()];
+    let mut cur = end;
+    while cur != start {
+        let Some(prev) = parent.get(cur) else {
+            break;
+        };
+        chain.push(prev.label());
+        cur = prev;
+    }
+    chain.reverse();
+    chain
+}
+
+fn record_sym_trace_anchors(
+    start: &SymTraceNode,
+    cur: &SymTraceNode,
+    parent: &HashMap<SymTraceNode, SymTraceNode>,
     anchors: &HashMap<&str, Vec<ActiveAnchor<'_>>>,
     best: &mut BTreeMap<String, Vec<String>>,
 ) {
-    let Some(file_anchors) = anchors.get(file_id) else {
+    let Some(file_anchors) = anchors.get(cur.file_id()) else {
         return;
     };
-    let full_id = format!("{file_id}::{cur}");
-    for a in file_anchors.iter().filter(|a| a.is_symbol && a.target == full_id) {
-        let raw_chain = reconstruct_chain(sym_name, cur, parent);
-        let chain: Vec<String> = raw_chain
-            .into_iter()
-            .map(|s| format!("{file_id}::{s}"))
-            .collect();
+    let cur_label = cur.label();
+    for a in file_anchors {
+        let matches = match cur {
+            SymTraceNode::Sym(_, _) => (!a.is_symbol) || a.target == cur_label,
+            SymTraceNode::Barrel(_, _) => !a.is_symbol,
+        };
+        if !matches {
+            continue;
+        }
+        let chain = reconstruct_sym_chain(start, cur, parent);
         for &req in &a.reqs {
             record_shorter_chain(best, req, chain.clone());
         }
     }
 }
 
-fn trace_symbol_in_file(
-    node: &IrNode,
-    sym_name: &str,
-    anchors: &HashMap<&str, Vec<ActiveAnchor<'_>>>,
-    best: &mut BTreeMap<String, Vec<String>>,
-) -> bool {
-    let mut rev_sym: HashMap<&str, Vec<&str>> = HashMap::new();
-    for s in &node.symbols {
-        for r in &s.local_refs {
-            rev_sym.entry(r.as_str()).or_default().push(s.name.as_str());
-        }
-    }
-    let sym_map: HashMap<&str, &crate::ir::IrSymbol> = node
-        .symbols
-        .iter()
-        .map(|s| (s.name.as_str(), s))
-        .collect();
-    let top_refs: HashSet<&str> = node.top_level_refs.iter().map(String::as_str).collect();
-
-    let mut visited: HashSet<&str> = HashSet::new();
-    let mut parent: HashMap<&str, &str> = HashMap::new();
-    let mut queue: VecDeque<&str> = VecDeque::new();
-    visited.insert(sym_name);
-    queue.push_back(sym_name);
-
-    let mut escapes = false;
-    while let Some(cur) = queue.pop_front() {
-        if sym_map.get(cur).is_some_and(|s| s.exported) || top_refs.contains(cur) {
-            escapes = true;
-        }
-        record_symbol_anchors(&node.id, sym_name, cur, &parent, anchors, best);
-        if let Some(callers) = rev_sym.get(cur) {
-            for &c in callers {
-                if visited.insert(c) {
-                    parent.insert(c, cur);
-                    queue.push_back(c);
+fn enqueue_cross_file_symbol_callers(
+    cur: &SymTraceNode,
+    file_id: &str,
+    ident: &str,
+    node_map: &HashMap<&str, &IrNode>,
+    rev_deps: &HashMap<&str, Vec<&str>>,
+    visited: &mut HashSet<SymTraceNode>,
+    parent: &mut HashMap<SymTraceNode, SymTraceNode>,
+    queue: &mut VecDeque<SymTraceNode>,
+) {
+    let Some(caller_files) = rev_deps.get(file_id) else {
+        return;
+    };
+    for &caller_file in caller_files {
+        let Some(&caller_node) = node_map.get(caller_file) else {
+            continue;
+        };
+        let mut matched_sym = false;
+        for cs in &caller_node.symbols {
+            if cs.external_refs.iter().any(|r| r == ident) {
+                matched_sym = true;
+                let next = SymTraceNode::Sym(caller_file.to_string(), cs.name.clone());
+                if visited.insert(next.clone()) {
+                    parent.insert(next.clone(), cur.clone());
+                    queue.push_back(next);
                 }
             }
         }
+        let is_barrel = caller_node.star_reexports.iter().any(|r| r == file_id)
+            || caller_node.top_level_external_refs.iter().any(|r| r == ident);
+        if is_barrel || (!matched_sym && caller_node.symbols.is_empty()) {
+            let next = SymTraceNode::Barrel(caller_file.to_string(), ident.to_string());
+            if visited.insert(next.clone()) {
+                parent.insert(next.clone(), cur.clone());
+                queue.push_back(next);
+            }
+        }
     }
-    escapes
+}
+
+fn enqueue_intra_file_callers(
+    cur: &SymTraceNode,
+    node: &IrNode,
+    sym_name: &str,
+    visited: &mut HashSet<SymTraceNode>,
+    parent: &mut HashMap<SymTraceNode, SymTraceNode>,
+    queue: &mut VecDeque<SymTraceNode>,
+) {
+    for caller in &node.symbols {
+        if caller.local_refs.iter().any(|r| r == sym_name) {
+            let next = SymTraceNode::Sym(node.id.clone(), caller.name.clone());
+            if visited.insert(next.clone()) {
+                parent.insert(next.clone(), cur.clone());
+                queue.push_back(next);
+            }
+        }
+    }
+}
+
+fn trace_symbol_cross_file(
+    ir: &ComplexityIr,
+    start_file: &str,
+    start_sym: &str,
+    rev_deps: &HashMap<&str, Vec<&str>>,
+    anchors: &HashMap<&str, Vec<ActiveAnchor<'_>>>,
+    best: &mut BTreeMap<String, Vec<String>>,
+) {
+    let node_map: HashMap<&str, &IrNode> = ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let start = SymTraceNode::Sym(start_file.to_string(), start_sym.to_string());
+    let mut visited: HashSet<SymTraceNode> = HashSet::new();
+    let mut parent: HashMap<SymTraceNode, SymTraceNode> = HashMap::new();
+    let mut queue: VecDeque<SymTraceNode> = VecDeque::new();
+    visited.insert(start.clone());
+    queue.push_back(start.clone());
+
+    while let Some(cur) = queue.pop_front() {
+        record_sym_trace_anchors(&start, &cur, &parent, anchors, best);
+        match &cur {
+            SymTraceNode::Sym(file_id, sym_name) => {
+                let Some(&node) = node_map.get(file_id.as_str()) else {
+                    continue;
+                };
+                enqueue_intra_file_callers(&cur, node, sym_name, &mut visited, &mut parent, &mut queue);
+                let escapes = node
+                    .symbols
+                    .iter()
+                    .find(|s| s.name == *sym_name)
+                    .is_some_and(|s| s.exported)
+                    || node.top_level_refs.iter().any(|r| r == sym_name);
+                if escapes {
+                    enqueue_cross_file_symbol_callers(
+                        &cur,
+                        file_id,
+                        short_ident(sym_name),
+                        &node_map,
+                        rev_deps,
+                        &mut visited,
+                        &mut parent,
+                        &mut queue,
+                    );
+                }
+            }
+            SymTraceNode::Barrel(file_id, ident) => {
+                enqueue_cross_file_symbol_callers(
+                    &cur,
+                    file_id,
+                    ident,
+                    &node_map,
+                    rev_deps,
+                    &mut visited,
+                    &mut parent,
+                    &mut queue,
+                );
+            }
+        }
+    }
+}
+
+fn record_module_trace_anchors(
+    start_file: &str,
+    cur: &str,
+    file_anchors: &[ActiveAnchor<'_>],
+    parent: &HashMap<&str, &str>,
+    best: &mut BTreeMap<String, Vec<String>>,
+) {
+    let base_chain = reconstruct_chain(start_file, cur, parent);
+    for a in file_anchors {
+        let mut chain = base_chain.clone();
+        if a.is_symbol && chain.last().map(String::as_str) != Some(a.target) {
+            chain.push(a.target.to_string());
+        }
+        for &req in &a.reqs {
+            record_shorter_chain(best, req, chain.clone());
+        }
+    }
 }
 
 fn trace_module_upward(
     start_file: &str,
-    symbol_prefix: Option<&str>,
-    skip_same_file_sym_anchors: bool,
     rev_deps: &HashMap<&str, Vec<&str>>,
     anchors: &HashMap<&str, Vec<ActiveAnchor<'_>>>,
     best: &mut BTreeMap<String, Vec<String>>,
@@ -1565,15 +1697,7 @@ fn trace_module_upward(
 
     while let Some(cur) = queue.pop_front() {
         if let Some(file_anchors) = anchors.get(cur) {
-            record_module_anchors(
-                start_file,
-                cur,
-                symbol_prefix,
-                skip_same_file_sym_anchors,
-                file_anchors,
-                &parent,
-                best,
-            );
+            record_module_trace_anchors(start_file, cur, file_anchors, &parent, best);
         }
         if let Some(callers) = rev_deps.get(cur) {
             for &c in callers {
@@ -1582,34 +1706,6 @@ fn trace_module_upward(
                     queue.push_back(c);
                 }
             }
-        }
-    }
-}
-
-fn record_module_anchors(
-    start_file: &str,
-    cur: &str,
-    symbol_prefix: Option<&str>,
-    skip_same_file_sym_anchors: bool,
-    file_anchors: &[ActiveAnchor<'_>],
-    parent: &HashMap<&str, &str>,
-    best: &mut BTreeMap<String, Vec<String>>,
-) {
-    let base_chain = reconstruct_chain(start_file, cur, parent);
-    for a in file_anchors {
-        if skip_same_file_sym_anchors && cur == start_file && a.is_symbol {
-            continue;
-        }
-        let mut chain = Vec::new();
-        if let Some(sym) = symbol_prefix {
-            chain.push(sym.to_string());
-        }
-        chain.extend(base_chain.iter().cloned());
-        if a.is_symbol && chain.last().map(String::as_str) != Some(a.target) {
-            chain.push(a.target.to_string());
-        }
-        for &req in &a.reqs {
-            record_shorter_chain(best, req, chain.clone());
         }
     }
 }

@@ -1,5 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use code_complexity_analyzer::cache;
 use code_complexity_analyzer::config::{
     AcceptedWaiver, load_map, load_policy, load_spec, resolve_spec, save_policy, save_spec,
 };
@@ -34,6 +35,8 @@ enum Commands {
         emit_ir: bool,
         #[arg(long)]
         check: bool,
+        #[arg(long)]
+        no_cache: bool,
     },
     /// Explain whether a module/port is a justified Hexagonal boundary or shallow wrapper.
     ExplainBoundary {
@@ -50,6 +53,8 @@ enum Commands {
         path: PathBuf,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        no_cache: bool,
     },
     /// Extract spec context and draft .complexity/{spec,map}.yaml from a repo without a spec.
     ExtractSpec {
@@ -118,13 +123,19 @@ fn main() -> Result<ExitCode> {
             json,
             emit_ir,
             check,
-        } => cmd_analyze(&path, json, emit_ir, check),
+            no_cache,
+        } => cmd_analyze(&path, json, emit_ir, check, !no_cache),
         Commands::ExplainBoundary {
             node_id,
             path,
             json,
         } => cmd_explain_boundary(&node_id, &path, json),
-        Commands::Trace { target, path, json } => cmd_trace(&target, &path, json),
+        Commands::Trace {
+            target,
+            path,
+            json,
+            no_cache,
+        } => cmd_trace(&target, &path, json, !no_cache),
         Commands::ExtractSpec { path, write, json } => cmd_extract_spec(&path, write, json),
         Commands::Diff {
             base_path,
@@ -144,22 +155,27 @@ fn main() -> Result<ExitCode> {
     }
 }
 
-fn cmd_analyze(path: &Path, json: bool, emit_ir: bool, check: bool) -> Result<ExitCode> {
+fn cmd_analyze(
+    path: &Path,
+    json: bool,
+    emit_ir: bool,
+    check: bool,
+    use_cache: bool,
+) -> Result<ExitCode> {
     let spec = resolve_spec(path, &load_spec(path)?)?;
     let map = load_map(path)?;
     let policy = load_policy(path)?;
-    let ir = extract_repo(path, &spec, &map)?;
+    let cached = cache::run_cached_analysis(path, &spec, &map, &policy, use_cache)?;
     if emit_ir {
-        println!("{}", serde_json::to_string_pretty(&ir)?);
+        println!("{}", serde_json::to_string_pretty(&cached.ir)?);
         return Ok(ExitCode::SUCCESS);
     }
-    let report = engine::analyze(&ir, &spec, &map, &policy);
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", serde_json::to_string_pretty(&cached.report)?);
     } else {
-        print_analysis_report(&report);
+        print_analysis_report(&cached.report);
     }
-    if check && !report.passes_policy {
+    if check && !cached.report.passes_policy {
         return Ok(ExitCode::FAILURE);
     }
     Ok(ExitCode::SUCCESS)
@@ -232,11 +248,12 @@ fn cmd_explain_boundary(node_id: &str, path: &Path, json: bool) -> Result<ExitCo
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_trace(target: &str, path: &Path, json: bool) -> Result<ExitCode> {
+fn cmd_trace(target: &str, path: &Path, json: bool, use_cache: bool) -> Result<ExitCode> {
     let spec = resolve_spec(path, &load_spec(path)?)?;
     let map = load_map(path)?;
-    let ir = extract_repo(path, &spec, &map)?;
-    let report = engine::trace_target(&ir, &spec, &map, target);
+    let policy = load_policy(path)?;
+    let cached = cache::run_cached_analysis(path, &spec, &map, &policy, use_cache)?;
+    let report = engine::trace_target(&cached.ir, &spec, &map, target);
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(ExitCode::SUCCESS);

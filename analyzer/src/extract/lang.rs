@@ -1,9 +1,10 @@
-use crate::ir::{FlagRef, IrSymbol, Language, NodeRole, ProtectedAspect};
+use crate::ir::{FlagRef, IrSymbol, Language, NodeRole, ProtectedAspect, SymbolKind};
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Node, Parser};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedModule {
     pub language: Language,
     pub role: NodeRole,
@@ -11,11 +12,13 @@ pub struct ExtractedModule {
     pub surface: u64,
     pub raw_imports: Vec<String>,
     pub raw_runtime_imports: Vec<String>,
+    pub raw_star_reexports: Vec<String>,
     pub flag_refs: Vec<FlagRef>,
     pub protected_aspects: Vec<ProtectedAspect>,
     pub is_entrypoint_hint: bool,
     pub symbols: Vec<IrSymbol>,
     pub top_level_refs: Vec<String>,
+    pub top_level_external_refs: Vec<String>,
 }
 
 pub fn detect_language(path: &str) -> Option<Language> {
@@ -68,8 +71,9 @@ pub fn parse_module(path: &str, source: &str) -> Result<Option<ExtractedModule>>
     let mut stats = WalkStats::default();
     walk_node(tree.root_node(), source.as_bytes(), lang, &mut stats);
 
-    // Extract symbol-level cyclomatic complexity and intra-file symbol references.
-    let (symbols, top_level_refs) = extract_symbols(path, tree.root_node(), source.as_bytes(), lang);
+    // Extract symbol-level complexity and intra-/cross-file symbol references.
+    let (symbols, top_level_refs, top_level_external_refs) =
+        extract_symbols(path, tree.root_node(), source.as_bytes(), lang);
 
     // Classify architectural role:
     // * `Port`: behavioral interface/trait/Protocol or pure forwarding wrapper (inlineable).
@@ -105,11 +109,13 @@ pub fn parse_module(path: &str, source: &str) -> Result<Option<ExtractedModule>>
         surface,
         raw_imports: stats.imports.into_iter().collect(),
         raw_runtime_imports: stats.runtime_imports.into_iter().collect(),
+        raw_star_reexports: stats.star_reexports.into_iter().collect(),
         flag_refs: stats.flag_refs,
         protected_aspects: stats.protected_aspects.into_iter().collect(),
         is_entrypoint_hint: stats.has_main_fn,
         symbols,
         top_level_refs,
+        top_level_external_refs,
     }))
 }
 
@@ -123,6 +129,7 @@ struct WalkStats {
     exported_surface: u64,
     imports: BTreeSet<String>,
     runtime_imports: BTreeSet<String>,
+    star_reexports: BTreeSet<String>,
     has_value_imports: bool,
     flag_refs: Vec<FlagRef>,
     protected_aspects: BTreeSet<ProtectedAspect>,
@@ -253,6 +260,9 @@ fn visit_ts_import_export(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
             let is_type_only =
                 trimmed.starts_with("import type ") || trimmed.starts_with("export type ");
             stats.imports.insert(raw.clone());
+            if node.kind() == "export_statement" && trimmed.starts_with("export *") {
+                stats.star_reexports.insert(raw.clone());
+            }
             if !is_type_only {
                 stats.runtime_imports.insert(raw);
                 if node.kind() == "import_statement" {
@@ -340,6 +350,9 @@ fn visit_rust_use(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
         .trim_end_matches(';')
         .trim();
     if !cleaned.is_empty() {
+        if node_text(node, src).trim_start().starts_with("pub use ") && cleaned.ends_with("::*") {
+            stats.star_reexports.insert(cleaned.to_string());
+        }
         stats.imports.insert(cleaned.to_string());
         stats.runtime_imports.insert(cleaned.to_string());
     }
@@ -634,11 +647,18 @@ fn collect_identifiers(node: Node<'_>, src: &[u8], out: &mut BTreeSet<String>) {
 
 struct RawSymbol {
     name: String,
+    kind: SymbolKind,
     exported: bool,
     cyclomatic: u64,
     cognitive: u64,
     identifiers: BTreeSet<String>,
-    byte_range: (usize, usize),
+    byte_range: Option<(usize, usize)>,
+}
+
+fn short_symbol_name(name: &str) -> &str {
+    name.rsplit_once("::")
+        .or_else(|| name.rsplit_once('.'))
+        .map_or(name, |(_, tail)| tail)
 }
 
 fn extract_symbols(
@@ -646,7 +666,7 @@ fn extract_symbols(
     root: Node<'_>,
     src: &[u8],
     lang: Language,
-) -> (Vec<IrSymbol>, Vec<String>) {
+) -> (Vec<IrSymbol>, Vec<String>, Vec<String>) {
     let mut raw_syms: Vec<RawSymbol> = Vec::new();
     collect_top_level_symbols(root, src, lang, false, &mut raw_syms);
 
@@ -664,38 +684,72 @@ fn extract_symbols(
             .or_insert(s);
     }
 
-    let known_names: BTreeSet<String> = by_name.keys().cloned().collect();
-    let ranges: Vec<(usize, usize)> = by_name.values().map(|s| s.byte_range).collect();
+    // Map both full names (`Foo.bar`, `Foo::bar`) and short method names (`bar`) to full symbol names.
+    let mut ident_to_syms: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for name in by_name.keys() {
+        ident_to_syms
+            .entry(name.clone())
+            .or_default()
+            .push(name.clone());
+        let short = short_symbol_name(name);
+        if short != name {
+            ident_to_syms
+                .entry(short.to_string())
+                .or_default()
+                .push(name.clone());
+        }
+    }
 
-    // Collect identifiers referenced outside all top-level function bodies (e.g., module init,
-    // exports, dispatch tables, decorators) so callbacks/exports are never falsely marked dead.
+    let ranges: Vec<(usize, usize)> = by_name.values().filter_map(|s| s.byte_range).collect();
+
+    // Collect identifiers referenced outside function/method bodies (module init, exports,
+    // dispatch tables, class field initializers) for both local liveness and cross-file trace.
     let mut top_idents = BTreeSet::new();
     collect_outside_ranges(root, src, &ranges, &mut top_idents);
-    let top_level_refs: Vec<String> = top_idents
-        .into_iter()
-        .filter(|id| known_names.contains(id))
-        .collect();
+    let mut top_level_refs: BTreeSet<String> = BTreeSet::new();
+    let mut top_level_external_refs: Vec<String> = Vec::new();
+    for id in top_idents {
+        if let Some(matched) = ident_to_syms.get(&id) {
+            top_level_refs.extend(matched.iter().cloned());
+        } else {
+            top_level_external_refs.push(id);
+        }
+    }
 
     let symbols: Vec<IrSymbol> = by_name
         .into_values()
         .map(|s| {
-            let local_refs: Vec<String> = s
-                .identifiers
-                .into_iter()
-                .filter(|id| id != &s.name && known_names.contains(id))
-                .collect();
+            let mut local_refs: BTreeSet<String> = BTreeSet::new();
+            let mut external_refs: Vec<String> = Vec::new();
+            for id in s.identifiers {
+                if let Some(matched) = ident_to_syms.get(&id) {
+                    for target in matched {
+                        if target != &s.name {
+                            local_refs.insert(target.clone());
+                        }
+                    }
+                } else {
+                    external_refs.push(id);
+                }
+            }
             IrSymbol {
                 id: format!("{path}::{}", s.name),
                 name: s.name,
+                kind: s.kind,
                 exported: s.exported,
                 cyclomatic: s.cyclomatic,
                 cognitive: s.cognitive,
-                local_refs,
+                local_refs: local_refs.into_iter().collect(),
+                external_refs,
             }
         })
         .collect();
 
-    (symbols, top_level_refs)
+    (
+        symbols,
+        top_level_refs.into_iter().collect(),
+        top_level_external_refs,
+    )
 }
 
 fn collect_outside_ranges(
@@ -735,22 +789,34 @@ fn collect_outside_ranges(
     }
 }
 
-fn push_named_symbol(node: Node<'_>, src: &[u8], exported: bool, out: &mut Vec<RawSymbol>) {
+fn push_named_symbol(
+    node: Node<'_>,
+    src: &[u8],
+    kind: SymbolKind,
+    prefix: Option<&str>,
+    exported: bool,
+    out: &mut Vec<RawSymbol>,
+) {
     let Some(name_node) = node.child_by_field_name("name") else {
         return;
     };
-    let name = node_text(name_node, src).to_string();
+    let raw_name = node_text(name_node, src);
+    let name = match prefix {
+        Some(p) => format!("{p}{raw_name}"),
+        None => raw_name.to_string(),
+    };
     let mut idents = BTreeSet::new();
     if let Some(body) = node.child_by_field_name("body") {
         collect_identifiers(body, src, &mut idents);
     }
     out.push(RawSymbol {
         name,
+        kind,
         exported,
         cyclomatic: 1 + count_decisions(node),
         cognitive: count_cognitive(node, 0),
         identifiers: idents,
-        byte_range: (node.start_byte(), node.end_byte()),
+        byte_range: Some((node.start_byte(), node.end_byte())),
     });
 }
 
@@ -787,11 +853,64 @@ fn collect_ts_symbols(
                 collect_ts_symbols(child, src, true, out);
             }
         }
-        "function_declaration" => push_named_symbol(node, src, parent_exported, out),
+        "function_declaration" => {
+            push_named_symbol(node, src, SymbolKind::Function, None, parent_exported, out);
+        }
+        "class_declaration" => collect_ts_class_symbols(node, src, parent_exported, out),
         "lexical_declaration" | "variable_declaration" => {
             collect_ts_var_fns(node, src, parent_exported, out);
         }
         _ => {}
+    }
+}
+
+fn collect_ts_class_symbols(
+    node: Node<'_>,
+    src: &[u8],
+    parent_exported: bool,
+    out: &mut Vec<RawSymbol>,
+) {
+    let Some(name_node) = node.child_by_field_name("name") else {
+        return;
+    };
+    let class_name = node_text(name_node, src).to_string();
+    let mut class_idents = BTreeSet::new();
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "class_heritage" {
+            collect_identifiers(child, src, &mut class_idents);
+        } else if child.kind() == "class_body" {
+            collect_ts_class_methods(child, src, &class_name, parent_exported, out);
+        }
+    }
+    out.push(RawSymbol {
+        name: class_name,
+        kind: SymbolKind::Class,
+        exported: parent_exported,
+        cyclomatic: 1,
+        cognitive: 0,
+        identifiers: class_idents,
+        byte_range: None,
+    });
+}
+
+fn collect_ts_class_methods(
+    body: Node<'_>,
+    src: &[u8],
+    class_name: &str,
+    class_exported: bool,
+    out: &mut Vec<RawSymbol>,
+) {
+    let prefix = format!("{class_name}.");
+    let mut cursor = body.walk();
+    for member in body.children(&mut cursor) {
+        if member.kind() != "method_definition" {
+            continue;
+        }
+        let member_text = node_text(member, src).trim_start();
+        let is_private = member_text.starts_with("private ") || member_text.starts_with('#');
+        let exported = class_exported && !is_private;
+        push_named_symbol(member, src, SymbolKind::Method, Some(&prefix), exported, out);
     }
 }
 
@@ -819,11 +938,12 @@ fn collect_ts_var_fns(
         collect_identifiers(val_node, src, &mut idents);
         out.push(RawSymbol {
             name: node_text(name_node, src).to_string(),
+            kind: SymbolKind::Function,
             exported: parent_exported,
             cyclomatic: 1 + count_decisions(val_node),
             cognitive: count_cognitive(val_node, 0),
             identifiers: idents,
-            byte_range: (child.start_byte(), child.end_byte()),
+            byte_range: Some((child.start_byte(), child.end_byte())),
         });
     }
 }
@@ -857,9 +977,33 @@ fn collect_rust_symbols(node: Node<'_>, src: &[u8], out: &mut Vec<RawSymbol>) {
                 .child_by_field_name("name")
                 .is_some_and(|n| node_text(n, src) == "main");
             let exported = has_rust_pub(node, src) || is_main;
-            push_named_symbol(node, src, exported, out);
+            push_named_symbol(node, src, SymbolKind::Function, None, exported, out);
         }
+        "impl_item" => collect_rust_impl_methods(node, src, out),
         _ => {}
+    }
+}
+
+fn collect_rust_impl_methods(node: Node<'_>, src: &[u8], out: &mut Vec<RawSymbol>) {
+    let Some(ty_node) = node.child_by_field_name("type") else {
+        return;
+    };
+    let raw_ty = node_text(ty_node, src);
+    let clean_ty = raw_ty.split('<').next().unwrap_or(raw_ty).trim();
+    if clean_ty.is_empty() {
+        return;
+    }
+    let is_trait_impl = node.child_by_field_name("trait").is_some();
+    let Some(body) = node.child_by_field_name("body") else {
+        return;
+    };
+    let prefix = format!("{clean_ty}::");
+    let mut cursor = body.walk();
+    for child in body.children(&mut cursor) {
+        if child.kind() == "function_item" {
+            let exported = is_trait_impl || has_rust_pub(child, src);
+            push_named_symbol(child, src, SymbolKind::Method, Some(&prefix), exported, out);
+        }
     }
 }
 
@@ -884,6 +1028,7 @@ fn collect_python_symbols(
                 }
             }
         }
+        "class_definition" => collect_python_class_symbols(node, src, parent_exported, out),
         "function_definition" => {
             let name = node
                 .child_by_field_name("name")
@@ -891,8 +1036,71 @@ fn collect_python_symbols(
                 .unwrap_or("");
             let is_dunder = name.starts_with("__") && name.ends_with("__");
             let exported = parent_exported || !name.starts_with('_') || is_dunder;
-            push_named_symbol(node, src, exported, out);
+            push_named_symbol(node, src, SymbolKind::Function, None, exported, out);
         }
         _ => {}
     }
+}
+
+fn collect_python_class_symbols(
+    node: Node<'_>,
+    src: &[u8],
+    parent_exported: bool,
+    out: &mut Vec<RawSymbol>,
+) {
+    let Some(name_node) = node.child_by_field_name("name") else {
+        return;
+    };
+    let class_name = node_text(name_node, src).to_string();
+    let class_exported = parent_exported || !class_name.starts_with('_');
+    let mut class_idents = BTreeSet::new();
+    if let Some(supers) = node.child_by_field_name("superclasses") {
+        collect_identifiers(supers, src, &mut class_idents);
+    }
+    if let Some(body) = node.child_by_field_name("body") {
+        collect_python_class_methods(body, src, &class_name, class_exported, out);
+    }
+    out.push(RawSymbol {
+        name: class_name,
+        kind: SymbolKind::Class,
+        exported: class_exported,
+        cyclomatic: 1,
+        cognitive: 0,
+        identifiers: class_idents,
+        byte_range: None,
+    });
+}
+
+fn collect_python_class_methods(
+    body: Node<'_>,
+    src: &[u8],
+    class_name: &str,
+    class_exported: bool,
+    out: &mut Vec<RawSymbol>,
+) {
+    let prefix = format!("{class_name}.");
+    let mut cursor = body.walk();
+    for stmt in body.children(&mut cursor) {
+        let fn_node = if stmt.kind() == "function_definition" {
+            Some(stmt)
+        } else if stmt.kind() == "decorated_definition" {
+            find_child_of_kind(stmt, "function_definition")
+        } else {
+            None
+        };
+        if let Some(f) = fn_node {
+            let mname = f
+                .child_by_field_name("name")
+                .map(|n| node_text(n, src))
+                .unwrap_or("");
+            let is_dunder = mname.starts_with("__") && mname.ends_with("__");
+            let exported = class_exported && (!mname.starts_with('_') || is_dunder);
+            push_named_symbol(f, src, SymbolKind::Method, Some(&prefix), exported, out);
+        }
+    }
+}
+
+fn find_child_of_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).find(|c| c.kind() == kind)
 }

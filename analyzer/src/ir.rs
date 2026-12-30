@@ -57,10 +57,21 @@ pub struct FlagRef {
 }
 
 /// Symbol-level (function/method) metrics inside a module (`file::symbol`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolKind {
+    #[default]
+    Function,
+    Class,
+    Method,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrSymbol {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub kind: SymbolKind,
     pub exported: bool,
     /// McCabe cyclomatic complexity (`1 + decision points`).
     pub cyclomatic: u64,
@@ -71,6 +82,9 @@ pub struct IrSymbol {
     /// Other symbol names in the same file referenced from this symbol's body.
     #[serde(default)]
     pub local_refs: Vec<String>,
+    /// External identifiers (imported functions/classes/methods) referenced from this symbol's body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_refs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +102,9 @@ pub struct IrNode {
     /// Python `TYPE_CHECKING`). Excluded from runtime `CyclicCoupling` SCC detection.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub type_only_deps: Vec<String>,
+    /// Resolved dependency IDs re-exported via barrel wildcards (`export * from '...'`, `pub use ...::*`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub star_reexports: Vec<String>,
     #[serde(default)]
     pub protected_aspects: Vec<ProtectedAspect>,
     #[serde(default)]
@@ -97,6 +114,9 @@ pub struct IrNode {
     /// Symbol names referenced at top-level module scope (outside function bodies).
     #[serde(default)]
     pub top_level_refs: Vec<String>,
+    /// External identifiers referenced at top-level module scope (e.g. re-exports, module init).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_level_external_refs: Vec<String>,
 }
 
 /// Language-agnostic IR mirroring `CodeGraph` and `ArchGraph` in `formal/CodeComplexity/`.

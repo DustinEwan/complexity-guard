@@ -2,6 +2,7 @@ pub mod git;
 pub mod lang;
 pub mod ts_project;
 
+use crate::cache::{CachedFile, RepoCache};
 use crate::config::{ComplexityMap, ResolvedSpec, glob_matches, target_matches_file};
 use crate::extract::git::GitSignals;
 use crate::extract::lang::{ExtractedModule, parse_module};
@@ -15,10 +16,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-fn walk_and_extract_modules(
-    canonical_root: &Path,
-) -> Result<(BTreeMap<String, ExtractedModule>, u64)> {
-    let mut extracted: BTreeMap<String, ExtractedModule> = BTreeMap::new();
+pub struct IncrementalExtractOutcome {
+    pub full_hit: bool,
+    pub composite_hash: String,
+    pub ir: ComplexityIr,
+    pub parsed_files: usize,
+    pub total_files: usize,
+}
+
+struct ScannedFile {
+    abs_path: PathBuf,
+    blake3_hex: String,
+}
+
+fn scan_repo_files(canonical_root: &Path) -> (BTreeMap<String, ScannedFile>, u64) {
+    let mut files: BTreeMap<String, ScannedFile> = BTreeMap::new();
     let mut ops_cost: u64 = 0;
 
     let mut walker = WalkBuilder::new(canonical_root);
@@ -34,7 +46,7 @@ fn walk_and_extract_modules(
         if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
             continue;
         }
-        let abs_path = entry.path();
+        let abs_path = entry.path().to_path_buf();
         let Ok(rel) = abs_path.strip_prefix(canonical_root) else {
             continue;
         };
@@ -44,13 +56,77 @@ fn walk_and_extract_modules(
         if is_test_file(&rel_str) || lang::detect_language(&rel_str).is_none() {
             continue;
         }
-        if let Ok(source) = fs::read_to_string(abs_path) {
-            if let Some(module) = parse_module(&rel_str, &source)? {
-                extracted.insert(rel_str, module);
+        if let Ok(bytes) = fs::read(&abs_path) {
+            let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
+            files.insert(
+                rel_str,
+                ScannedFile {
+                    abs_path,
+                    blake3_hex,
+                },
+            );
+        }
+    }
+    (files, ops_cost)
+}
+
+fn compute_composite_hash(
+    canonical_root: &Path,
+    scanned: &BTreeMap<String, ScannedFile>,
+    ops_cost: u64,
+    cfg_hash: &str,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(cfg_hash.as_bytes());
+    hasher.update(&ops_cost.to_le_bytes());
+    for manifest in ["tsconfig.json", "package.json", "Cargo.toml", "pyproject.toml"] {
+        if let Ok(bytes) = fs::read(canonical_root.join(manifest)) {
+            hasher.update(manifest.as_bytes());
+            hasher.update(&bytes);
+        }
+    }
+    for (rel, sf) in scanned {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(sf.blake3_hex.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn extract_modules_incremental(
+    scanned: &BTreeMap<String, ScannedFile>,
+    cache: &mut RepoCache,
+) -> Result<(BTreeMap<String, ExtractedModule>, usize)> {
+    let mut extracted: BTreeMap<String, ExtractedModule> = BTreeMap::new();
+    let mut new_cache_files: BTreeMap<String, CachedFile> = BTreeMap::new();
+    let mut parsed_files = 0usize;
+
+    for (rel, sf) in scanned {
+        if let Some(cached) = cache.files.get(rel) {
+            if cached.blake3_hex == sf.blake3_hex {
+                extracted.insert(rel.clone(), cached.module.clone());
+                new_cache_files.insert(rel.clone(), cached.clone());
+                continue;
+            }
+        }
+        if let Ok(source) = fs::read_to_string(&sf.abs_path) {
+            if let Some(module) = parse_module(rel, &source)? {
+                parsed_files += 1;
+                new_cache_files.insert(
+                    rel.clone(),
+                    CachedFile {
+                        blake3_hex: sf.blake3_hex.clone(),
+                        module: module.clone(),
+                    },
+                );
+                extracted.insert(rel.clone(), module);
             }
         }
     }
-    Ok((extracted, ops_cost))
+
+    cache.files = new_cache_files;
+    Ok((extracted, parsed_files))
 }
 
 fn collect_python_imported_symbols(
@@ -99,6 +175,54 @@ fn apply_spec_mappings(
     }
 }
 
+/// Incremental extraction backed by a `RepoCache` (per-file BLAKE3 + Git HEAD + composite hash).
+pub fn extract_repo_incremental(
+    repo_root: &Path,
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+    cache: &mut RepoCache,
+    cfg_hash: &str,
+    head_sha: Option<String>,
+) -> Result<IncrementalExtractOutcome> {
+    let canonical_root = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    let (scanned, ops_cost) = scan_repo_files(&canonical_root);
+    let total_files = scanned.len();
+    let composite_hash = compute_composite_hash(&canonical_root, &scanned, ops_cost, cfg_hash);
+
+    if cache.composite_hash.as_deref() == Some(composite_hash.as_str()) {
+        if let Some(ir) = cache.ir.clone() {
+            return Ok(IncrementalExtractOutcome {
+                full_hit: true,
+                composite_hash,
+                ir,
+                parsed_files: 0,
+                total_files,
+            });
+        }
+    }
+
+    let (extracted, parsed_files) = extract_modules_incremental(&scanned, cache)?;
+    let git_signals = if head_sha.is_some() && cache.git_head == head_sha {
+        cache.git_signals.clone()
+    } else {
+        let fresh = GitSignals::collect(&canonical_root, 200);
+        cache.git_head = head_sha;
+        cache.git_signals = fresh.clone();
+        fresh
+    };
+
+    let ir = build_ir(&canonical_root, &extracted, ops_cost, &git_signals, spec, map);
+    Ok(IncrementalExtractOutcome {
+        full_hit: false,
+        composite_hash,
+        ir,
+        parsed_files,
+        total_files,
+    })
+}
+
 /// Extract a language-agnostic `ComplexityIr` from `repo_root` using Tree-sitter + Git
 /// and applying resolved requirements from `.complexity/spec.yaml` via `.complexity/map.yaml`.
 pub fn extract_repo(
@@ -106,18 +230,26 @@ pub fn extract_repo(
     spec: &ResolvedSpec,
     map: &ComplexityMap,
 ) -> Result<ComplexityIr> {
-    let canonical_root = repo_root
-        .canonicalize()
-        .unwrap_or_else(|_| repo_root.to_path_buf());
-    let (extracted, ops_cost) = walk_and_extract_modules(&canonical_root)?;
+    let mut ephemeral = RepoCache::default();
+    let out = extract_repo_incremental(repo_root, spec, map, &mut ephemeral, "", None)?;
+    Ok(out.ir)
+}
+
+fn build_ir(
+    canonical_root: &Path,
+    extracted: &BTreeMap<String, ExtractedModule>,
+    ops_cost: u64,
+    git_signals: &GitSignals,
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+) -> ComplexityIr {
     let all_ids: BTreeSet<String> = extracted.keys().cloned().collect();
-    let rust_crate_name = detect_rust_crate_name(&canonical_root);
-    let ts_project = TsProject::load(&canonical_root);
-    let git_signals = GitSignals::collect(&canonical_root, 200);
-    let py_imported_syms = collect_python_imported_symbols(&extracted);
+    let rust_crate_name = detect_rust_crate_name(canonical_root);
+    let ts_project = TsProject::load(canonical_root);
+    let py_imported_syms = collect_python_imported_symbols(extracted);
 
     let mut nodes: Vec<IrNode> = Vec::with_capacity(extracted.len());
-    for (id, m) in &extracted {
+    for (id, m) in extracted {
         let deps = resolve_imports(
             id,
             m.language,
@@ -141,6 +273,14 @@ pub fn extract_repo(
             .filter(|d| !runtime_deps.contains(d.as_str()))
             .cloned()
             .collect();
+        let star_reexports = resolve_imports(
+            id,
+            m.language,
+            &m.raw_star_reexports,
+            &all_ids,
+            rust_crate_name.as_deref(),
+            &ts_project,
+        );
         let mut volatility = git_signals.volatility_for(id);
         let leaky = git_signals.is_leaky(id, &deps);
         let mut protected: BTreeSet<ProtectedAspect> =
@@ -168,17 +308,19 @@ pub fn extract_repo(
             leaky,
             deps,
             type_only_deps,
+            star_reexports,
             protected_aspects: protected.into_iter().collect(),
             flag_refs: m.flag_refs.clone(),
             symbols: m.symbols.clone(),
             top_level_refs,
+            top_level_external_refs: m.top_level_external_refs.clone(),
         });
     }
 
-    let boundary_mode = infer_boundary_mode(&canonical_root, &extracted, spec);
-    let roots = infer_roots(&extracted, &nodes, map, boundary_mode, &ts_project);
+    let boundary_mode = infer_boundary_mode(canonical_root, extracted, spec);
+    let roots = infer_roots(extracted, &nodes, map, boundary_mode, &ts_project);
 
-    Ok(ComplexityIr {
+    ComplexityIr {
         schema_version: IR_SCHEMA_VERSION.to_string(),
         root: canonical_root.display().to_string(),
         boundary_mode,
@@ -186,7 +328,7 @@ pub fn extract_repo(
         roots,
         ops_cost,
         nodes,
-    })
+    }
 }
 
 fn normalize_rel(p: &Path) -> String {

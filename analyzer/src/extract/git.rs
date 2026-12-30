@@ -1,13 +1,29 @@
-use std::collections::{HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GitSignals {
     /// Number of recent commits touching each relative file path.
-    pub churn: HashMap<String, u64>,
+    pub churn: BTreeMap<String, u64>,
     /// Number of commits touching both `(a, b)` together (stored with `a < b`).
-    pub cochanges: HashMap<(String, String), u64>,
+    pub cochanges: BTreeMap<(String, String), u64>,
+}
+
+/// Return the current `HEAD` commit SHA if `repo_root` is inside a git repository.
+pub fn git_head_sha(repo_root: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() { None } else { Some(sha) }
 }
 
 impl GitSignals {

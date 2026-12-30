@@ -615,10 +615,12 @@ fn cyclic_leaky_schemas_do_not_blow_up_volatility_and_flag_scc() {
                 leaky: true,
                 deps: vec!["b.ts".to_string()],
                 type_only_deps: vec![],
+                star_reexports: vec![],
                 protected_aspects: vec![],
                 flag_refs: vec![],
                 symbols: vec![],
                 top_level_refs: vec![],
+                top_level_external_refs: vec![],
             },
             IrNode {
                 id: "b.ts".to_string(),
@@ -631,10 +633,12 @@ fn cyclic_leaky_schemas_do_not_blow_up_volatility_and_flag_scc() {
                 leaky: true,
                 deps: vec!["a.ts".to_string()],
                 type_only_deps: vec![],
+                star_reexports: vec![],
                 protected_aspects: vec![],
                 flag_refs: vec![],
                 symbols: vec![],
                 top_level_refs: vec![],
+                top_level_external_refs: vec![],
             },
         ],
     };
@@ -1366,10 +1370,12 @@ fn type_only_import_cycle_is_not_flagged_as_runtime_cyclic_coupling() {
                 leaky: true,
                 deps: vec!["types.ts".to_string()],
                 type_only_deps: vec!["types.ts".to_string()],
+                star_reexports: vec![],
                 protected_aspects: vec![],
                 flag_refs: vec![],
                 symbols: vec![],
                 top_level_refs: vec![],
+                top_level_external_refs: vec![],
             },
             IrNode {
                 id: "types.ts".to_string(),
@@ -1382,10 +1388,12 @@ fn type_only_import_cycle_is_not_flagged_as_runtime_cyclic_coupling() {
                 leaky: true,
                 deps: vec!["date.ts".to_string()],
                 type_only_deps: vec!["date.ts".to_string()],
+                star_reexports: vec![],
                 protected_aspects: vec![],
                 flag_refs: vec![],
                 symbols: vec![],
                 top_level_refs: vec![],
+                top_level_external_refs: vec![],
             },
         ],
     };
@@ -1614,6 +1622,185 @@ export function main() { return searchBooks("a") + formatInvoice("b"); }
     assert!(trace_dead.exists);
     assert!(!trace_dead.reachable_from_roots);
     assert!(trace_dead.requirements.is_empty());
+}
+
+#[test]
+fn class_method_extraction_and_exact_cross_file_symbol_tracing() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("src/totp.ts"),
+        r#"
+export class TotpEngine {
+    generateSecret(): string { return "sec"; }
+    verifyToken(t: string): boolean { return t.length > 0; }
+}
+export function unusedSibling(): number { return 99; }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/setup.ts"),
+        r#"
+import { TotpEngine } from "./totp";
+export function setupTwoFactor() {
+    const e = new TotpEngine();
+    return e.generateSecret();
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/disable.ts"),
+        r#"
+import { TotpEngine } from "./totp";
+export function disableTwoFactor(t: string) {
+    const e = new TotpEngine();
+    return e.verifyToken(t);
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        r#"
+import { setupTwoFactor } from "./setup";
+import { disableTwoFactor } from "./disable";
+export function main() { return setupTwoFactor() && disableTwoFactor("123"); }
+"#,
+    )
+    .unwrap();
+
+    let spec = resolve_spec(
+        root,
+        &ComplexitySpec {
+            requirements: vec![
+                Requirement {
+                    id: "auth.2fa-setup".to_string(),
+                    summary: "Enroll 2FA".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+                Requirement {
+                    id: "auth.2fa-disable".to_string(),
+                    summary: "Disable 2FA".to_string(),
+                    protects: vec![],
+                    volatility: None,
+                    flag: None,
+                    verify: None,
+                },
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let map = ComplexityMap {
+        entry_points: vec!["src/index.ts".to_string()],
+        extra_entry_points: vec![],
+        mappings: vec![
+            TraceMapping {
+                target: "src/setup.ts::setupTwoFactor".to_string(),
+                satisfies: vec!["auth.2fa-setup".to_string()],
+            },
+            TraceMapping {
+                target: "src/disable.ts::disableTwoFactor".to_string(),
+                satisfies: vec!["auth.2fa-disable".to_string()],
+            },
+        ],
+        delegated: vec![],
+    };
+    let ir = extract_repo(root, &spec, &map).unwrap();
+
+    // 1. Tracing method `TotpEngine.generateSecret` attributes ONLY to `auth.2fa-setup` (NOT disable)!
+    let t_gen = engine::trace_target(&ir, &spec, &map, "src/totp.ts::TotpEngine.generateSecret");
+    assert!(t_gen.exists && t_gen.reachable_from_roots);
+    assert_eq!(t_gen.requirements.len(), 1, "got: {t_gen:#?}");
+    assert_eq!(t_gen.requirements[0].requirement_id, "auth.2fa-setup");
+    assert_eq!(
+        t_gen.requirements[0].via_chain,
+        vec![
+            "src/totp.ts::TotpEngine.generateSecret",
+            "src/setup.ts::setupTwoFactor"
+        ]
+    );
+
+    // 2. Tracing method `TotpEngine.verifyToken` attributes ONLY to `auth.2fa-disable`!
+    let t_ver = engine::trace_target(&ir, &spec, &map, "src/totp.ts::TotpEngine.verifyToken");
+    assert_eq!(t_ver.requirements.len(), 1, "got: {t_ver:#?}");
+    assert_eq!(t_ver.requirements[0].requirement_id, "auth.2fa-disable");
+
+    // 3. Tracing unused sibling export returns 0 requirements (no false module-wide over-attribution)!
+    let t_unused = engine::trace_target(&ir, &spec, &map, "src/totp.ts::unusedSibling");
+    assert!(t_unused.exists);
+    assert!(
+        t_unused.requirements.is_empty(),
+        "unused sibling export must not inherit callers of other exports: {t_unused:#?}"
+    );
+}
+
+#[test]
+fn binary_blake3_cache_hits_on_unchanged_and_reparses_only_edited_file() {
+    use code_complexity_analyzer::cache::{CacheHitKind, cache_path, run_cached_analysis};
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("src/a.ts"),
+        "export function a(x: number) { return x + 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/b.ts"),
+        "export function b(x: number) { return x * 2; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        "import { a } from \"./a\";\nimport { b } from \"./b\";\nexport function main() { return a(1) + b(2); }\n",
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+
+    // 1. Cold run parses all 3 files and writes compact binary `.complexity/cache.cx`
+    let cold = run_cached_analysis(root, &spec, &map, &policy, true).unwrap();
+    assert_eq!(cold.cache_hit, CacheHitKind::Cold);
+    assert_eq!(cold.parsed_files, 3);
+    assert!(cache_path(root).exists());
+
+    // 2. Unchanged second run -> Layer 3 FullHit (0 files parsed, instant!)
+    let warm = run_cached_analysis(root, &spec, &map, &policy, true).unwrap();
+    assert_eq!(warm.cache_hit, CacheHitKind::FullHit);
+    assert_eq!(warm.parsed_files, 0);
+    assert_eq!(warm.report.total_arch_cost, cold.report.total_arch_cost);
+
+    // 3. Edit 1 file (`src/a.ts`) -> Layer 1 Incremental hit (only 1 of 3 files re-parsed!)
+    fs::write(
+        root.join("src/a.ts"),
+        "export function a(x: number) { if (x > 0) { return x + 1; } return 0; }\n",
+    )
+    .unwrap();
+    let inc = run_cached_analysis(root, &spec, &map, &policy, true).unwrap();
+    assert_eq!(inc.cache_hit, CacheHitKind::Incremental);
+    assert_eq!(inc.parsed_files, 1);
+    assert!(inc.report.total_arch_cost > cold.report.total_arch_cost);
+
+    // 4. Policy change (code unchanged!) -> invalidates FullHit, reuses ALL 3 cached ASTs (0 parsed!)
+    let strict_policy = ComplexityPolicy {
+        max_cognitive: 5,
+        ..Default::default()
+    };
+    let cfg_changed = run_cached_analysis(root, &spec, &map, &strict_policy, true).unwrap();
+    assert_eq!(cfg_changed.cache_hit, CacheHitKind::Incremental);
+    assert_eq!(cfg_changed.parsed_files, 0);
 }
 
 
