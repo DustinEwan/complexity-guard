@@ -2050,53 +2050,219 @@ fn build_requirement_query_match(
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum DownNode {
+    /// Concrete symbol (`file`, `sym_name`) reached downward.
+    Sym(String, String),
+    /// Named symbol lookup passing through a barrel module (`file`, `ident`).
+    BarrelLookup(String, String),
+}
+
+fn enqueue_downward_ident(
+    dep_file: &str,
+    ident: &str,
+    node_map: &HashMap<&str, &IrNode>,
+    visited: &mut HashSet<DownNode>,
+    queue: &mut VecDeque<DownNode>,
+    reached_mods: &mut HashSet<String>,
+) {
+    let Some(&dep_node) = node_map.get(dep_file) else {
+        return;
+    };
+    let mut matched = false;
+    for ds in &dep_node.symbols {
+        let visible = ds.exported || dep_node.top_level_refs.iter().any(|r| r == &ds.name);
+        if visible && short_ident(&ds.name) == ident {
+            matched = true;
+            reached_mods.insert(dep_file.to_string());
+            let next = DownNode::Sym(dep_file.to_string(), ds.name.clone());
+            if visited.insert(next.clone()) {
+                queue.push_back(next);
+            }
+        }
+    }
+    if matched {
+        return;
+    }
+    // Forward ONLY the specific requested identifier through barrel re-exports (do not pull siblings).
+    if !dep_node.star_reexports.is_empty()
+        || dep_node.top_level_external_refs.iter().any(|r| r == ident)
+    {
+        reached_mods.insert(dep_file.to_string());
+        let next = DownNode::BarrelLookup(dep_file.to_string(), ident.to_string());
+        if visited.insert(next.clone()) {
+            queue.push_back(next);
+        }
+    }
+}
+
+fn step_downward_symbol(
+    file_id: &str,
+    sym_name: &str,
+    node_map: &HashMap<&str, &IrNode>,
+    visited: &mut HashSet<DownNode>,
+    queue: &mut VecDeque<DownNode>,
+    reached_mods: &mut HashSet<String>,
+    reached_syms: &mut HashMap<String, HashSet<String>>,
+) {
+    let Some(&node) = node_map.get(file_id) else {
+        return;
+    };
+    reached_mods.insert(file_id.to_string());
+    reached_syms
+        .entry(file_id.to_string())
+        .or_default()
+        .insert(sym_name.to_string());
+    let Some(sym) = node.symbols.iter().find(|s| s.name == sym_name) else {
+        return;
+    };
+    for local in &sym.local_refs {
+        let next = DownNode::Sym(file_id.to_string(), local.clone());
+        if visited.insert(next.clone()) {
+            queue.push_back(next);
+        }
+    }
+    for dep in &node.deps {
+        let Some(&dep_node) = node_map.get(dep.as_str()) else {
+            continue;
+        };
+        if dep_node.symbols.is_empty() && dep_node.star_reexports.is_empty() {
+            reached_mods.insert(dep.clone());
+            continue;
+        }
+        for ext in &sym.external_refs {
+            enqueue_downward_ident(dep, ext, node_map, visited, queue, reached_mods);
+        }
+    }
+}
+
+fn step_downward_barrel(
+    file_id: &str,
+    ident: &str,
+    node_map: &HashMap<&str, &IrNode>,
+    visited: &mut HashSet<DownNode>,
+    queue: &mut VecDeque<DownNode>,
+    reached_mods: &mut HashSet<String>,
+) {
+    let Some(&node) = node_map.get(file_id) else {
+        return;
+    };
+    let forward_deps: Vec<&str> = if !node.star_reexports.is_empty() {
+        node.star_reexports.iter().map(String::as_str).collect()
+    } else {
+        node.deps.iter().map(String::as_str).collect()
+    };
+    for dep in forward_deps {
+        enqueue_downward_ident(dep, ident, node_map, visited, queue, reached_mods);
+    }
+}
+
+fn seed_whole_file_target(
+    file_id: &str,
+    node: &IrNode,
+    node_map: &HashMap<&str, &IrNode>,
+    visited: &mut HashSet<DownNode>,
+    queue: &mut VecDeque<DownNode>,
+    reached_mods: &mut HashSet<String>,
+) {
+    reached_mods.insert(file_id.to_string());
+    for s in &node.symbols {
+        let seed = DownNode::Sym(file_id.to_string(), s.name.clone());
+        if visited.insert(seed.clone()) {
+            queue.push_back(seed);
+        }
+    }
+    for dep in &node.deps {
+        let Some(&dep_node) = node_map.get(dep.as_str()) else {
+            continue;
+        };
+        if dep_node.symbols.is_empty() && dep_node.star_reexports.is_empty() {
+            reached_mods.insert(dep.clone());
+            continue;
+        }
+        for ext in &node.top_level_external_refs {
+            enqueue_downward_ident(dep, ext, node_map, visited, queue, reached_mods);
+        }
+    }
+}
+
+fn seed_requirement_targets(
+    direct_targets: &[String],
+    node_map: &HashMap<&str, &IrNode>,
+    visited: &mut HashSet<DownNode>,
+    queue: &mut VecDeque<DownNode>,
+    reached_mods: &mut HashSet<String>,
+) {
+    for t in direct_targets {
+        if let Some((f, s)) = t.split_once("::") {
+            if node_map.contains_key(f) {
+                reached_mods.insert(f.to_string());
+                let seed = DownNode::Sym(f.to_string(), s.to_string());
+                if visited.insert(seed.clone()) {
+                    queue.push_back(seed);
+                }
+            }
+        } else if let Some(&node) = node_map.get(t.as_str()) {
+            seed_whole_file_target(t, node, node_map, visited, queue, reached_mods);
+        }
+    }
+}
+
 fn collect_requirement_footprint(
     direct_targets: &[String],
     node_map: &HashMap<&str, &IrNode>,
 ) -> (Vec<String>, Vec<RequirementSymbolSummary>) {
-    let mut visited: HashSet<&str> = HashSet::new();
-    let mut queue: VecDeque<&str> = VecDeque::new();
-    let mut whole_files: HashSet<&str> = HashSet::new();
-    let mut sym_seeds: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut visited: HashSet<DownNode> = HashSet::new();
+    let mut queue: VecDeque<DownNode> = VecDeque::new();
+    let mut reached_mods: HashSet<String> = HashSet::new();
+    let mut reached_syms: HashMap<String, HashSet<String>> = HashMap::new();
 
-    for t in direct_targets {
-        if let Some((f, s)) = t.split_once("::") {
-            sym_seeds.entry(f).or_default().insert(s);
-            if node_map.contains_key(f) && visited.insert(f) {
-                queue.push_back(f);
-            }
-        } else if node_map.contains_key(t.as_str()) {
-            whole_files.insert(t.as_str());
-            if visited.insert(t.as_str()) {
-                queue.push_back(t.as_str());
+    seed_requirement_targets(
+        direct_targets,
+        node_map,
+        &mut visited,
+        &mut queue,
+        &mut reached_mods,
+    );
+
+    while let Some(cur) = queue.pop_front() {
+        match cur {
+            DownNode::Sym(f, s) => step_downward_symbol(
+                &f,
+                &s,
+                node_map,
+                &mut visited,
+                &mut queue,
+                &mut reached_mods,
+                &mut reached_syms,
+            ),
+            DownNode::BarrelLookup(f, ident) => {
+                step_downward_barrel(&f, &ident, node_map, &mut visited, &mut queue, &mut reached_mods)
             }
         }
     }
 
-    while let Some(u) = queue.pop_front() {
-        let Some(&node) = node_map.get(u) else {
-            continue;
-        };
-        for dep in &node.deps {
-            if node_map.contains_key(dep.as_str()) && visited.insert(dep.as_str()) {
-                whole_files.insert(dep.as_str());
-                queue.push_back(dep.as_str());
-            }
-        }
-    }
-
-    let mut modules: Vec<(&str, u64)> = visited
-        .iter()
-        .filter_map(|&m| node_map.get(m).map(|n| (m, n.impl_cost)))
+    let mut modules: Vec<(String, u64)> = reached_mods
+        .into_iter()
+        .filter_map(|m| node_map.get(m.as_str()).map(|n| (m, n.impl_cost)))
         .collect();
-    modules.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    modules.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let mut symbols: Vec<RequirementSymbolSummary> = Vec::new();
-    for &(mod_id, _) in &modules {
-        let Some(&node) = node_map.get(mod_id) else {
+    for (mod_id, sym_names) in &reached_syms {
+        let Some(&node) = node_map.get(mod_id.as_str()) else {
             continue;
         };
-        collect_footprint_symbols_in_node(node, &whole_files, &sym_seeds, &mut symbols);
+        for s in &node.symbols {
+            if sym_names.contains(&s.name) {
+                symbols.push(RequirementSymbolSummary {
+                    id: s.id.clone(),
+                    kind: s.kind,
+                    cyclomatic: s.cyclomatic,
+                    cognitive: s.cognitive,
+                });
+            }
+        }
     }
     symbols.sort_by(|a, b| {
         b.cognitive
@@ -2105,39 +2271,7 @@ fn collect_requirement_footprint(
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    (
-        modules.into_iter().map(|(m, _)| m.to_string()).collect(),
-        symbols,
-    )
-}
-
-fn collect_footprint_symbols_in_node(
-    node: &IrNode,
-    whole_files: &HashSet<&str>,
-    sym_seeds: &HashMap<&str, HashSet<&str>>,
-    out: &mut Vec<RequirementSymbolSummary>,
-) {
-    let allowed_names: Option<HashSet<&str>> = if whole_files.contains(node.id.as_str()) {
-        None
-    } else {
-        sym_seeds
-            .get(node.id.as_str())
-            .map(|seeds| reachable_symbols_from_seeds(node, seeds))
-    };
-
-    for s in &node.symbols {
-        if let Some(ref allowed) = allowed_names {
-            if !allowed.contains(s.name.as_str()) {
-                continue;
-            }
-        }
-        out.push(RequirementSymbolSummary {
-            id: s.id.clone(),
-            kind: s.kind,
-            cyclomatic: s.cyclomatic,
-            cognitive: s.cognitive,
-        });
-    }
+    (modules.into_iter().map(|(m, _)| m).collect(), symbols)
 }
 
 fn rank_symbol_match(q_lower: &str, sym_id: &str, sym_name: &str) -> Option<(u8, usize)> {

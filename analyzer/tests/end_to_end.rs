@@ -1945,5 +1945,77 @@ fn binary_blake3_cache_hits_on_unchanged_and_reparses_only_edited_file() {
     assert_eq!(cfg_changed.parsed_files, 0);
 }
 
+#[test]
+fn requirement_footprint_prunes_unrelated_barrel_reexports() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/queries")).unwrap();
+
+    fs::write(
+        root.join("src/queries/user.ts"),
+        "export function getUser(id: string) { return id; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/queries/heatmap.ts"),
+        "export function getHeatmap(w: string) { return w; }\n",
+    )
+    .unwrap();
+    // Barrel re-exporting both user and heatmap
+    fs::write(
+        root.join("src/queries/index.ts"),
+        "export * from \"./user\";\nexport * from \"./heatmap\";\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/login.ts"),
+        "import { getUser } from \"./queries\";\nexport function login(id: string) { return getUser(id); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        "import { login } from \"./login\";\nexport function main() { return login(\"u1\"); }\n",
+    )
+    .unwrap();
+
+    let spec = resolve_spec(
+        root,
+        &ComplexitySpec {
+            requirements: vec![Requirement {
+                id: "auth.login".to_string(),
+                summary: "Authenticate users".to_string(),
+                protects: vec![],
+                volatility: None,
+                flag: None,
+                verify: None,
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let map = ComplexityMap {
+        entry_points: vec!["src/index.ts".to_string()],
+        extra_entry_points: vec![],
+        mappings: vec![TraceMapping {
+            target: "src/login.ts::login".to_string(),
+            satisfies: vec!["auth.login".to_string()],
+        }],
+        delegated: vec![],
+    };
+    let ir = extract_repo(root, &spec, &map).unwrap();
+
+    let rq = engine::query_requirements(&ir, &spec, &map, "auth.login", 10, false);
+    assert_eq!(rq.matches.len(), 1);
+    let mods = &rq.matches[0].transitive_modules;
+    assert!(
+        mods.iter().any(|m| m == "src/queries/user.ts"),
+        "expected user.ts in auth.login footprint: {rq:#?}"
+    );
+    assert!(
+        !mods.iter().any(|m| m == "src/queries/heatmap.ts"),
+        "unrelated barrel sibling heatmap.ts must NOT leak into auth.login footprint: {rq:#?}"
+    );
+}
+
 
 
