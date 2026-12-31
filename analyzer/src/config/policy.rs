@@ -2,11 +2,46 @@ use crate::config::CONFIG_DIR;
 use crate::ir::AxisWeights;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const POLICY_FILE: &str = "policy.yaml";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeferredPriority {
+    P0,
+    P1,
+    #[default]
+    P2,
+    P3,
+}
+
+impl fmt::Display for DeferredPriority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::P0 => write!(f, "p0"),
+            Self::P1 => write!(f, "p1"),
+            Self::P2 => write!(f, "p2"),
+            Self::P3 => write!(f, "p3"),
+        }
+    }
+}
+
+impl DeferredPriority {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "p0" => Ok(Self::P0),
+            "p1" => Ok(Self::P1),
+            "p2" => Ok(Self::P2),
+            "p3" => Ok(Self::P3),
+            other => anyhow::bail!("invalid priority '{other}' (expected p0, p1, p2, or p3)"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptedWaiver {
@@ -20,7 +55,23 @@ pub struct AcceptedWaiver {
     pub expires: Option<String>,
 }
 
-/// Repo-local governance policy (`.complexity/policy.yaml`) mirroring `ComplexityPolicy`.
+/// A named, prioritized, optionally expiring brownfield cleanup bundle storing frozen finding IDs
+/// (`DeferredBundle` in `formal/CodeComplexity/Policy.lean`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredBundle {
+    pub id: String,
+    pub reason: String,
+    #[serde(default)]
+    pub priority: DeferredPriority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub findings: Vec<String>,
+}
+
+/// Repo-local governance policy (`.complexity/policy.yaml`) mirroring `ScheduledPolicy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComplexityPolicy {
     #[serde(default)]
@@ -33,6 +84,16 @@ pub struct ComplexityPolicy {
     pub axis_weights: AxisWeights,
     #[serde(default)]
     pub accepted: Vec<AcceptedWaiver>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred: Vec<DeferredBundle>,
+}
+
+/// Resolved waiver/deferment sets evaluated on a specific ISO date (`as_of`) and optional focus bundle.
+pub struct EffectiveWaivers<'a> {
+    pub permanent_active: HashSet<&'a str>,
+    pub deferred_active: HashMap<&'a str, &'a str>,
+    pub expired_bundles: Vec<String>,
+    pub all_active_ids: HashSet<&'a str>,
 }
 
 fn default_max_cognitive() -> u64 {
@@ -51,6 +112,7 @@ impl Default for ComplexityPolicy {
             max_cyclomatic: default_max_cyclomatic(),
             axis_weights: AxisWeights::default(),
             accepted: Vec::new(),
+            deferred: Vec::new(),
         }
     }
 }
@@ -66,6 +128,115 @@ impl ComplexityPolicy {
         } else {
             self.accepted.push(waiver);
         }
+    }
+
+    pub fn upsert_deferred(&mut self, mut bundle: DeferredBundle) {
+        bundle.findings.sort();
+        bundle.findings.dedup();
+        if let Some(existing) = self.deferred.iter_mut().find(|b| b.id == bundle.id) {
+            *existing = bundle;
+        } else {
+            self.deferred.push(bundle);
+        }
+    }
+
+    /// Prune already-resolved finding IDs from all `deferred` bundles and drop empty bundles.
+    /// Returns `(pruned_finding_count, removed_empty_bundle_count)`.
+    pub fn prune_resolved(&mut self, live_finding_ids: &HashSet<&str>) -> (usize, usize) {
+        let mut pruned_ids = 0usize;
+        let before_bundles = self.deferred.len();
+        for b in &mut self.deferred {
+            let before = b.findings.len();
+            b.findings.retain(|id| live_finding_ids.contains(id.as_str()));
+            pruned_ids += before - b.findings.len();
+        }
+        self.deferred.retain(|b| !b.findings.is_empty());
+        let removed_bundles = before_bundles - self.deferred.len();
+        (pruned_ids, removed_bundles)
+    }
+
+    /// Evaluate active permanent waivers and non-expired deferred bundles as of `as_of` (`YYYY-MM-DD`).
+    /// When `focus_bundle` matches a deferred bundle ID, that bundle is excluded from `deferred_active`
+    /// so its findings temporarily surface as actionable.
+    pub fn resolve_effective_waivers<'a>(
+        &'a self,
+        as_of: &str,
+        focus_bundle: Option<&str>,
+    ) -> EffectiveWaivers<'a> {
+        let mut permanent_active: HashSet<&'a str> = HashSet::new();
+        for w in &self.accepted {
+            if !is_date_expired(w.expires.as_deref(), as_of) {
+                permanent_active.insert(w.id.as_str());
+            }
+        }
+
+        let mut deferred_active: HashMap<&'a str, &'a str> = HashMap::new();
+        let mut expired_bundles: Vec<String> = Vec::new();
+        for b in &self.deferred {
+            if is_date_expired(b.expires.as_deref(), as_of) {
+                expired_bundles.push(b.id.clone());
+                continue;
+            }
+            if focus_bundle.is_some_and(|f| f == b.id) {
+                continue;
+            }
+            for fid in &b.findings {
+                if !permanent_active.contains(fid.as_str()) {
+                    deferred_active.entry(fid.as_str()).or_insert(b.id.as_str());
+                }
+            }
+        }
+
+        let mut all_active_ids = permanent_active.clone();
+        all_active_ids.extend(deferred_active.keys().copied());
+
+        EffectiveWaivers {
+            permanent_active,
+            deferred_active,
+            expired_bundles,
+            all_active_ids,
+        }
+    }
+}
+
+/// Current UTC date formatted as ISO `YYYY-MM-DD` (Howard Hinnant's civil-from-days algorithm).
+pub fn today_iso_date() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+/// Validate strict `YYYY-MM-DD` ISO date string.
+pub fn parse_iso_date(s: &str) -> Option<(i32, u32, u32)> {
+    let mut parts = s.trim().split('-');
+    let y: i32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+/// True iff `expires` is present and strictly earlier than `as_of` (`today > expires`).
+pub fn is_date_expired(expires: Option<&str>, as_of: &str) -> bool {
+    let Some(exp) = expires else {
+        return false;
+    };
+    match (parse_iso_date(exp), parse_iso_date(as_of)) {
+        (Some(e), Some(cur)) => cur > e,
+        _ => false,
     }
 }
 

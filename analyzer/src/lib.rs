@@ -5,4 +5,5 @@ pub mod extract;
 pub mod ir;
 pub mod lean_verify;
 pub mod mcp;
+pub mod policy_ops;
 pub mod skills;

@@ -24,6 +24,13 @@ pub struct LeanProtectedPort {
     pub inlined_arch_cost: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeanDirColocation {
+    pub dir: String,
+    pub file_count: usize,
+    pub trivial_colocation: u64,
+}
+
 /// Output emitted by the native Lean 4 verifier executable (`formal/.lake/build/bin/cx-verify`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeanVerificationReport {
@@ -36,6 +43,16 @@ pub struct LeanVerificationReport {
     pub arch_cost: u64,
     pub verified_shallow_ports: Vec<LeanShallowPort>,
     pub verified_protected_ports: Vec<LeanProtectedPort>,
+    #[serde(default)]
+    pub verified_directory_colocations: Vec<LeanDirColocation>,
+    #[serde(default)]
+    pub test_node_count: usize,
+    #[serde(default)]
+    pub live_test_count: usize,
+    #[serde(default)]
+    pub verified_orphaned_tests: Vec<String>,
+    #[serde(default)]
+    pub verified_dead_test_modules: Vec<String>,
 }
 
 /// Locate the compiled Lean `cx-verify` binary via explicit override, `CX_VERIFIER_BIN`,

@@ -1,6 +1,6 @@
 [package]
 name = "code-complexity-analyzer"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 description = "Tree-sitter + Git complexity analyzer and MCP server backed by the Lean 4 CodeComplexity formalization."
 

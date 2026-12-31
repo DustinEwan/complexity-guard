@@ -6,7 +6,9 @@ pub use map::{
     save_map, target_matches_file,
 };
 pub use policy::{
-    AcceptedWaiver, ComplexityPolicy, POLICY_FILE, load_policy, policy_path, save_policy,
+    AcceptedWaiver, ComplexityPolicy, DeferredBundle, DeferredPriority, EffectiveWaivers,
+    POLICY_FILE, is_date_expired, load_policy, parse_iso_date, policy_path, save_policy,
+    today_iso_date,
 };
 
 use crate::ir::{BoundaryMode, ProtectedAspect};
@@ -18,6 +20,34 @@ use std::path::{Path, PathBuf};
 
 pub const CONFIG_DIR: &str = ".complexity";
 pub const SPEC_FILE: &str = "spec.yaml";
+pub const IGNORE_FILE: &str = ".complexityignore";
+
+/// Load out-of-scope file exclusion patterns from `.complexityignore` at `repo_root`.
+/// Intended strictly for non-authored generated/vendored artifacts (`src/generated/**`, `vendor/**`).
+pub fn load_ignore_patterns(repo_root: &Path) -> Vec<String> {
+    let path = repo_root.join(IGNORE_FILE);
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.trim_start_matches("./").to_string())
+        .collect()
+}
+
+/// Match a POSIX relative path against `.complexityignore` patterns.
+/// Supports globs (`src/generated/**`, `*.pb.ts`) as well as bare directory prefixes (`vendor/` or `vendor`).
+pub fn is_ignored_path(rel_path: &str, patterns: &[String]) -> bool {
+    patterns.iter().any(|raw| {
+        let pat = raw.trim_end_matches('/');
+        if pat.contains('*') {
+            glob_matches(pat, rel_path)
+        } else {
+            rel_path == pat || rel_path.starts_with(&format!("{pat}/"))
+        }
+    })
+}
 
 const STD_HIPAA_YAML: &str = include_str!("../../../packs/hipaa.yaml");
 const STD_MULTI_TENANT_YAML: &str = include_str!("../../../packs/multi-tenant.yaml");

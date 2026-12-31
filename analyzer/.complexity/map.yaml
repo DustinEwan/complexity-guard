@@ -23,6 +23,8 @@ mappings:
     satisfies: [cx.spec-policy-config]
   - target: src/config/policy.rs
     satisfies: [cx.spec-policy-config]
+  - target: src/policy_ops.rs
+    satisfies: [cx.spec-policy-config]
 
   # Vertically sliced IR extractors (parent owns cross-cutting mod.rs + metrics.rs)
   - target: src/extract/mod.rs
@@ -34,6 +36,8 @@ mappings:
   - target: src/extract/symbols.rs
     satisfies: [cx.extract-ir]
   - target: src/extract/typescript/mod.rs
+    satisfies: [cx.extract-ir.typescript]
+  - target: src/extract/typescript/symbols.rs
     satisfies: [cx.extract-ir.typescript]
   - target: src/extract/typescript/project.rs
     satisfies: [cx.extract-ir.typescript]
@@ -51,7 +55,7 @@ mappings:
     satisfies: [cx.extract-ir.go]
   - target: src/extract/go/resolve.rs
     satisfies: [cx.extract-ir.go]
-  - target: src/extract/git.rs
+  - target: src/extract/git/mod.rs
     satisfies: [cx.extract-ir.git]
 
   # Decomposed certified engine (parent owns top-level engine/mod.rs)
@@ -71,9 +75,9 @@ mappings:
     satisfies: [cx.certified-engine.cohesion]
   - target: src/engine/explain.rs
     satisfies: [cx.certified-engine.cohesion]
-  - target: src/engine/layout.rs
+  - target: src/engine/layout/mod.rs
     satisfies: [cx.certified-engine.layout]
-  - target: src/engine/relocate.rs
+  - target: src/engine/layout/relocate.rs
     satisfies: [cx.certified-engine.layout]
   - target: src/engine/partition.rs
     satisfies: [cx.certified-engine.cohesion]
@@ -85,9 +89,17 @@ mappings:
     satisfies: [cx.certified-engine.query-trace]
   - target: src/lean_verify.rs
     satisfies: [cx.certified-engine.lean-verify]
+  - target: src/engine/verification/mod.rs
+    satisfies: [cx.certified-engine.verification]
+  - target: src/engine/verification/cohesion.rs
+    satisfies: [cx.certified-engine.verification]
+  - target: src/engine/verification/subjects.rs
+    satisfies: [cx.certified-engine.verification]
 
   # CLI, MCP, and Cache
   - target: src/main.rs
+    satisfies: [cx.cli-mcp-surface.cli]
+  - target: src/cli_format.rs
     satisfies: [cx.cli-mcp-surface.cli]
   - target: src/skills.rs
     satisfies: [cx.cli-mcp-surface.cli]

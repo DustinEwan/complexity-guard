@@ -31,6 +31,8 @@ requirements:
     summary: "Execute exact/fuzzy graph queries, hierarchical requirement rollups, and reverse traces"
   - id: cx.certified-engine.lean-verify
     summary: "Bridge ComplexityIR to the native Lean 4 cx-verify proof-carrying verifier"
+  - id: cx.certified-engine.verification
+    summary: "Analyze stratified test suites for dead helpers, orphaned tests, readability, and subject-induced cohesion"
 
   # Spec & Policy Configuration
   - id: cx.spec-policy-config

@@ -115,6 +115,9 @@ pub(crate) fn build_symbol_partition_graph(
     let mut exposure: Vec<u64> = Vec::with_capacity(node.symbols.len() + node.type_decls.len());
 
     for s in &node.symbols {
+        if s.is_test {
+            continue;
+        }
         let idx = ids.len();
         idx_by_name.insert(s.name.as_str(), idx);
         ids.push(s.name.clone());
@@ -163,29 +166,35 @@ fn add_symbol_partition_edges(
     exposure: &[u64],
     edges: &mut Vec<(usize, usize, u64)>,
 ) {
-    for (u, sym) in node.symbols.iter().enumerate() {
+    for sym in node.symbols.iter().filter(|s| !s.is_test) {
+        let Some(&u) = idx_by_name.get(sym.name.as_str()) else {
+            continue;
+        };
         for r in sym.local_refs.iter().chain(sym.external_refs.iter()) {
             if let Some(&v) = idx_by_name.get(r.as_str()) {
                 if u != v {
-                    let w = demand[u].saturating_mul(exposure[v]);
-                    edges.push((u, v, w));
+                    edges.push((u, v, demand[u].saturating_mul(exposure[v])));
                 }
             }
         }
-        // Bind methods and constructors (`Owner::method`, `Owner.method`, `Owner.constructor`)
-        // to their owning class/struct/type `Owner` so a type and its own methods stay together.
-        if let Some((owner, _)) = sym
-            .name
-            .rsplit_once("::")
-            .or_else(|| sym.name.rsplit_once('.'))
-        {
-            if let Some(&owner_idx) = idx_by_name.get(owner) {
-                if u != owner_idx {
-                    let bind_w = MODULE_BOUNDARY_CEREMONY.saturating_add(1);
-                    edges.push((u, owner_idx, bind_w));
-                    edges.push((owner_idx, u, bind_w));
-                }
-            }
+        bind_method_to_owner(&sym.name, u, idx_by_name, edges);
+    }
+}
+
+pub(crate) fn bind_method_to_owner(
+    name: &str,
+    u: usize,
+    idx_by_name: &HashMap<&str, usize>,
+    edges: &mut Vec<(usize, usize, u64)>,
+) {
+    let Some((owner, _)) = name.rsplit_once("::").or_else(|| name.rsplit_once('.')) else {
+        return;
+    };
+    if let Some(&owner_idx) = idx_by_name.get(owner) {
+        if u != owner_idx {
+            let bind_w = MODULE_BOUNDARY_CEREMONY.saturating_add(1);
+            edges.push((u, owner_idx, bind_w));
+            edges.push((owner_idx, u, bind_w));
         }
     }
 }

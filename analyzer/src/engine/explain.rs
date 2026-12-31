@@ -8,6 +8,9 @@ use crate::engine::partition::{PartitionCluster, PartitionGraph};
 use crate::engine::symbol_cohesion::{
     MODULE_BOUNDARY_CEREMONY, build_symbol_partition_graph, count_external_symbol_callers,
 };
+use crate::engine::verification::cohesion::{
+    build_test_dir_partition_graph, build_test_module_partition_graph,
+};
 use crate::ir::{
     CohesionClusterDetail, CohesionExplanation, CohesionMember, CohesionScope, ComplexityIr,
     IrNode,
@@ -27,6 +30,9 @@ pub fn explain_cohesion(
     if let Some(node) = ir.nodes.iter().find(|n| n.id == trimmed) {
         return Some(explain_module_cohesion(ir, node));
     }
+    if let Some(tn) = ir.test_nodes.iter().find(|n| n.id == trimmed) {
+        return Some(explain_test_module_cohesion(ir, tn));
+    }
     let dir_nodes: Vec<&IrNode> = ir
         .nodes
         .iter()
@@ -38,6 +44,25 @@ pub fn explain_cohesion(
             trimmed,
             CohesionScope::Directory,
             &dir_nodes,
+            DIRECTORY_BOUNDARY_CEREMONY,
+        ));
+    }
+    let dir_tests: Vec<&IrNode> = ir
+        .test_nodes
+        .iter()
+        .filter(|n| parent_dir(&n.id) == trimmed)
+        .collect();
+    if !dir_tests.is_empty() {
+        let pg = build_test_dir_partition_graph(ir, &dir_tests);
+        let cog_by_idx: Vec<u64> = dir_tests
+            .iter()
+            .map(|n| n.symbols.iter().map(|s| s.cognitive).sum())
+            .collect();
+        return Some(build_cohesion_explanation(
+            trimmed,
+            CohesionScope::Directory,
+            &pg,
+            &cog_by_idx,
             DIRECTORY_BOUNDARY_CEREMONY,
         ));
     }
@@ -64,9 +89,26 @@ pub fn explain_cohesion(
 fn explain_module_cohesion(ir: &ComplexityIr, node: &IrNode) -> CohesionExplanation {
     let ext_sym_callers = count_external_symbol_callers(ir);
     let pg = build_symbol_partition_graph(node, &ext_sym_callers);
-    let cog_by_idx: Vec<u64> = node.symbols.iter().map(|s| s.cognitive).collect();
+    let cog_by_idx: Vec<u64> = node
+        .symbols
+        .iter()
+        .filter(|s| !s.is_test)
+        .map(|s| s.cognitive)
+        .collect();
     build_cohesion_explanation(
         &node.id,
+        CohesionScope::Module,
+        &pg,
+        &cog_by_idx,
+        MODULE_BOUNDARY_CEREMONY,
+    )
+}
+
+fn explain_test_module_cohesion(ir: &ComplexityIr, tn: &IrNode) -> CohesionExplanation {
+    let pg = build_test_module_partition_graph(ir, tn);
+    let cog_by_idx: Vec<u64> = tn.symbols.iter().map(|s| s.cognitive).collect();
+    build_cohesion_explanation(
+        &tn.id,
         CohesionScope::Module,
         &pg,
         &cog_by_idx,

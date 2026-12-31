@@ -18,15 +18,17 @@ Prefer MCP tools when connected to `cx mcp`; fall back to CLI commands in a shel
 
 | Task | MCP tool (`cx mcp`) | CLI equivalent |
 |---|---|---|
-| Full analysis & policy gate | `analyze_repo` (`path`, `no_cache`) | `cx analyze [path] --check [--json] [--no-cache]` |
+| Full analysis & policy gate | `analyze_repo` (`path`, `no_cache`, `focus`, `as_of`) | `cx analyze [path] --check [--focus <bundle>] [--as-of YYYY-MM-DD]` |
 | Query symbols / reqs / intersection | `query_graph` (`path`, `target`, `req`, `limit`, `top`, `all`, `fuzzy`, `no_cache`) | `cx query --target <pat> / --req <pat> [path]` |
 | Trace file/symbol → requirements | `trace_target` (`path`, `target`, `req`, `top`, `all`, `no_cache`) | `cx trace <file[::sym]> [path] [--req <pat>]` |
 | Check if a boundary pays for itself | `explain_boundary` (`path`, `node_id`) | `cx explain-boundary <node_id> [path]` |
 | Full cluster breakdown for cohesion | `explain_cohesion` (`path`, `target`, `no_cache`) | `cx explain-cohesion <target> [path] [--json]` |
 | Draft initial spec/map for a repo | `extract_spec_context` (`path`) | `cx extract-spec [path] [--write]` |
-| Compare two snapshots or Git refs | `diff_paths` (`base_path`, `head_path`, `path`) | `cx diff <base_ref\|path> [head] [--repo <dir>]` |
-| Record an approved waiver | `policy_waive` (`path`, `finding_id`, `reason`, `adr`) | `cx policy waive <id> --reason "..." [--adr "..."]` |
-| Ratchet baseline (`allowance: 0`) | `policy_ratchet` (`path`) | `cx policy ratchet [path]` |
+| Compare two snapshots or Git refs | `diff_paths` (`base_path`, `head_path`, `path`, `as_of`) | `cx diff <base_ref\|path> [head] [--repo <dir>] [--as-of YYYY-MM-DD]` |
+| Record a permanent waiver (ADR) | `policy_waive` (`path`, `finding_id`, `reason`, `adr`) | `cx policy waive <id> --reason "..." [--adr "..."]` |
+| Defer findings into a cleanup bundle | `policy_defer` (`path`, `bundle_id`, `reason`, `priority`, `expires`, `matches`, `kinds`, `req`, `all`) | `cx policy defer <bundle> --match <glob> --priority p1 --expires YYYY-MM-DD --reason "..."` |
+| Tighten ratchet (prune resolved IDs) | `policy_prune` (`path`) | `cx policy prune [path]` |
+| Ratchet baseline (`allowance: 0`) | `policy_ratchet` (`path`) | `cx policy ratchet [--bundle <id>] [--expires YYYY-MM-DD] [path]` |
 | Retire a requirement from spec | *(edit `spec.yaml` or CLI)* | `cx policy retire-requirement <req_id> [path]` |
 | Run optional Lean verifier | `verify_with_lean` (`path`, `verifier_bin`) | `cx verify-lean [path]` |
 | Install pre-commit Git hook | *(CLI)* | `cx hooks install [path] [--subdir <dir>]` |

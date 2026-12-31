@@ -224,6 +224,10 @@ fn find_rust_src_root(from_id: &str) -> PathBuf {
         PathBuf::from(&from_id[..idx + 4])
     } else if from_id.starts_with("src/") {
         PathBuf::from("src")
+    } else if let Some(idx) = from_id.find("/tests/") {
+        PathBuf::from(format!("{}/src", &from_id[..idx]))
+    } else if from_id.starts_with("tests/") {
+        PathBuf::from("src")
     } else {
         PathBuf::new()
     }

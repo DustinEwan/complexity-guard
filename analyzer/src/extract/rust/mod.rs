@@ -4,13 +4,19 @@ use crate::extract::metrics::{
     ExtractedModule, RawTypeDecl, WalkStats, add_param_surface, collect_type_refs,
     detect_flag_call, finalize_module, is_tiny_forwarder, node_text, record_common_ast_node,
 };
-use crate::extract::symbols::{RawSymbol, finalize_symbols, push_named_symbol};
+use crate::extract::symbols::{
+    RawSymbol, finalize_symbols, push_named_symbol, push_named_symbol_with_test,
+};
 use crate::ir::{Language, ProtectedAspect, SymbolKind};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser};
 
-pub(crate) fn parse_rust(path: &str, source: &str) -> Result<ExtractedModule> {
+pub(crate) fn parse_rust(
+    path: &str,
+    source: &str,
+    in_test_file: bool,
+) -> Result<ExtractedModule> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -20,10 +26,10 @@ pub(crate) fn parse_rust(path: &str, source: &str) -> Result<ExtractedModule> {
         .with_context(|| format!("tree-sitter failed to parse {path}"))?;
 
     let mut stats = WalkStats::default();
-    walk_rust(tree.root_node(), source.as_bytes(), &mut stats);
+    walk_rust(tree.root_node(), source.as_bytes(), !in_test_file, &mut stats);
 
     let mut raw_syms = Vec::new();
-    collect_rust_symbols(tree.root_node(), source.as_bytes(), &mut raw_syms);
+    collect_rust_symbols(tree.root_node(), source.as_bytes(), false, &mut raw_syms);
     let (symbols, top_refs, top_ext_refs) =
         finalize_symbols(path, tree.root_node(), source.as_bytes(), raw_syms);
 
@@ -36,7 +42,7 @@ pub(crate) fn parse_rust(path: &str, source: &str) -> Result<ExtractedModule> {
     ))
 }
 
-fn walk_rust(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
+fn walk_rust(node: Node<'_>, src: &[u8], skip_cfg_test: bool, stats: &mut WalkStats) {
     record_common_ast_node(node, src, stats);
     match node.kind() {
         "use_declaration" => visit_rust_use(node, src, stats),
@@ -58,8 +64,23 @@ fn walk_rust(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
         _ => {}
     }
     let mut cursor = node.walk();
+    let mut next_is_test = false;
     for child in node.children(&mut cursor) {
-        walk_rust(child, src, stats);
+        if skip_cfg_test && child.kind() == "attribute_item" {
+            next_is_test |= is_rust_test_attr(node_text(child, src));
+            continue;
+        }
+        if skip_cfg_test
+            && next_is_test
+            && matches!(child.kind(), "mod_item" | "function_item")
+        {
+            next_is_test = false;
+            continue;
+        }
+        if !matches!(child.kind(), "line_comment" | "block_comment") {
+            next_is_test = false;
+        }
+        walk_rust(child, src, skip_cfg_test, stats);
     }
 }
 
@@ -150,7 +171,12 @@ fn is_rust_test_attr(attr: &str) -> bool {
     attr.contains("cfg(test)") || attr.contains("#[test]") || attr.contains("::test]")
 }
 
-fn collect_rust_symbols(node: Node<'_>, src: &[u8], out: &mut Vec<RawSymbol>) {
+fn collect_rust_symbols(
+    node: Node<'_>,
+    src: &[u8],
+    in_test_mod: bool,
+    out: &mut Vec<RawSymbol>,
+) {
     match node.kind() {
         "source_file" | "mod_item" | "declaration_list" => {
             let mut cursor = node.walk();
@@ -160,26 +186,43 @@ fn collect_rust_symbols(node: Node<'_>, src: &[u8], out: &mut Vec<RawSymbol>) {
                     next_is_test |= is_rust_test_attr(node_text(child, src));
                     continue;
                 }
-                if next_is_test && matches!(child.kind(), "mod_item" | "function_item") {
+                if child.kind() == "mod_item" {
+                    let child_in_test = in_test_mod || next_is_test;
                     next_is_test = false;
+                    collect_rust_symbols(child, src, child_in_test, out);
+                    continue;
+                }
+                if child.kind() == "function_item" {
+                    let is_test = in_test_mod || next_is_test;
+                    let is_test_entry = next_is_test;
+                    next_is_test = false;
+                    push_rust_fn_symbol(child, src, is_test, is_test_entry, out);
                     continue;
                 }
                 if !matches!(child.kind(), "line_comment" | "block_comment") {
                     next_is_test = false;
                 }
-                collect_rust_symbols(child, src, out);
+                collect_rust_symbols(child, src, in_test_mod, out);
             }
         }
-        "function_item" => {
-            let is_main = node
-                .child_by_field_name("name")
-                .is_some_and(|n| node_text(n, src) == "main");
-            let exported = has_rust_pub(node, src) || is_main;
-            push_named_symbol(node, src, SymbolKind::Function, None, exported, out);
-        }
-        "impl_item" => collect_rust_impl_methods(node, src, out),
+        "function_item" => push_rust_fn_symbol(node, src, in_test_mod, false, out),
+        "impl_item" if !in_test_mod => collect_rust_impl_methods(node, src, out),
         _ => {}
     }
+}
+
+fn push_rust_fn_symbol(
+    node: Node<'_>,
+    src: &[u8],
+    is_test: bool,
+    is_test_entry: bool,
+    out: &mut Vec<RawSymbol>,
+) {
+    let is_main = node
+        .child_by_field_name("name")
+        .is_some_and(|n| node_text(n, src) == "main");
+    let exported = has_rust_pub(node, src) || is_main || is_test_entry;
+    push_named_symbol_with_test(node, src, SymbolKind::Function, None, exported, is_test, out);
 }
 
 fn collect_rust_impl_methods(node: Node<'_>, src: &[u8], out: &mut Vec<RawSymbol>) {

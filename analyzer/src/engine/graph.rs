@@ -90,6 +90,25 @@ pub fn arch_cost(ir: &ComplexityIr) -> u64 {
         .fold(0u64, |a, b| a.saturating_add(b))
 }
 
+/// Production-only cognitive complexity of a module (excludes co-located `is_test` symbols
+/// per `TestColocationScenario` in `formal/CodeComplexity/Models/Verification.lean`).
+pub(crate) fn prod_node_cognitive(node: &IrNode) -> u64 {
+    node.symbols
+        .iter()
+        .filter(|s| !s.is_test)
+        .map(|s| s.cognitive)
+        .fold(0u64, |a, b| a.saturating_add(b))
+}
+
+/// Canonical module exposure (`cognitive + surface + eff_volatility`) mirroring
+/// `Cohesion.lean` + `Architecture.lean` and cross-checked by `formal/Verifier.lean`.
+pub(crate) fn module_exposure(node: &IrNode, eff_vol: &HashMap<String, u64>) -> u64 {
+    let vol = eff_vol.get(&node.id).copied().unwrap_or(0);
+    prod_node_cognitive(node)
+        .saturating_add(node.surface)
+        .saturating_add(vol)
+}
+
 /// Compute multi-axis complexity vector (`MultiAxisSystem`: Code × Ops × Cognitive)
 /// over inter-module architectural coupling only (`intra_colocation = 0`).
 pub fn multi_axis_cost(ir: &ComplexityIr) -> MultiAxisCost {

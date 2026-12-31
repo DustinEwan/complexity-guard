@@ -10,7 +10,10 @@ pub mod typescript;
 pub use metrics::ExtractedModule;
 
 use crate::cache::{CachedFile, RepoCache};
-use crate::config::{ComplexityMap, ResolvedSpec, glob_matches, target_matches_file};
+use crate::config::{
+    ComplexityMap, IGNORE_FILE, ResolvedSpec, glob_matches, is_ignored_path, load_ignore_patterns,
+    target_matches_file,
+};
 use crate::extract::git::GitSignals;
 use crate::extract::go::parse_go;
 use crate::extract::go::project::GoProject;
@@ -49,9 +52,10 @@ struct ScannedFile {
 }
 
 fn parse_module(path: &str, source: &str) -> Result<Option<ExtractedModule>> {
+    let in_test_file = is_test_code_file(path);
     match detect_language(path) {
-        Some(Language::Typescript) => Ok(Some(parse_typescript(path, source)?)),
-        Some(Language::Rust) => Ok(Some(parse_rust(path, source)?)),
+        Some(Language::Typescript) => Ok(Some(parse_typescript(path, source, in_test_file)?)),
+        Some(Language::Rust) => Ok(Some(parse_rust(path, source, in_test_file)?)),
         Some(Language::Python) => Ok(Some(parse_python(path, source)?)),
         Some(Language::Go) => parse_go(path, source),
         None => Ok(None),
@@ -100,10 +104,12 @@ fn is_manifest_file(rel: &str) -> bool {
 
 fn scan_repo_files(
     canonical_root: &Path,
-) -> (BTreeMap<String, ScannedFile>, BTreeMap<String, String>, u64) {
+) -> (BTreeMap<String, ScannedFile>, BTreeMap<String, String>, u64, usize) {
     let mut files: BTreeMap<String, ScannedFile> = BTreeMap::new();
     let mut manifests: BTreeMap<String, String> = BTreeMap::new();
     let mut ops_cost: u64 = 0;
+    let mut ignored_files: usize = 0;
+    let ignore_patterns = load_ignore_patterns(canonical_root);
 
     let mut walker = WalkBuilder::new(canonical_root);
     walker.hidden(false).filter_entry(|entry| {
@@ -125,13 +131,20 @@ fn scan_repo_files(
         let rel_str = normalize_rel(rel);
         ops_cost += ops_weight_for_path(&rel_str);
 
-        if is_manifest_file(&rel_str) && !is_test_file(&rel_str) {
+        if (is_manifest_file(&rel_str) || rel_str == IGNORE_FILE)
+            && !is_non_code_excluded(&rel_str)
+            && !is_test_code_file(&rel_str)
+        {
             if let Ok(bytes) = fs::read(&abs_path) {
                 manifests.insert(rel_str.clone(), blake3::hash(&bytes).to_hex().to_string());
             }
         }
 
-        if is_test_file(&rel_str) || detect_language(&rel_str).is_none() {
+        if is_non_code_excluded(&rel_str) || detect_language(&rel_str).is_none() {
+            continue;
+        }
+        if !ignore_patterns.is_empty() && is_ignored_path(&rel_str, &ignore_patterns) {
+            ignored_files += 1;
             continue;
         }
         if let Ok(bytes) = fs::read(&abs_path) {
@@ -145,7 +158,7 @@ fn scan_repo_files(
             );
         }
     }
-    (files, manifests, ops_cost)
+    (files, manifests, ops_cost, ignored_files)
 }
 
 fn compute_composite_hash(
@@ -246,7 +259,7 @@ pub fn extract_repo_incremental(
     let canonical_root = repo_root
         .canonicalize()
         .unwrap_or_else(|_| repo_root.to_path_buf());
-    let (scanned, manifests, ops_cost) = scan_repo_files(&canonical_root);
+    let (scanned, manifests, ops_cost, ignored_files) = scan_repo_files(&canonical_root);
     let total_files = scanned.len();
     let composite_hash = compute_composite_hash(&scanned, &manifests, ops_cost, cfg_hash);
 
@@ -272,7 +285,15 @@ pub fn extract_repo_incremental(
         fresh
     };
 
-    let ir = build_ir(&canonical_root, &extracted, ops_cost, &git_signals, spec, map);
+    let ir = build_ir(
+        &canonical_root,
+        &extracted,
+        ops_cost,
+        ignored_files,
+        &git_signals,
+        spec,
+        map,
+    );
     Ok(IncrementalExtractOutcome {
         full_hit: false,
         composite_hash,
@@ -306,7 +327,7 @@ pub fn extract_repo_at_ref(
     let canonical_root = snapshot_root
         .canonicalize()
         .unwrap_or_else(|_| snapshot_root.to_path_buf());
-    let (scanned, _manifests, ops_cost) = scan_repo_files(&canonical_root);
+    let (scanned, _manifests, ops_cost, ignored_files) = scan_repo_files(&canonical_root);
     let mut ephemeral = RepoCache::default();
     let (extracted, _) = extract_modules_incremental(&scanned, &mut ephemeral)?;
     let git_signals = GitSignals::collect_at_ref(git_repo_root, git_ref, 200);
@@ -314,6 +335,7 @@ pub fn extract_repo_at_ref(
         &canonical_root,
         &extracted,
         ops_cost,
+        ignored_files,
         &git_signals,
         spec,
         map,
@@ -324,148 +346,73 @@ fn build_ir(
     canonical_root: &Path,
     extracted: &BTreeMap<String, ExtractedModule>,
     ops_cost: u64,
+    ignored_files: usize,
     git_signals: &GitSignals,
     spec: &ResolvedSpec,
     map: &ComplexityMap,
 ) -> ComplexityIr {
+    let mut prod_extracted: BTreeMap<String, ExtractedModule> = BTreeMap::new();
+    let mut test_extracted: BTreeMap<String, ExtractedModule> = BTreeMap::new();
+    for (id, m) in extracted {
+        if is_test_code_file(id) {
+            test_extracted.insert(id.clone(), m.clone());
+        } else {
+            prod_extracted.insert(id.clone(), m.clone());
+        }
+    }
+
+    let prod_ids: BTreeSet<String> = prod_extracted.keys().cloned().collect();
     let all_ids: BTreeSet<String> = extracted.keys().cloned().collect();
     let rust_crate_name = detect_rust_crate_name(canonical_root);
     let ts_project = TsProject::load(canonical_root);
     let go_project = GoProject::load(canonical_root, &all_ids);
-    let go_index = GoPackageIndex::build(extracted);
-    let py_imported_syms = collect_python_imported_symbols(extracted);
+    let go_index_prod = GoPackageIndex::build(&prod_extracted);
+    let go_index_all = GoPackageIndex::build(extracted);
+    let py_imported_syms_prod = collect_python_imported_symbols(&prod_extracted);
 
-    let mut nodes: Vec<IrNode> = Vec::with_capacity(extracted.len());
-    for (id, m) in extracted {
-        let mut deps_set: BTreeSet<String> = resolve_imports(
+    let mut nodes: Vec<IrNode> = Vec::with_capacity(prod_extracted.len());
+    for (id, m) in &prod_extracted {
+        nodes.push(build_single_node(
             id,
-            m.language,
-            &m.raw_imports,
-            &all_ids,
+            m,
+            &prod_extracted,
+            &prod_ids,
             rust_crate_name.as_deref(),
             &ts_project,
             &go_project,
-            &go_index,
-        )
-        .into_iter()
-        .collect();
-        let runtime_deps: BTreeSet<String> = resolve_imports(
-            id,
-            m.language,
-            &m.raw_runtime_imports,
-            &all_ids,
-            rust_crate_name.as_deref(),
-            &ts_project,
-            &go_project,
-            &go_index,
-        )
-        .into_iter()
-        .collect();
-        if m.language == Language::Go {
-            deps_set.extend(go_index.sibling_deps(id, m));
-        }
-        let deps: Vec<String> = deps_set.into_iter().collect();
-        let type_only_deps: Vec<String> = deps
-            .iter()
-            .filter(|d| !runtime_deps.contains(d.as_str()))
-            .cloned()
-            .collect();
-        let star_reexports = resolve_imports(
-            id,
-            m.language,
-            &m.raw_star_reexports,
-            &all_ids,
-            rust_crate_name.as_deref(),
-            &ts_project,
-            &go_project,
-            &go_index,
-        );
-        let direct_import_deps = resolve_imports(
-            id,
-            m.language,
-            &m.raw_direct_imports,
-            &all_ids,
-            rust_crate_name.as_deref(),
-            &ts_project,
-            &go_project,
-            &go_index,
-        );
-        let reexport_raws: Vec<String> =
-            m.reexport_counts.iter().map(|(raw, _)| raw.clone()).collect();
-        let reexport_targets = if m.is_reexport_barrel || reexport_raws.is_empty() {
-            Vec::new()
-        } else {
-            resolve_imports(
-                id,
-                m.language,
-                &reexport_raws,
-                &all_ids,
-                rust_crate_name.as_deref(),
-                &ts_project,
-                &go_project,
-                &go_index,
-            )
-        };
-        let mut volatility = git_signals.volatility_for(id);
-        let leaky = m.is_reexport_barrel || git_signals.is_leaky(id, &deps);
-        let mut protected: BTreeSet<ProtectedAspect> =
-            m.protected_aspects.iter().copied().collect();
-        apply_spec_mappings(id, spec, map, &mut protected, &mut volatility);
-
-        let mut top_level_refs = m.top_level_refs.clone();
-        if m.language == Language::Python {
-            top_level_refs.extend(
-                m.symbols
-                    .iter()
-                    .filter(|s| py_imported_syms.contains(&s.name))
-                    .map(|s| s.name.clone()),
-            );
-        } else if m.language == Language::Rust {
-            top_level_refs.extend(collect_rust_descendant_refs(id, m, extracted));
-        } else if m.language == Language::Go {
-            top_level_refs.extend(go_index.sibling_referenced_symbols(id, m));
-        }
-
-        nodes.push(IrNode {
-            id: id.clone(),
-            path: id.clone(),
-            language: m.language,
-            role: m.role,
-            impl_cost: m.impl_cost,
-            surface: m.surface,
-            volatility,
-            leaky,
-            deps,
-            type_only_deps,
-            star_reexports,
-            protected_aspects: protected.into_iter().collect(),
-            flag_refs: m.flag_refs.clone(),
-            symbols: m.symbols.clone(),
-            type_decls: m.type_decls.clone(),
-            top_level_refs,
-            top_level_external_refs: m.top_level_external_refs.clone(),
-            is_reexport_barrel: m.is_reexport_barrel,
-            declared_idents: m.declared_idents.clone(),
-            local_declared_idents: m.local_declared_idents.clone(),
-            reexport_targets,
-            direct_import_deps,
-            reexport_surface: 0,
-            reexport_impl_cost: if m.is_reexport_barrel { 0 } else { m.reexport_stmts },
-        });
+            &go_index_prod,
+            &py_imported_syms_prod,
+            git_signals,
+            spec,
+            map,
+        ));
     }
 
     propagate_reexport_surfaces(
         &mut nodes,
+        &prod_extracted,
+        &prod_ids,
+        rust_crate_name.as_deref(),
+        &ts_project,
+        &go_project,
+        &go_index_prod,
+    );
+
+    let (test_nodes, test_roots) = build_test_stratum(
+        &test_extracted,
         extracted,
         &all_ids,
         rust_crate_name.as_deref(),
         &ts_project,
         &go_project,
-        &go_index,
+        &go_index_all,
+        git_signals,
+        spec,
+        map,
     );
 
-    let boundary_mode = infer_boundary_mode(canonical_root, extracted, spec);
-    let roots = infer_roots(extracted, &nodes, map, boundary_mode, &ts_project);
+    let boundary_mode = infer_boundary_mode(canonical_root, &prod_extracted, spec);
+    let roots = infer_roots(&prod_extracted, &nodes, map, boundary_mode, &ts_project);
 
     ComplexityIr {
         schema_version: IR_SCHEMA_VERSION.to_string(),
@@ -474,8 +421,180 @@ fn build_ir(
         confidence: Confidence::ModuleGraph,
         roots,
         ops_cost,
+        ignored_files,
         nodes,
+        test_roots,
+        test_nodes,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_single_node(
+    id: &str,
+    m: &ExtractedModule,
+    scope_extracted: &BTreeMap<String, ExtractedModule>,
+    resolve_ids: &BTreeSet<String>,
+    rust_crate_name: Option<&str>,
+    ts_project: &TsProject,
+    go_project: &GoProject,
+    go_index: &GoPackageIndex,
+    py_imported_syms: &BTreeSet<String>,
+    git_signals: &GitSignals,
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+) -> IrNode {
+    let mut deps_set: BTreeSet<String> = resolve_imports(
+        id,
+        m.language,
+        &m.raw_imports,
+        resolve_ids,
+        rust_crate_name,
+        ts_project,
+        go_project,
+        go_index,
+    )
+    .into_iter()
+    .collect();
+    let runtime_deps: BTreeSet<String> = resolve_imports(
+        id,
+        m.language,
+        &m.raw_runtime_imports,
+        resolve_ids,
+        rust_crate_name,
+        ts_project,
+        go_project,
+        go_index,
+    )
+    .into_iter()
+    .collect();
+    if m.language == Language::Go {
+        deps_set.extend(go_index.sibling_deps(id, m));
+    }
+    let deps: Vec<String> = deps_set.into_iter().collect();
+    let type_only_deps: Vec<String> = deps
+        .iter()
+        .filter(|d| !runtime_deps.contains(d.as_str()))
+        .cloned()
+        .collect();
+    let star_reexports = resolve_imports(
+        id,
+        m.language,
+        &m.raw_star_reexports,
+        resolve_ids,
+        rust_crate_name,
+        ts_project,
+        go_project,
+        go_index,
+    );
+    let direct_import_deps = resolve_imports(
+        id,
+        m.language,
+        &m.raw_direct_imports,
+        resolve_ids,
+        rust_crate_name,
+        ts_project,
+        go_project,
+        go_index,
+    );
+    let reexport_raws: Vec<String> =
+        m.reexport_counts.iter().map(|(raw, _)| raw.clone()).collect();
+    let reexport_targets = if m.is_reexport_barrel || reexport_raws.is_empty() {
+        Vec::new()
+    } else {
+        resolve_imports(
+            id,
+            m.language,
+            &reexport_raws,
+            resolve_ids,
+            rust_crate_name,
+            ts_project,
+            go_project,
+            go_index,
+        )
+    };
+    let mut volatility = git_signals.volatility_for(id);
+    let leaky = m.is_reexport_barrel || git_signals.is_leaky(id, &deps);
+    let mut protected: BTreeSet<ProtectedAspect> = m.protected_aspects.iter().copied().collect();
+    apply_spec_mappings(id, spec, map, &mut protected, &mut volatility);
+
+    let mut top_level_refs = m.top_level_refs.clone();
+    if m.language == Language::Python {
+        top_level_refs.extend(
+            m.symbols
+                .iter()
+                .filter(|s| py_imported_syms.contains(&s.name))
+                .map(|s| s.name.clone()),
+        );
+    } else if m.language == Language::Rust {
+        top_level_refs.extend(collect_rust_descendant_refs(id, m, scope_extracted));
+    } else if m.language == Language::Go {
+        top_level_refs.extend(go_index.sibling_referenced_symbols(id, m));
+    }
+
+    IrNode {
+        id: id.to_string(),
+        path: id.to_string(),
+        language: m.language,
+        role: m.role,
+        impl_cost: m.impl_cost,
+        surface: m.surface,
+        volatility,
+        leaky,
+        deps,
+        type_only_deps,
+        star_reexports,
+        protected_aspects: protected.into_iter().collect(),
+        flag_refs: m.flag_refs.clone(),
+        symbols: m.symbols.clone(),
+        type_decls: m.type_decls.clone(),
+        top_level_refs,
+        top_level_external_refs: m.top_level_external_refs.clone(),
+        is_reexport_barrel: m.is_reexport_barrel,
+        declared_idents: m.declared_idents.clone(),
+        local_declared_idents: m.local_declared_idents.clone(),
+        reexport_targets,
+        direct_import_deps,
+        reexport_surface: 0,
+        reexport_impl_cost: if m.is_reexport_barrel { 0 } else { m.reexport_stmts },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_test_stratum(
+    test_extracted: &BTreeMap<String, ExtractedModule>,
+    all_extracted: &BTreeMap<String, ExtractedModule>,
+    all_ids: &BTreeSet<String>,
+    rust_crate_name: Option<&str>,
+    ts_project: &TsProject,
+    go_project: &GoProject,
+    go_index_all: &GoPackageIndex,
+    git_signals: &GitSignals,
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+) -> (Vec<IrNode>, Vec<String>) {
+    let empty_py = BTreeSet::new();
+    let mut test_nodes = Vec::with_capacity(test_extracted.len());
+    let mut test_roots = Vec::new();
+    for (id, m) in test_extracted {
+        if is_test_root_file(id, m) {
+            test_roots.push(id.clone());
+        }
+        test_nodes.push(build_single_node(
+            id,
+            m,
+            all_extracted,
+            all_ids,
+            rust_crate_name,
+            ts_project,
+            go_project,
+            go_index_all,
+            &empty_py,
+            git_signals,
+            spec,
+            map,
+        ));
+    }
+    (test_nodes, test_roots)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -776,16 +895,13 @@ fn infer_roots(
     zero_in_degree_roots(nodes)
 }
 
-fn is_test_file(rel: &str) -> bool {
+fn is_non_code_excluded(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     let file = Path::new(&lower)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
     let excluded_prefix = [
-        "test/",
-        "tests/",
-        "test-d/",
         "testdata/",
         "examples/",
         "example/",
@@ -799,13 +915,47 @@ fn is_test_file(rel: &str) -> bool {
     excluded_prefix
         .iter()
         .any(|p| lower.starts_with(p) || lower.contains(&format!("/{p}")))
+        || file.ends_with(".d.ts")
+}
+
+fn is_test_code_file(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let file = Path::new(&lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let test_dirs = ["test/", "tests/", "test-d/"];
+    test_dirs
+        .iter()
+        .any(|p| lower.starts_with(p) || lower.contains(&format!("/{p}")))
         || lower.contains("/__tests__/")
         || file.ends_with(".test.ts")
         || file.ends_with(".test.tsx")
         || file.ends_with(".spec.ts")
         || file.ends_with(".spec.tsx")
-        || file.ends_with(".d.ts")
-        || file.starts_with("test_")
+        || (file.starts_with("test_") && file.ends_with(".py"))
         || file.ends_with("_test.py")
+        || file == "conftest.py"
         || file.ends_with("_test.go")
+}
+
+fn is_test_root_file(rel: &str, m: &ExtractedModule) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let file = Path::new(&lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    match m.language {
+        Language::Rust => m.symbols.iter().any(|s| s.is_test),
+        Language::Go => file.ends_with("_test.go"),
+        Language::Typescript => {
+            file.ends_with(".test.ts")
+                || file.ends_with(".test.tsx")
+                || file.ends_with(".spec.ts")
+                || file.ends_with(".spec.tsx")
+        }
+        Language::Python => {
+            file.starts_with("test_") || file.ends_with("_test.py") || file == "conftest.py"
+        }
+    }
 }

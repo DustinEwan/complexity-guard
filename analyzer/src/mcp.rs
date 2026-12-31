@@ -1,9 +1,14 @@
 use crate::cache;
-use crate::config::{AcceptedWaiver, load_map, load_policy, load_spec, resolve_spec, save_policy};
-use crate::engine;
+use crate::config::{
+    AcceptedWaiver, DeferredPriority, load_map, load_policy, load_spec, parse_iso_date,
+    resolve_spec, save_policy,
+};
+use crate::engine::explain::explain_cohesion;
+use crate::engine::{self, AnalyzeOptions};
 use crate::extract::git::resolve_diff_pair;
 use crate::extract::{extract_repo, extract_repo_at_ref};
 use crate::lean_verify;
+use crate::policy_ops::{self, DeferRequest};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -148,7 +153,9 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Repository path (defaults to '.')" },
-                    "no_cache": { "type": "boolean", "description": "Bypass .complexity/cache.cx incremental cache" }
+                    "no_cache": { "type": "boolean", "description": "Bypass .complexity/cache.cx incremental cache" },
+                    "focus": { "type": "string", "description": "Optional deferred bundle ID to temporarily surface as actionable" },
+                    "as_of": { "type": "string", "description": "Optional ISO date (YYYY-MM-DD) for evaluating expirations" }
                 }
             }
         },
@@ -189,20 +196,21 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "diff_paths",
-            "description": "Compare two repository snapshots or Git refs (e.g., base_path='master' vs. working tree or 'master..HEAD') and report Arch Cost delta, Pareto verdict (improvement, regression, or complexity-shifting tradeoff), and new/resolved findings.",
+            "description": "Compare two repository snapshots or Git refs (e.g., base_path='master' vs. working tree or 'master..HEAD') and report Structural Cost, Arch Cost, Co-Location delta, Pareto verdict, and new/resolved findings.",
             "inputSchema": {
                 "type": "object",
                 "required": ["base_path"],
                 "properties": {
                     "base_path": { "type": "string", "description": "Base directory path, Git ref (e.g. 'master', 'HEAD~1'), or Git range ('master..HEAD')" },
                     "head_path": { "type": "string", "description": "Optional head directory path or Git ref (defaults to working tree at 'path')" },
-                    "path": { "type": "string", "description": "Repository root used to resolve Git refs (defaults to '.')" }
+                    "path": { "type": "string", "description": "Repository root used to resolve Git refs (defaults to '.')" },
+                    "as_of": { "type": "string", "description": "Optional ISO date (YYYY-MM-DD) for evaluating policy expirations" }
                 }
             }
         },
         {
             "name": "policy_waive",
-            "description": "Record an explicit waiver in .complexity/policy.yaml for an acknowledged complexity finding with a reason and optional ADR link.",
+            "description": "Record an explicit permanent waiver in .complexity/policy.yaml for an acknowledged architectural tradeoff with a reason and optional ADR link.",
             "inputSchema": {
                 "type": "object",
                 "required": ["finding_id", "reason"],
@@ -211,6 +219,36 @@ fn tool_definitions() -> Value {
                     "finding_id": { "type": "string" },
                     "reason": { "type": "string" },
                     "adr": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "policy_defer",
+            "description": "Freeze matching actionable findings into a named, prioritized, optionally expiring deferred cleanup bundle in .complexity/policy.yaml.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["bundle_id", "reason"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "bundle_id": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "priority": { "type": "string", "description": "p0, p1, p2 (default), or p3" },
+                    "expires": { "type": "string", "description": "Optional hard-fail expiration date (YYYY-MM-DD)" },
+                    "owner": { "type": "string" },
+                    "matches": { "type": "array", "items": { "type": "string" }, "description": "File/directory/symbol globs or prefixes" },
+                    "kinds": { "type": "array", "items": { "type": "string" }, "description": "Finding kinds or ID prefixes" },
+                    "req": { "type": "string", "description": "Requirement ID or prefix" },
+                    "all": { "type": "boolean", "description": "Defer all currently actionable findings" }
+                }
+            }
+        },
+        {
+            "name": "policy_prune",
+            "description": "Remove already-resolved finding IDs from deferred bundles (and drop empty bundles) in .complexity/policy.yaml so fixed complexity stays fixed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
                 }
             }
         },
@@ -282,7 +320,24 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let map = load_map(repo_root)?;
             let policy = load_policy(repo_root)?;
             let use_cache = !args.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
-            let cached = cache::run_cached_analysis(repo_root, &spec, &map, &policy, use_cache)?;
+            let focus = args.get("focus").and_then(Value::as_str);
+            let as_of = args.get("as_of").and_then(Value::as_str);
+            if let Some(d) = as_of {
+                if parse_iso_date(d).is_none() {
+                    anyhow::bail!("invalid as_of date '{d}' (expected ISO YYYY-MM-DD)");
+                }
+            }
+            let cached = cache::run_cached_analysis_with_options(
+                repo_root,
+                &spec,
+                &map,
+                &policy,
+                use_cache,
+                AnalyzeOptions {
+                    as_of,
+                    focus_bundle: focus,
+                },
+            )?;
             Ok(serde_json::to_value(cached.report)?)
         }
         "explain_boundary" => {
@@ -308,7 +363,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let policy = load_policy(repo_root)?;
             let use_cache = !args.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
             let cached = cache::run_cached_analysis(repo_root, &spec, &map, &policy, use_cache)?;
-            let exp = engine::explain_cohesion(&cached.ir, &spec, &map, target)
+            let exp = explain_cohesion(&cached.ir, &spec, &map, target)
                 .ok_or_else(|| anyhow::anyhow!("target not found as module, directory, or requirement: {target}"))?;
             Ok(serde_json::to_value(exp)?)
         }
@@ -326,6 +381,12 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow::anyhow!("missing base_path"))?;
             let head = args.get("head_path").and_then(Value::as_str);
+            let as_of = args.get("as_of").and_then(Value::as_str);
+            if let Some(d) = as_of {
+                if parse_iso_date(d).is_none() {
+                    anyhow::bail!("invalid as_of date '{d}' (expected ISO YYYY-MM-DD)");
+                }
+            }
             let (base_snap, head_snap) = resolve_diff_pair(base, head, repo_root)?;
             let base_spec = resolve_spec(&base_snap.path, &load_spec(&base_snap.path)?)?;
             let head_spec = resolve_spec(&head_snap.path, &load_spec(&head_snap.path)?)?;
@@ -346,11 +407,23 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 &head_spec,
                 &head_map,
             )?;
-            let diff = engine::diff_irs(
-                &base_ir, &head_ir, &base_spec, &head_spec, &base_map, &head_map, &policy,
+            let diff = engine::diff_irs_with_options(
+                &base_ir,
+                &head_ir,
+                &base_spec,
+                &head_spec,
+                &base_map,
+                &head_map,
+                &policy,
+                AnalyzeOptions {
+                    as_of,
+                    focus_bundle: None,
+                },
             );
             Ok(serde_json::to_value(diff)?)
         }
+        "policy_defer" => mcp_policy_defer(repo_root, args),
+        "policy_prune" => Ok(serde_json::to_value(policy_ops::prune_policy(repo_root)?)?),
         "policy_waive" => {
             let finding_id = args
                 .get("finding_id")
@@ -491,4 +564,54 @@ fn mcp_trace_target(repo_root: &Path, args: &Value) -> Result<Value> {
         r.via_paths.truncate(top);
     }
     Ok(serde_json::to_value(report)?)
+}
+
+fn mcp_policy_defer(repo_root: &Path, args: &Value) -> Result<Value> {
+    let bundle_id = args
+        .get("bundle_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("missing bundle_id"))?
+        .to_string();
+    let reason = args
+        .get("reason")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("missing reason"))?
+        .to_string();
+    let priority_str = args
+        .get("priority")
+        .and_then(Value::as_str)
+        .unwrap_or("p2");
+    let expires = args.get("expires").and_then(Value::as_str).map(String::from);
+    let owner = args.get("owner").and_then(Value::as_str).map(String::from);
+    let matches = json_string_array(args, "matches");
+    let kinds = json_string_array(args, "kinds");
+    let req = args.get("req").and_then(Value::as_str).map(String::from);
+    let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let out = policy_ops::defer_findings(
+        repo_root,
+        DeferRequest {
+            bundle_id,
+            reason,
+            priority: DeferredPriority::parse(priority_str)?,
+            expires,
+            owner,
+            matches,
+            kinds,
+            req,
+            all,
+        },
+    )?;
+    Ok(serde_json::to_value(out)?)
+}
+
+fn json_string_array(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
 }

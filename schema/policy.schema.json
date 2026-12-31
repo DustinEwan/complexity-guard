@@ -34,7 +34,7 @@
     },
     "accepted": {
       "type": "array",
-      "description": "Explicitly waived finding IDs (accepted technical debt; tracked honestly in acceptedSavings).",
+      "description": "Permanent intentional architectural tradeoffs (explicitly waived finding IDs; tracked honestly in acceptedSavings).",
       "items": {
         "type": "object",
         "required": ["id", "reason"],
@@ -44,6 +44,34 @@
           "adr": { "type": "string" },
           "owner": { "type": "string" },
           "expires": { "type": "string" }
+        }
+      }
+    },
+    "deferred": {
+      "type": "array",
+      "description": "Named, prioritized, optionally expiring cleanup bundles of frozen exact finding IDs (ScheduledPolicy in formal/CodeComplexity/Policy.lean).",
+      "items": {
+        "type": "object",
+        "required": ["id", "reason", "findings"],
+        "properties": {
+          "id": { "type": "string" },
+          "reason": { "type": "string" },
+          "priority": {
+            "type": "string",
+            "enum": ["p0", "p1", "p2", "p3"],
+            "default": "p2"
+          },
+          "expires": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+            "description": "Optional inclusive ISO date (YYYY-MM-DD). Hard-fails once today > expires."
+          },
+          "owner": { "type": "string" },
+          "findings": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Frozen exact finding IDs belonging to this cleanup bundle (never glob patterns)."
+          }
         }
       }
     }

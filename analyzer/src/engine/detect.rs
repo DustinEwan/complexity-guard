@@ -285,7 +285,7 @@ pub(crate) fn live_symbols_in_node<'a>(
     let mut q: VecDeque<&'a str> = VecDeque::new();
 
     for s in &node.symbols {
-        if s.exported || mapped_targets.contains(s.id.as_str()) {
+        if !s.is_test && (s.exported || mapped_targets.contains(s.id.as_str())) {
             enqueue_if_live(s.name.as_str(), &sym_map, &mut live, &mut q);
         }
     }
@@ -316,6 +316,9 @@ pub(crate) fn detect_dead_symbols(
         }
         let live = live_symbols_in_node(node, mapped_targets);
         for s in &node.symbols {
+            if s.is_test {
+                continue;
+            }
             if !live.contains(s.name.as_str()) {
                 let fid = format!("dead-symbol:{}", s.id);
                 findings.push(CertifiedFinding {

@@ -1,6 +1,6 @@
-use crate::config::policy::ComplexityPolicy;
+use crate::config::policy::{ComplexityPolicy, today_iso_date};
 use crate::config::{CONFIG_DIR, ComplexityMap, ResolvedSpec};
-use crate::engine;
+use crate::engine::{self, AnalyzeOptions};
 use crate::extract::extract_repo_incremental;
 use crate::extract::git::{GitSignals, git_head_sha};
 use crate::extract::ExtractedModule;
@@ -16,7 +16,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const CACHE_FILE: &str = "cache.cx";
-const CACHE_MAGIC: &[u8; 5] = b"CXGH\x05";
+const CACHE_MAGIC: &[u8; 5] = b"CXGH\x07";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedFile {
@@ -87,16 +87,24 @@ pub fn save_cache(repo_root: &Path, cache: &RepoCache) -> Result<()> {
     Ok(())
 }
 
-/// Compute a deterministic BLAKE3 digest over `cx` version, resolved spec, map, policy, and git HEAD.
+/// Compute a deterministic BLAKE3 digest over `cx` version, resolved spec, map, policy,
+/// evaluation date (`as_of`), optional focus bundle, and git HEAD.
 pub fn config_digest(
     spec: &ResolvedSpec,
     map: &ComplexityMap,
     policy: &ComplexityPolicy,
     git_head: Option<&str>,
+    as_of: &str,
+    focus_bundle: Option<&str>,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(CACHE_MAGIC);
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(as_of.as_bytes());
+    if let Some(fb) = focus_bundle {
+        hasher.update(b"F:");
+        hasher.update(fb.as_bytes());
+    }
     hasher.update(if spec.is_defined { b"1" } else { b"0" });
     if let Ok(b) = serde_json::to_vec(&spec.boundary_mode) {
         hasher.update(&b);
@@ -117,16 +125,31 @@ pub fn config_digest(
 }
 
 /// Run incremental cached extraction + analysis against `.complexity/cache.cx`.
-/// - Layer 3 full hit: returns cached IR + report immediately when no code, git HEAD,
-///   or spec/map/policy inputs changed.
-/// - Layer 1/2 incremental hit: re-parses only modified files and reuses cached Git signals
-///   when HEAD is unchanged.
 pub fn run_cached_analysis(
     repo_root: &Path,
     spec: &ResolvedSpec,
     map: &ComplexityMap,
     policy: &ComplexityPolicy,
     use_cache: bool,
+) -> Result<CachedRunResult> {
+    run_cached_analysis_with_options(
+        repo_root,
+        spec,
+        map,
+        policy,
+        use_cache,
+        AnalyzeOptions::default(),
+    )
+}
+
+/// Run incremental cached extraction + analysis with explicit `AnalyzeOptions` (`as_of`, `focus_bundle`).
+pub fn run_cached_analysis_with_options(
+    repo_root: &Path,
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+    policy: &ComplexityPolicy,
+    use_cache: bool,
+    opts: AnalyzeOptions<'_>,
 ) -> Result<CachedRunResult> {
     let existing = if use_cache {
         load_cache(repo_root)
@@ -137,7 +160,18 @@ pub fn run_cached_analysis(
     let mut cache = existing.unwrap_or_default();
 
     let head_sha = git_head_sha(repo_root);
-    let cfg_hash = config_digest(spec, map, policy, head_sha.as_deref());
+    let effective_date = opts
+        .as_of
+        .map(str::to_string)
+        .unwrap_or_else(today_iso_date);
+    let cfg_hash = config_digest(
+        spec,
+        map,
+        policy,
+        head_sha.as_deref(),
+        &effective_date,
+        opts.focus_bundle,
+    );
 
     let outcome = extract_repo_incremental(repo_root, spec, map, &mut cache, &cfg_hash, head_sha)?;
     if outcome.full_hit {
@@ -152,7 +186,16 @@ pub fn run_cached_analysis(
         }
     }
 
-    let report = engine::analyze(&outcome.ir, spec, map, policy);
+    let report = engine::analyze_with_options(
+        &outcome.ir,
+        spec,
+        map,
+        policy,
+        AnalyzeOptions {
+            as_of: Some(&effective_date),
+            focus_bundle: opts.focus_bundle,
+        },
+    );
     let hit_kind = if had_cache && outcome.parsed_files < outcome.total_files {
         CacheHitKind::Incremental
     } else {

@@ -302,6 +302,177 @@ theorem combined_ratchet_iff {policy : CombinedPolicy Id}
 
 end CombinedPolicy
 
+/-! ### Scheduled Deferment Bundles, Hard-Fail Expiration, Focus Mode, and Ratchet Pruning -/
+
+/-- A named, time-boxed brownfield cleanup bundle containing frozen finding IDs and an
+optional expiration day (`expires : Option ℕ`, e.g. days since epoch). Once `today > d`,
+the bundle expires and its findings automatically flip back to actionable. -/
+structure DeferredBundle (Id : Type*) where
+  findings : Finset Id
+  expires : Option ℕ
+
+namespace DeferredBundle
+
+/-- A bundle is active on day `today` iff it has no expiration date or `today ≤ d`. -/
+def isActive {Id : Type*} (b : DeferredBundle Id) (today : ℕ) : Prop :=
+  match b.expires with
+  | none => True
+  | some d => today ≤ d
+
+instance {Id : Type*} (b : DeferredBundle Id) (today : ℕ) : Decidable (b.isActive today) := by
+  unfold isActive
+  cases b.expires <;> infer_instance
+
+end DeferredBundle
+
+/-- A scheduled governance policy cleanly separating:
+* `permanent`: long-lived architectural waivers (backed by ADRs),
+* `deferred`: named, time-boxed cleanup bundles (`DeferredBundle`),
+* `allowance`: unaccepted actionable debt ceiling. -/
+structure ScheduledPolicy (Id : Type*) where
+  permanent : Finset Id
+  deferred : List (DeferredBundle Id)
+  allowance : NNReal
+
+namespace ScheduledPolicy
+
+variable {S} {Behavior : Type*} {O : Impl → Behavior} {Id : Type*} [DecidableEq Id]
+
+/-- Union of all finding IDs belonging to non-expired deferred bundles on day `today`. -/
+def activeDeferredIds (sp : ScheduledPolicy Id) (today : ℕ) : Finset Id :=
+  sp.deferred.foldr
+    (fun b acc => if b.isActive today then b.findings ∪ acc else acc)
+    ∅
+
+/-- Effective flat `ComplexityPolicy` induced by `sp` on day `today`:
+`permanent ∪ activeDeferredIds sp today`. -/
+def toPolicy (sp : ScheduledPolicy Id) (today : ℕ) : ComplexityPolicy Id where
+  accepted := sp.permanent ∪ sp.activeDeferredIds today
+  allowance := sp.allowance
+
+/-- Savings covered specifically by permanent architectural waivers. -/
+def permanentSavings (sp : ScheduledPolicy Id) :
+    ∀ {i : Impl}, S.ReductionChain O Id i → NNReal
+  | _, .nil _ => 0
+  | _, .cons (i := i) (j := j) id _ _ rest =>
+      (if id ∈ sp.permanent then S.cost i - S.cost j else 0) +
+        sp.permanentSavings rest
+
+/-- Savings covered by active (non-expired) deferred bundles and not already permanently waived. -/
+def deferredSavings (sp : ScheduledPolicy Id) (today : ℕ) :
+    ∀ {i : Impl}, S.ReductionChain O Id i → NNReal
+  | _, .nil _ => 0
+  | _, .cons (i := i) (j := j) id _ _ rest =>
+      (if id ∉ sp.permanent ∧ id ∈ sp.activeDeferredIds today then S.cost i - S.cost j else 0) +
+        sp.deferredSavings today rest
+
+/-- **Three-Way Debt Conservation Theorem:**
+Across permanent waivers, active deferred bundles, and actionable debt, total certified
+savings are conserved identically without double-counting:
+`permanentSavings + deferredSavings + actionableSavings = totalSavings ≤ extrinsic i P`. -/
+theorem three_way_debt_conservation (sp : ScheduledPolicy Id) (today : ℕ) :
+    ∀ {i : Impl} (c : S.ReductionChain O Id i),
+      sp.permanentSavings c + sp.deferredSavings today c +
+        (sp.toPolicy today).actionableSavings c = c.totalSavings
+  | _, .nil _ => by
+    simp [permanentSavings, deferredSavings, ComplexityPolicy.actionableSavings,
+      ReductionChain.totalSavings]
+  | _, .cons (i := i) (j := j) id _ _ rest => by
+    unfold permanentSavings deferredSavings ComplexityPolicy.actionableSavings
+      ReductionChain.totalSavings
+    have ih := sp.three_way_debt_conservation today rest
+    change ((if id ∈ sp.permanent then S.cost i - S.cost j else 0) + sp.permanentSavings rest) +
+      ((if id ∉ sp.permanent ∧ id ∈ sp.activeDeferredIds today then S.cost i - S.cost j else 0) +
+        sp.deferredSavings today rest) +
+      ((if id ∈ sp.permanent ∪ sp.activeDeferredIds today then 0 else S.cost i - S.cost j) +
+        (sp.toPolicy today).actionableSavings rest) =
+      (S.cost i - S.cost j) + rest.totalSavings
+    by_cases hp : id ∈ sp.permanent
+    · have hun : id ∈ sp.permanent ∪ sp.activeDeferredIds today := Finset.mem_union_left _ hp
+      simp only [hp, hun, not_true_eq_false, false_and, ↓reduceIte, zero_add]
+      rw [← ih]; ring
+    · by_cases hd : id ∈ sp.activeDeferredIds today
+      · have hun : id ∈ sp.permanent ∪ sp.activeDeferredIds today := Finset.mem_union_right _ hd
+        simp only [hp, hd, hun, not_false_eq_true, and_self, ↓reduceIte, zero_add]
+        rw [← ih]; ring
+      · have hnun : id ∉ sp.permanent ∪ sp.activeDeferredIds today := by
+          simp [hp, hd]
+        simp only [hp, hd, hnun, not_false_eq_true, and_false, ↓reduceIte, zero_add]
+        rw [← ih]; ring
+
+/-- **Expiration Monotonicity:** Advancing time (`today₁ ≤ today₂`) can only expire bundles,
+never activate new ones (`activeDeferredIds today₂ ⊆ activeDeferredIds today₁`). -/
+theorem activeDeferredIds_anti_time (sp : ScheduledPolicy Id) {today₁ today₂ : ℕ}
+    (hle : today₁ ≤ today₂) :
+    sp.activeDeferredIds today₂ ⊆ sp.activeDeferredIds today₁ := by
+  unfold activeDeferredIds
+  induction sp.deferred with
+  | nil => exact Finset.Subset.refl _
+  | cons b bs ih =>
+    simp only [List.foldr_cons]
+    by_cases h2 : b.isActive today₂
+    · have h1 : b.isActive today₁ := by
+        unfold DeferredBundle.isActive at h2 ⊢
+        cases hd : b.expires with
+        | none => trivial
+        | some d =>
+          rw [hd] at h2
+          exact le_trans hle h2
+      simp only [h1, h2, ↓reduceIte]
+      exact Finset.union_subset_union_right ih
+    · simp only [h2, ↓reduceIte]
+      by_cases h1 : b.isActive today₁
+      · simp only [h1, ↓reduceIte]
+        exact Finset.Subset.trans ih Finset.subset_union_right
+      · simp only [h1, ↓reduceIte]
+        exact ih
+
+/-- **Hard-Fail on Expiration Theorem:**
+Whenever `today` passes a bundle's expiration so that an active finding `id ∈ c.findingIds`
+is no longer covered by `permanent` or any remaining active bundle, the zero-allowance gate
+strictly fails (`¬ (sp.toPolicy today).passes c`). -/
+theorem expired_finding_fails_zero_allowance {sp : ScheduledPolicy Id} {today : ℕ}
+    (hzero : sp.allowance = 0) {i : Impl} {c : S.ReductionChain O Id i}
+    {id : Id} (hin : id ∈ c.findingIds)
+    (hnot_perm : id ∉ sp.permanent) (hnot_def : id ∉ sp.activeDeferredIds today) :
+    ¬ (sp.toPolicy today).passes c := by
+  rw [(sp.toPolicy today).ratchet_zero_allowance_iff hzero c]
+  intro hsub
+  have hmem := hsub hin
+  simp only [toPolicy, Finset.mem_union] at hmem
+  rcases hmem with hp | hd
+  · exact hnot_perm hp
+  · exact hnot_def hd
+
+/-- **Focus-Mode Monotonicity:** Temporarily focusing on a subset of deferred bundles
+(removing them from `deferred` so they become actionable) never reduces `actionableSavings`
+and preserves `totalSavings`. -/
+theorem focus_increases_actionable (sp_full sp_focus : ScheduledPolicy Id) (today : ℕ)
+    (hperm : sp_focus.permanent = sp_full.permanent)
+    (hsub : sp_focus.activeDeferredIds today ⊆ sp_full.activeDeferredIds today)
+    {i : Impl} (c : S.ReductionChain O Id i) :
+    (sp_full.toPolicy today).actionableSavings c ≤
+      (sp_focus.toPolicy today).actionableSavings c := by
+  apply ComplexityPolicy.actionableSavings_anti_accepted
+  simp only [toPolicy, hperm]
+  exact Finset.union_subset_union_right hsub
+
+/-- **Ratchet Prune Soundness Theorem:**
+Pruning resolved finding IDs (retaining only `policy.accepted ∩ c.findingIds`) strictly
+preserves gate passage (`passes`) while shrinking the accepted set so resolved complexity
+cannot silently creep back in later! -/
+theorem prune_preserves_passes_zero_allowance {policy : ComplexityPolicy Id}
+    (hzero : policy.allowance = 0) {i : Impl} {c : S.ReductionChain O Id i}
+    (hpass : policy.passes c) :
+    ({ accepted := policy.accepted ∩ c.findingIds, allowance := 0 } : ComplexityPolicy Id).passes c ∧
+    policy.accepted ∩ c.findingIds ⊆ policy.accepted := by
+  rw [policy.ratchet_zero_allowance_iff hzero c] at hpass
+  refine ⟨?_, Finset.inter_subset_left⟩
+  rw [ComplexityPolicy.ratchet_zero_allowance_iff (policy := { accepted := policy.accepted ∩ c.findingIds, allowance := 0 }) rfl c]
+  exact Finset.subset_inter hpass (Finset.Subset.refl _)
+
+end ScheduledPolicy
+
 end ComplexitySystem
 
 end CodeComplexity

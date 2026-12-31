@@ -12,8 +12,8 @@ pub use query::{
     RequirementQueryReport, RequirementSymbolSummary, SymbolQueryMatch, TraceReport,
 };
 pub use report::{
-    AnalysisReport, AxisWeights, CertifiedFinding, DiffReport, FindingKind, MultiAxisCost,
-    ParetoDiffVerdict, SpecContext,
+    AnalysisReport, AxisWeights, CertifiedFinding, DeferredBundleSummary, DiffReport, FindingKind,
+    MultiAxisCost, ParetoDiffVerdict, SpecContext,
 };
 pub use types::{BoundaryMode, Confidence, Language, NodeRole, ProtectedAspect, SymbolKind};
 
@@ -34,6 +34,9 @@ pub struct IrSymbol {
     #[serde(default)]
     pub kind: SymbolKind,
     pub exported: bool,
+    /// True when this symbol is a test entry function (e.g. `#[test]` / `Test*` / `test_*`).
+    #[serde(default)]
+    pub is_test: bool,
     /// McCabe cyclomatic complexity (`1 + decision points`).
     pub cyclomatic: u64,
     /// Nesting-weighted cognitive complexity (`+(1 + nesting)` per nested control structure;
@@ -124,5 +127,14 @@ pub struct ComplexityIr {
     pub confidence: Confidence,
     pub roots: Vec<String>,
     pub ops_cost: u64,
+    /// Number of source files excluded via `.complexityignore` (non-authored / generated files).
+    #[serde(default)]
+    pub ignored_files: usize,
     pub nodes: Vec<IrNode>,
+    /// Stratified verification/test entry-point file IDs (`StratifiedSystem.tests.roots` in `Verification.lean`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_roots: Vec<String>,
+    /// Stratified verification/test modules (`StratifiedSystem.tests.nodes`); isolated from production `nodes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_nodes: Vec<IrNode>,
 }

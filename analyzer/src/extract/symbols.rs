@@ -7,6 +7,7 @@ pub(crate) struct RawSymbol {
     pub name: String,
     pub kind: SymbolKind,
     pub exported: bool,
+    pub is_test: bool,
     pub cyclomatic: u64,
     pub cognitive: u64,
     pub identifiers: BTreeSet<String>,
@@ -101,6 +102,18 @@ pub(crate) fn push_named_symbol(
     exported: bool,
     out: &mut Vec<RawSymbol>,
 ) {
+    push_named_symbol_with_test(node, src, kind, prefix, exported, false, out);
+}
+
+pub(crate) fn push_named_symbol_with_test(
+    node: Node<'_>,
+    src: &[u8],
+    kind: SymbolKind,
+    prefix: Option<&str>,
+    exported: bool,
+    is_test: bool,
+    out: &mut Vec<RawSymbol>,
+) {
     let Some(name_node) = node.child_by_field_name("name") else {
         return;
     };
@@ -117,6 +130,7 @@ pub(crate) fn push_named_symbol(
         name,
         kind,
         exported,
+        is_test,
         cyclomatic: 1 + count_decisions(node),
         cognitive: count_cognitive(node, 0),
         identifiers: idents,
@@ -179,6 +193,7 @@ pub(crate) fn finalize_symbols(
             .entry(s.name.clone())
             .and_modify(|existing| {
                 existing.exported |= s.exported;
+                existing.is_test |= s.is_test;
                 existing.cyclomatic = existing.cyclomatic.max(s.cyclomatic);
                 existing.cognitive = existing.cognitive.max(s.cognitive);
                 existing.identifiers.extend(s.identifiers.iter().cloned());
@@ -235,6 +250,7 @@ pub(crate) fn finalize_symbols(
                 name: s.name,
                 kind: s.kind,
                 exported: s.exported,
+                is_test: s.is_test,
                 cyclomatic: s.cyclomatic,
                 cognitive: s.cognitive,
                 local_refs: local_refs.into_iter().collect(),

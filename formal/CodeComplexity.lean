@@ -13,3 +13,4 @@ public import CodeComplexity.Models.StateMachine
 public import CodeComplexity.Models.Architecture
 public import CodeComplexity.Models.Cohesion
 public import CodeComplexity.Models.Unified
+public import CodeComplexity.Models.Verification

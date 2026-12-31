@@ -1,4 +1,6 @@
-use crate::engine::graph::propagated_volatility;
+pub mod relocate;
+
+use crate::engine::graph::{module_exposure, propagated_volatility};
 use crate::engine::trace::short_ident;
 use crate::ir::{
     CertifiedFinding, ComplexityIr, Confidence, FindingKind, IrNode, Language, NodeRole,
@@ -186,12 +188,6 @@ fn is_justified_sibling_fanout(
 
 fn modules_related(a: &IrNode, b: &IrNode) -> bool {
     a.deps.iter().any(|d| d == &b.id) || b.deps.iter().any(|d| d == &a.id)
-}
-
-fn module_exposure(node: &IrNode, eff_vol: &HashMap<String, u64>) -> u64 {
-    let cog: u64 = node.symbols.iter().map(|s| s.cognitive).sum();
-    let vol = eff_vol.get(&node.id).copied().unwrap_or(0);
-    cog.saturating_add(node.surface).saturating_add(vol)
 }
 
 fn is_sole_caller(rev_all: &HashMap<&str, Vec<&str>>, child_id: &str, caller_id: &str) -> bool {

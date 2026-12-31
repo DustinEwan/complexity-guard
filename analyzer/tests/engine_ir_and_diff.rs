@@ -1,0 +1,300 @@
+#![allow(unused_imports)]
+use code_complexity_analyzer::config::{
+    AcceptedWaiver, ComplexityMap, ComplexityPolicy, ComplexitySpec, DelegatedRequirement,
+    Requirement, ResolvedSpec, TraceMapping, resolve_spec, save_policy, save_spec,
+};
+use code_complexity_analyzer::engine;
+use code_complexity_analyzer::extract::extract_repo;
+use code_complexity_analyzer::ir::{
+    BoundaryMode, BoundaryVerdict, ComplexityIr, Confidence, FindingKind, IrNode, Language,
+    NodeRole, ParetoDiffVerdict,
+};
+use code_complexity_analyzer::mcp;
+use serde_json::json;
+use std::fs;
+use tempfile::TempDir;
+
+#[test]
+fn diff_detects_complexity_shifting_from_code_to_ops() {
+    let base = TempDir::new().unwrap();
+    let head = TempDir::new().unwrap();
+
+    fs::write(
+        base.path().join("main.py"),
+        r#"
+def main(x):
+    if x == 1:
+        return 1
+    if x == 2:
+        return 2
+    if x == 3:
+        return 3
+    return 0
+"#,
+    )
+    .unwrap();
+
+    fs::write(head.path().join("main.py"), "def main(x):\n    return x\n").unwrap();
+    fs::write(head.path().join("Dockerfile"), "FROM python:3.12\n").unwrap();
+    fs::write(
+        head.path().join("infra.tf"),
+        "resource \"aws_s3_bucket\" \"b\" {}\n",
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let base_ir = extract_repo(base.path(), &spec, &map).unwrap();
+    let head_ir = extract_repo(head.path(), &spec, &map).unwrap();
+
+    let diff = engine::diff_irs(&base_ir, &head_ir, &spec, &spec, &map, &map, &policy);
+    assert_eq!(
+        diff.pareto_verdict,
+        ParetoDiffVerdict::ComplexityShiftingTradeoff
+    );
+    assert!(diff.head_axes.code < diff.base_axes.code);
+    assert!(diff.head_axes.ops > diff.base_axes.ops);
+}
+
+#[test]
+fn cyclic_leaky_schemas_do_not_blow_up_volatility_and_flag_scc() {
+    let ir = ComplexityIr {
+        schema_version: "1.0.0".to_string(),
+        root: "/tmp/cycle".to_string(),
+        boundary_mode: BoundaryMode::ClosedWorld,
+        confidence: Confidence::ModuleGraph,
+        roots: vec!["a.ts".to_string()],
+        ops_cost: 0,
+        ignored_files: 0,
+        nodes: vec![
+            IrNode {
+                id: "a.ts".to_string(),
+                path: "a.ts".to_string(),
+                language: Language::Typescript,
+                role: NodeRole::Schema,
+                impl_cost: 2,
+                surface: 3,
+                volatility: 10,
+                leaky: true,
+                deps: vec!["b.ts".to_string()],
+                type_only_deps: vec![],
+                star_reexports: vec![],
+                protected_aspects: vec![],
+                flag_refs: vec![],
+                symbols: vec![],
+                type_decls: vec![],
+                top_level_refs: vec![],
+                top_level_external_refs: vec![],
+                is_reexport_barrel: false,
+                declared_idents: vec![],
+                local_declared_idents: vec![],
+                reexport_targets: vec![],
+                direct_import_deps: vec![],
+                reexport_surface: 0,
+                reexport_impl_cost: 0,
+            },
+            IrNode {
+                id: "b.ts".to_string(),
+                path: "b.ts".to_string(),
+                language: Language::Typescript,
+                role: NodeRole::Schema,
+                impl_cost: 2,
+                surface: 3,
+                volatility: 7,
+                leaky: true,
+                deps: vec!["a.ts".to_string()],
+                type_only_deps: vec![],
+                star_reexports: vec![],
+                protected_aspects: vec![],
+                flag_refs: vec![],
+                symbols: vec![],
+                type_decls: vec![],
+                top_level_refs: vec![],
+                top_level_external_refs: vec![],
+                is_reexport_barrel: false,
+                declared_idents: vec![],
+                local_declared_idents: vec![],
+                reexport_targets: vec![],
+                direct_import_deps: vec![],
+                reexport_surface: 0,
+                reexport_impl_cost: 0,
+            },
+        ],
+        test_roots: vec![],
+        test_nodes: vec![],
+    };
+
+    let vol = engine::propagated_volatility(&ir);
+    assert_eq!(vol.get("a.ts"), Some(&17));
+    assert_eq!(vol.get("b.ts"), Some(&17));
+
+    let report = engine::analyze(
+        &ir,
+        &ResolvedSpec::default(),
+        &ComplexityMap::default(),
+        &ComplexityPolicy::default(),
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::CyclicCoupling),
+        "expected co-changing SCC to be flagged as CyclicCoupling: {report:#?}"
+    );
+}
+
+#[test]
+fn type_only_import_cycle_is_not_flagged_as_runtime_cyclic_coupling() {
+    let ir = ComplexityIr {
+        schema_version: "1.0.0".to_string(),
+        root: "/tmp/type-cycle".to_string(),
+        boundary_mode: BoundaryMode::ClosedWorld,
+        confidence: Confidence::ModuleGraph,
+        roots: vec!["date.ts".to_string()],
+        ops_cost: 0,
+        ignored_files: 0,
+        nodes: vec![
+            IrNode {
+                id: "date.ts".to_string(),
+                path: "date.ts".to_string(),
+                language: Language::Typescript,
+                role: NodeRole::Concrete,
+                impl_cost: 3,
+                surface: 3,
+                volatility: 5,
+                leaky: true,
+                deps: vec!["types.ts".to_string()],
+                type_only_deps: vec!["types.ts".to_string()],
+                star_reexports: vec![],
+                protected_aspects: vec![],
+                flag_refs: vec![],
+                symbols: vec![],
+                type_decls: vec![],
+                top_level_refs: vec![],
+                top_level_external_refs: vec![],
+                is_reexport_barrel: false,
+                declared_idents: vec![],
+                local_declared_idents: vec![],
+                reexport_targets: vec![],
+                direct_import_deps: vec![],
+                reexport_surface: 0,
+                reexport_impl_cost: 0,
+            },
+            IrNode {
+                id: "types.ts".to_string(),
+                path: "types.ts".to_string(),
+                language: Language::Typescript,
+                role: NodeRole::Schema,
+                impl_cost: 2,
+                surface: 3,
+                volatility: 5,
+                leaky: true,
+                deps: vec!["date.ts".to_string()],
+                type_only_deps: vec!["date.ts".to_string()],
+                star_reexports: vec![],
+                protected_aspects: vec![],
+                flag_refs: vec![],
+                symbols: vec![],
+                type_decls: vec![],
+                top_level_refs: vec![],
+                top_level_external_refs: vec![],
+                is_reexport_barrel: false,
+                declared_idents: vec![],
+                local_declared_idents: vec![],
+                reexport_targets: vec![],
+                direct_import_deps: vec![],
+                reexport_surface: 0,
+                reexport_impl_cost: 0,
+            },
+        ],
+        test_roots: vec![],
+        test_nodes: vec![],
+    };
+
+    let report = engine::analyze(
+        &ir,
+        &ResolvedSpec::default(),
+        &ComplexityMap::default(),
+        &ComplexityPolicy::default(),
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::CyclicCoupling),
+        "compile-time import type cycle must NOT be flagged as runtime CyclicCoupling: {report:#?}"
+    );
+}
+
+#[test]
+fn git_ref_diff_compares_branch_commit_against_working_tree() {
+    use code_complexity_analyzer::extract::extract_repo_at_ref;
+    use code_complexity_analyzer::extract::git::resolve_diff_pair;
+    use std::process::Command;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("src/index.ts"),
+        "import { helper } from \"./helper\";\nexport function main() { return helper(1); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/helper.ts"),
+        "export function helper(x: number): number { if (x > 0) { return x + 1; } return 0; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/dead.ts"),
+        "export function neverCalled(x: number): number { if (x > 0) { return x * 2; } return 1; }\n",
+    )
+    .unwrap();
+
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .status()
+            .expect("git must be installed");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+
+    // Working tree deletes dead.ts (strict Pareto improvement over `main`!).
+    fs::remove_file(root.join("src/dead.ts")).unwrap();
+
+    let (base_snap, head_snap) = resolve_diff_pair("main", None, root).unwrap();
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let base_ir = extract_repo_at_ref(
+        &base_snap.path,
+        &base_snap.git_repo_root,
+        base_snap.git_ref.as_deref(),
+        &spec,
+        &map,
+    )
+    .unwrap();
+    let head_ir = extract_repo_at_ref(
+        &head_snap.path,
+        &head_snap.git_repo_root,
+        head_snap.git_ref.as_deref(),
+        &spec,
+        &map,
+    )
+    .unwrap();
+    let diff = engine::diff_irs(&base_ir, &head_ir, &spec, &spec, &map, &map, &policy);
+    assert_eq!(diff.pareto_verdict, ParetoDiffVerdict::ParetoImprovement);
+    assert!(diff.arch_cost_delta < 0);
+    assert!(diff.resolved_finding_ids.contains(&"dead:src/dead.ts".to_string()));
+    assert!(diff.head_passes_policy);
+}
+

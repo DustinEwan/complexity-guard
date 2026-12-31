@@ -359,6 +359,7 @@ fn push_go_symbol(
         name,
         kind,
         exported,
+        is_test: false,
         cyclomatic: 1 + count_decisions(node),
         cognitive: count_cognitive(node, 0),
         identifiers: idents,

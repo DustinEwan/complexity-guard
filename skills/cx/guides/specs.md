@@ -45,7 +45,22 @@ delegated:                  # mutually exclusive with mappings: handled outside 
 - Do not map leaf helpers directly just to silence `UnmappedTarget` — trace why the helper isn't reachable from a real mapped entry point.
 - Do not add dead scripts to `entry_points` without confirming with the user that the script is actually used.
 
-## 3. `.complexity/policy.yaml` (Governance)
+## 3. `.complexity/policy.yaml` & `.complexityignore` (Three Distinct Governance Tools)
+
+Keep each governance mechanism focused on its single responsibility — **never** use one to work around another, and **always ask the user** before adding exclusions, waivers, or deferment bundles:
+
+1. **`.complexityignore` — Out-of-scope, non-authored files ONLY:**
+   - Use strictly for machine-generated code, vendored third-party files, or build artifacts (`src/generated/**`, `migrations/**`, `vendor/**`).
+   - `cx analyze` reports `Ignored: N file(s) excluded via .complexityignore`.
+   - **Never** add authored application code to `.complexityignore` to silence complexity findings (skipping authored files breaks dependency reachability and hides real debt).
+2. **`accepted:` (`cx policy waive`) — Permanent architectural tradeoffs:**
+   - Use for intentional, long-lived design decisions backed by a `reason` (and ideally an `adr:`) that you do *not* plan to refactor away.
+   - **Never** dump temporary brownfield backlogs into `accepted:`.
+3. **`deferred:` (`cx policy defer` / `cx policy prune` / `cx analyze --focus <bundle>`) — Scheduled cleanup plans:**
+   - Use during brownfield adoption to break a wall of legacy failures into named, prioritized (`p0`–`p3`), dated (`expires: YYYY-MM-DD`) bundles of frozen finding IDs.
+   - Because bundles store exact finding IDs, **new** debt inside deferred folders still fails immediately.
+   - Once `today > expires`, the bundle hard-fails `cx analyze --check`, requiring an explicit reviewed PR to fix or extend the deadline.
+   - Use `cx analyze --focus <bundle>` to work through one bundle at a time, and `cx policy prune` to strip resolved IDs so fixed debt cannot creep back in.
 
 ```yaml
 allowance: 0                # max unwaived actionable certified debt (0 = strict ratchet)
@@ -55,13 +70,21 @@ axis_weights:
   code: 1
   ops: 2
   cognitive: 1
-accepted: []                # explicit waivers with reason + optional ADR
+accepted: []                # permanent architectural waivers (reason + optional ADR)
+deferred:                   # scheduled cleanup bundles (frozen IDs, priority, expiry)
+  - id: billing-contracts
+    reason: "Split wide billing contracts after Q2 migration"
+    priority: p1
+    expires: "2026-06-01"
+    findings:
+      - mixed-module:ports/billing/billing.ts
 ```
 
 ## Bootstrapping Checklist (New Repo Setup)
 
 1. Run `extract_spec_context` (or `cx extract-spec --write`) to inspect entry points, flags, and boundaries.
-2. Author clean domain-level `.complexity/spec.yaml` and explicit `.complexity/map.yaml`.
-3. Create `.complexity/policy.yaml` (`allowance: 0`, `accepted: []` — ask the user before running `policy_ratchet` to freeze legacy debt).
-4. Add `.complexity/cache.cx` to `.gitignore` — **never delete `.complexity/` or `.complexity/cache.cx`** to tidy `git status`.
-5. Ask the user (via an interactive question tool if available, or in your reply) whether they want to install the pre-commit Git hook (`cx hooks install [path] [--subdir <dir>]`).
+2. Add `.complexityignore` only if the repo contains generated or vendored code that shouldn't be scanned.
+3. Author clean domain-level `.complexity/spec.yaml` and explicit `.complexity/map.yaml`.
+4. Create `.complexity/policy.yaml` (`allowance: 0`, `accepted: []`). If legacy debt exists, ask the user whether to fix it now or group it into prioritized, dated `deferred:` bundles with `cx policy defer` (`--match`, `--req`, `--kind`, `--priority`, `--expires`).
+5. Add `.complexity/cache.cx` to `.gitignore` — **never delete `.complexity/` or `.complexity/cache.cx`** to tidy `git status`.
+6. Ask the user (via an interactive question tool if available, or in your reply) whether they want to install the pre-commit Git hook (`cx hooks install [path] [--subdir <dir>]`).

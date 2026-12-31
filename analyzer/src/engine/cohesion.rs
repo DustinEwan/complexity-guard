@@ -1,5 +1,5 @@
 use crate::config::{ComplexityMap, ResolvedSpec};
-use crate::engine::graph::propagated_volatility;
+use crate::engine::graph::{module_exposure, prod_node_cognitive, propagated_volatility};
 use crate::engine::partition::{PartitionCluster, PartitionGraph};
 use crate::engine::trace::trace_target;
 use crate::ir::{CertifiedFinding, ComplexityIr, Confidence, FindingKind, IrNode};
@@ -149,15 +149,12 @@ pub(crate) fn build_module_partition_graph(
         .iter()
         .map(|n| {
             let ext = ext_importers.get(n.id.as_str()).copied().unwrap_or(0);
-            if node_cognitive(n) > 0 { 1 + ext } else { ext }
+            if prod_node_cognitive(n) > 0 { 1 + ext } else { ext }
         })
         .collect();
     let exposure: Vec<u64> = nodes
         .iter()
-        .map(|n| {
-            let vol = eff_vol.get(&n.id).copied().unwrap_or(0);
-            node_cognitive(n) + vol
-        })
+        .map(|n| module_exposure(n, eff_vol))
         .collect();
 
     let mut edges = Vec::new();
@@ -183,7 +180,7 @@ pub(crate) fn build_module_partition_graph(
 }
 
 pub(crate) fn node_cognitive(node: &IrNode) -> u64 {
-    node.symbols.iter().map(|s| s.cognitive).sum()
+    prod_node_cognitive(node)
 }
 
 /// Assign each module an exclusive owner requirement via blocked downward reachability:

@@ -67,6 +67,8 @@ impl MultiAxisCost {
 pub enum FindingKind {
     DeadModule,
     DeadSymbol,
+    DeadTestModule,
+    OrphanedTest,
     ShallowPort,
     PassThroughReexport,
     RetiredFeatureFlag,
@@ -105,6 +107,25 @@ pub struct CertifiedFinding {
     pub reason: String,
 }
 
+/// Status summary for a single `deferred:` cleanup bundle in `.complexity/policy.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredBundleSummary {
+    pub id: String,
+    pub reason: String,
+    pub priority: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+    pub expired: bool,
+    pub focused: bool,
+    pub total_listed: usize,
+    pub active_count: usize,
+    pub stale_count: usize,
+    pub certified_savings: u64,
+    pub policy_violations: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finding_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalysisReport {
     pub root: String,
@@ -112,6 +133,18 @@ pub struct AnalysisReport {
     pub confidence: Confidence,
     pub node_count: usize,
     pub reachable_count: usize,
+    /// Total stratified test modules analyzed (`StratifiedSystem.tests.nodes` in `Verification.lean`).
+    #[serde(default)]
+    pub test_node_count: usize,
+    /// Live (non-orphaned, reachable) test modules (`StratifiedSystem.liveTestNodes`).
+    #[serde(default)]
+    pub live_test_count: usize,
+    /// Number of source files excluded via `.complexityignore` (non-authored / generated files).
+    #[serde(default)]
+    pub ignored_files: usize,
+    /// ISO date (`YYYY-MM-DD`) used to evaluate bundle/waiver expirations.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub as_of: String,
     pub total_arch_cost: u64,
     /// Total intra-module unrelated symbol co-location (`UnifiedArchGraph.intraModuleCoLocation`).
     #[serde(default)]
@@ -123,19 +156,26 @@ pub struct AnalysisReport {
     pub scalar_cost: u64,
     /// Sum of certified savings along the composable `ReductionChain` (zero double-counting).
     pub total_certified_savings: u64,
-    /// Explicitly waived portion of `total_certified_savings`.
+    /// Permanently waived portion of `total_certified_savings` (`accepted:`).
     pub accepted_savings: u64,
-    /// Unaccepted portion gated against `allowance`.
+    /// Active (non-expired, non-focused) deferred portion of `total_certified_savings` (`deferred:`).
+    #[serde(default)]
+    pub deferred_savings: u64,
+    /// Unaccepted & non-deferred portion gated against `allowance`.
     pub actionable_savings: u64,
     pub allowance: u64,
     /// Total structural/readability policy violations (`CombinedPolicy` in `Policy.lean`).
     #[serde(default)]
     pub policy_violations: usize,
-    /// Unwaived structural/readability policy violations.
+    /// Unwaived, non-deferred structural/readability policy violations.
     #[serde(default)]
     pub actionable_policy_violations: usize,
     pub passes_policy: bool,
     pub findings: Vec<CertifiedFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_bundles: Vec<DeferredBundleSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expired_bundles: Vec<String>,
     pub protected_ports: Vec<String>,
     pub active_flags: Vec<String>,
 }
@@ -172,6 +212,10 @@ pub struct DiffReport {
     pub scalar_delta: i64,
     pub new_unwaived_finding_ids: Vec<String>,
     pub resolved_finding_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub as_of: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expired_bundles: Vec<String>,
     pub head_passes_policy: bool,
 }
 

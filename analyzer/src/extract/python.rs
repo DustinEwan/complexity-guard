@@ -173,6 +173,7 @@ fn collect_python_class_symbols(
         name: class_name,
         kind: SymbolKind::Class,
         exported: class_exported,
+        is_test: false,
         cyclomatic: 1,
         cognitive: 0,
         identifiers: class_idents,

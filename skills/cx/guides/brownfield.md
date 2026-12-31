@@ -10,9 +10,10 @@ Use this playbook when adopting ComplexityGuard on an existing codebase or clear
    - Refine `.complexity/map.yaml` until **all traceability findings are zero** (`unmapped-req`, `unmapped-target`, `unmapped-symbol`, `orphan-mapping`).
    - Add `.complexity/cache.cx` to `.gitignore`.
    - Ask the user whether to install the pre-commit Git hook (`cx hooks install`) and whether they want to:
-     - **Option A (Incremental):** Run `cx policy ratchet` to freeze existing findings with `allowance: 0` so no *new* debt enters, then pay down waivers slice by slice.
-     - **Option B (Pay down now):** Keep `accepted: []` and clear the existing findings now.
-2. **Record the baseline metrics** (`Modules`, `Arch Cost`, `certified`, `policy_checks`) and **commit the `.complexity/` setup before modifying any production code.**
+     - **Option A (Planned incremental adoption — recommended for large repos):** Group legacy findings into prioritized, dated cleanup bundles with `cx policy defer <bundle> --match <glob> --priority p1 --expires YYYY-MM-DD --reason "..."` (so zero *new* debt can enter while you burn down one bundle at a time with `cx analyze --focus <bundle>` and tighten with `cx policy prune`).
+     - **Option B (Pay down now):** Keep `accepted: []` and `deferred: []` and clear the existing findings now.
+     - *(Do **not** silence authored code in `.complexityignore` — reserve `.complexityignore` strictly for generated/vendored files.)*
+2. **Record the baseline metrics** (`Modules`, `Structural`, `Arch Cost`, `Co-Location`, `certified`, `policy_checks`) and **commit the `.complexity/` setup before modifying any production code.**
 
 ## Phase 2 — Clear Debt in Top-Down Order (One Small Commit per Slice)
 
