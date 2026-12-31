@@ -11,7 +11,7 @@ use code_complexity_analyzer::config::{
     AcceptedWaiver, DeferredPriority, load_map, load_policy, load_spec, parse_iso_date,
     resolve_spec, save_policy, save_spec,
 };
-use code_complexity_analyzer::engine::explain::explain_cohesion;
+use code_complexity_analyzer::engine::cohesion::explain::explain_cohesion;
 use code_complexity_analyzer::engine::{self, AnalyzeOptions};
 use code_complexity_analyzer::extract::git::resolve_diff_pair;
 use code_complexity_analyzer::extract::{extract_repo, extract_repo_at_ref};

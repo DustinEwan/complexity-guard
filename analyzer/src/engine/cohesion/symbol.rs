@@ -1,6 +1,8 @@
 use crate::config::{ComplexityMap, ResolvedSpec};
-use crate::engine::partition::{PartitionCluster, PartitionGraph};
-use crate::engine::trace::{short_ident, trace_target};
+use crate::engine::cohesion::build_file_req_domains;
+use crate::engine::cohesion::parallel::parallel_map_ordered;
+use crate::engine::cohesion::partition::{PartitionCluster, PartitionGraph};
+use crate::engine::trace::short_ident;
 use crate::ir::{
     CertifiedFinding, ComplexityIr, Confidence, FindingKind, IrNode, NodeRole,
 };
@@ -14,10 +16,11 @@ pub(crate) const MODULE_BOUNDARY_CEREMONY: u64 = 1_000;
 /// (`UnifiedArchGraph.intraModuleCoLocation` in `formal/CodeComplexity/Models/Unified.lean`).
 pub fn total_intra_module_colocation(ir: &ComplexityIr) -> u64 {
     let ext_sym_callers = count_external_symbol_callers(ir);
-    ir.nodes
-        .iter()
-        .map(|node| build_symbol_partition_graph(node, &ext_sym_callers).trivial_cost())
-        .fold(0u64, |a, b| a.saturating_add(b))
+    parallel_map_ordered(&ir.nodes, |node| {
+        build_symbol_partition_graph(node, &ext_sym_callers).trivial_cost()
+    })
+    .into_iter()
+    .fold(0u64, |a, b| a.saturating_add(b))
 }
 
 /// Detect "kitchen-sink" modules and God-Contracts via the exact `PartitionGraph` cost functional
@@ -30,19 +33,17 @@ pub(crate) fn detect_mixed_responsibility_modules(
     findings: &mut Vec<CertifiedFinding>,
 ) {
     let ext_sym_callers = count_external_symbol_callers(working);
-    for node in &working.nodes {
+    let file_domains = build_file_req_domains(working, spec, map);
+    let results = parallel_map_ordered(&working.nodes, |node| {
         if node.role == NodeRole::Port || !node.protected_aspects.is_empty() {
-            continue;
+            return None;
         }
         let pg = build_symbol_partition_graph(node, &ext_sym_callers);
-        let Some(outcome) = pg.find_improving_partition() else {
-            continue;
-        };
-        let cluster_desc =
-            format_symbol_clusters(&pg, &outcome.clusters, node, working, spec, map);
+        let outcome = pg.find_improving_partition()?;
+        let cluster_desc = format_symbol_clusters(&pg, &outcome.clusters, node, &file_domains);
         let savings = (outcome.clusters.len() as u64 - 1) * 5;
         let fid = format!("mixed-module:{}", node.id);
-        findings.push(CertifiedFinding {
+        Some(CertifiedFinding {
             accepted: accepted_ids.contains(fid.as_str()),
             id: fid,
             kind: FindingKind::MixedResponsibilityModule,
@@ -57,15 +58,54 @@ pub(crate) fn detect_mixed_responsibility_modules(
                 outcome.best_cost,
                 cluster_desc
             ),
-        });
-    }
+        })
+    });
+    findings.extend(results.into_iter().flatten());
 }
 
 pub(crate) fn count_external_symbol_callers(ir: &ComplexityIr) -> HashMap<(&str, &str), u64> {
-    let mut counts: HashMap<(&str, &str), u64> = HashMap::new();
     let node_map: HashMap<&str, &IrNode> = ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    for caller in &ir.nodes {
-        count_caller_target_refs(caller, &node_map, &mut counts);
+    let workers = if ir.nodes.len() < 32 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(ir.nodes.len())
+    };
+    if workers <= 1 {
+        let mut counts: HashMap<(&str, &str), u64> = HashMap::new();
+        for caller in &ir.nodes {
+            count_caller_target_refs(caller, &node_map, &mut counts);
+        }
+        return counts;
+    }
+    let chunk_size = ir.nodes.len().div_ceil(workers);
+    let node_map_ref = &node_map;
+    let partials: Vec<HashMap<(&str, &str), u64>> = std::thread::scope(|s| {
+        let handles: Vec<_> = ir
+            .nodes
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    let mut local: HashMap<(&str, &str), u64> = HashMap::new();
+                    for caller in chunk {
+                        count_caller_target_refs(caller, node_map_ref, &mut local);
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("symbol caller worker panicked"))
+            .collect()
+    });
+    let mut counts: HashMap<(&str, &str), u64> = HashMap::new();
+    for partial in partials {
+        for (k, v) in partial {
+            *counts.entry(k).or_insert(0) += v;
+        }
     }
     counts
 }
@@ -222,10 +262,9 @@ fn format_symbol_clusters(
     pg: &PartitionGraph,
     clusters: &[PartitionCluster],
     node: &IrNode,
-    working: &ComplexityIr,
-    spec: &ResolvedSpec,
-    map: &ComplexityMap,
+    file_domains: &HashMap<&str, BTreeSet<&str>>,
 ) -> String {
+    let req_tag = format_symbol_req_tag(&node.id, file_domains);
     clusters
         .iter()
         .take(4)
@@ -237,7 +276,6 @@ fn format_symbol_clusters(
                 .iter()
                 .map(|&i| node.symbols.get(i).map_or(0, |s| s.cognitive))
                 .sum();
-            let req_tag = format_symbol_req_tag(&names, working, spec, map, &node.id);
             format!(
                 "[{} syms, cog={cog}: {}]{req_tag}",
                 c.indices.len(),
@@ -249,29 +287,18 @@ fn format_symbol_clusters(
 }
 
 fn format_symbol_req_tag(
-    names: &[&str],
-    working: &ComplexityIr,
-    spec: &ResolvedSpec,
-    map: &ComplexityMap,
     file_id: &str,
+    file_domains: &HashMap<&str, BTreeSet<&str>>,
 ) -> String {
-    if !spec.is_defined || map.mappings.is_empty() {
+    let Some(domains) = file_domains.get(file_id) else {
         return String::new();
-    }
-    let mut domains = BTreeSet::new();
-    for &s in names.iter().take(4) {
-        let tr = trace_target(working, spec, map, &format!("{file_id}::{s}"));
-        for r in tr.requirements {
-            let dom = r.requirement_id.split('.').next().unwrap_or(&r.requirement_id);
-            domains.insert(dom.to_string());
-        }
-    }
+    };
     if domains.is_empty() {
         String::new()
     } else {
         format!(
             " [reqs: {}]",
-            domains.into_iter().take(2).collect::<Vec<_>>().join(", ")
+            domains.iter().take(2).copied().collect::<Vec<_>>().join(", ")
         )
     }
 }

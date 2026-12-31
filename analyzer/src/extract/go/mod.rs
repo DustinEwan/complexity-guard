@@ -10,21 +10,32 @@ use crate::extract::symbols::{
 };
 use crate::ir::{Language, SymbolKind};
 use anyhow::{Context, Result};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser};
+
+thread_local! {
+    static GO_PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
+}
 
 pub(crate) fn parse_go(path: &str, source: &str) -> Result<Option<ExtractedModule>> {
     if has_go_build_ignore(source) {
         return Ok(None);
     }
 
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_go::LANGUAGE.into())
-        .context("failed to load Go grammar")?;
-    let tree = parser
-        .parse(source, None)
-        .with_context(|| format!("tree-sitter failed to parse {path}"))?;
+    let tree = GO_PARSER.with(|cell| -> Result<tree_sitter::Tree> {
+        let mut opt = cell.borrow_mut();
+        if opt.is_none() {
+            let mut p = Parser::new();
+            p.set_language(&tree_sitter_go::LANGUAGE.into())
+                .context("failed to load Go grammar")?;
+            *opt = Some(p);
+        }
+        opt.as_mut()
+            .unwrap()
+            .parse(source, None)
+            .with_context(|| format!("tree-sitter failed to parse {path}"))
+    })?;
 
     let mut stats = WalkStats::default();
     walk_go(tree.root_node(), source.as_bytes(), &mut stats);

@@ -29,6 +29,8 @@ mappings:
   # Vertically sliced IR extractors (parent owns cross-cutting mod.rs + metrics.rs)
   - target: src/extract/mod.rs
     satisfies: [cx.extract-ir]
+  - target: src/extract/scan.rs
+    satisfies: [cx.extract-ir]
   - target: src/extract/metrics.rs
     satisfies: [cx.extract-ir]
   - target: src/extract/ast_util.rs
@@ -69,18 +71,20 @@ mappings:
     satisfies: [cx.certified-engine.detect]
   - target: src/engine/traceability.rs
     satisfies: [cx.certified-engine.traceability]
-  - target: src/engine/cohesion.rs
+  - target: src/engine/cohesion/mod.rs
     satisfies: [cx.certified-engine.cohesion]
-  - target: src/engine/symbol_cohesion.rs
+  - target: src/engine/cohesion/symbol.rs
     satisfies: [cx.certified-engine.cohesion]
-  - target: src/engine/explain.rs
+  - target: src/engine/cohesion/explain.rs
+    satisfies: [cx.certified-engine.cohesion]
+  - target: src/engine/cohesion/partition.rs
+    satisfies: [cx.certified-engine.cohesion]
+  - target: src/engine/cohesion/parallel.rs
     satisfies: [cx.certified-engine.cohesion]
   - target: src/engine/layout/mod.rs
     satisfies: [cx.certified-engine.layout]
   - target: src/engine/layout/relocate.rs
     satisfies: [cx.certified-engine.layout]
-  - target: src/engine/partition.rs
-    satisfies: [cx.certified-engine.cohesion]
   - target: src/engine/trace.rs
     satisfies: [cx.certified-engine.query-trace]
   - target: src/engine/query/mod.rs

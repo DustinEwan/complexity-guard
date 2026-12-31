@@ -4,8 +4,8 @@ use crate::engine::cohesion::{
     build_module_partition_graph, count_external_importers, node_cognitive, parent_dir,
 };
 use crate::engine::graph::propagated_volatility;
-use crate::engine::partition::{PartitionCluster, PartitionGraph};
-use crate::engine::symbol_cohesion::{
+use crate::engine::cohesion::partition::{PartitionCluster, PartitionGraph};
+use crate::engine::cohesion::symbol::{
     MODULE_BOUNDARY_CEREMONY, build_symbol_partition_graph, count_external_symbol_callers,
 };
 use crate::engine::verification::cohesion::{

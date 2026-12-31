@@ -1,9 +1,14 @@
+pub mod explain;
+pub mod parallel;
+pub mod partition;
+pub mod symbol;
+
 use crate::config::{ComplexityMap, ResolvedSpec};
+use crate::engine::cohesion::parallel::parallel_map_ordered;
+use crate::engine::cohesion::partition::{PartitionCluster, PartitionGraph};
 use crate::engine::graph::{module_exposure, prod_node_cognitive, propagated_volatility};
-use crate::engine::partition::{PartitionCluster, PartitionGraph};
-use crate::engine::trace::trace_target;
 use crate::ir::{CertifiedFinding, ComplexityIr, Confidence, FindingKind, IrNode};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 pub(crate) const DIRECTORY_BOUNDARY_CEREMONY: u64 = 2_000;
 pub(crate) const REQUIREMENT_BOUNDARY_CEREMONY: u64 = 2_000;
@@ -17,26 +22,26 @@ pub(crate) fn detect_mixed_responsibility_directories(
     findings: &mut Vec<CertifiedFinding>,
 ) {
     let eff_vol = propagated_volatility(working);
+    let file_domains = build_file_req_domains(working, spec, map);
+    let dir_ext_importers = count_dir_external_importers(working);
     let mut by_dir: BTreeMap<String, Vec<&IrNode>> = BTreeMap::new();
     for node in &working.nodes {
         by_dir.entry(parent_dir(&node.id)).or_default().push(node);
     }
 
-    for (dir, nodes) in by_dir {
-        let ext_importers = count_external_importers(working, &nodes);
+    let dirs: Vec<(String, Vec<&IrNode>)> = by_dir.into_iter().collect();
+    let results = parallel_map_ordered(&dirs, |(dir, nodes)| {
         let pg = build_module_partition_graph(
-            &nodes,
-            &ext_importers,
+            nodes,
+            &dir_ext_importers,
             &eff_vol,
             DIRECTORY_BOUNDARY_CEREMONY,
         );
-        let Some(outcome) = pg.find_improving_partition() else {
-            continue;
-        };
-        let desc = format_file_clusters(&pg, &outcome.clusters, &nodes, working, spec, map);
+        let outcome = pg.find_improving_partition()?;
+        let desc = format_file_clusters(&pg, &outcome.clusters, nodes, &file_domains);
         let savings = (outcome.clusters.len() as u64 - 1) * 5;
         let fid = format!("mixed-dir:{dir}");
-        findings.push(CertifiedFinding {
+        Some(CertifiedFinding {
             accepted: accepted_ids.contains(fid.as_str()),
             id: fid,
             kind: FindingKind::MixedResponsibilityDirectory,
@@ -51,8 +56,30 @@ pub(crate) fn detect_mixed_responsibility_directories(
                 outcome.best_cost,
                 desc
             ),
-        });
+        })
+    });
+    findings.extend(results.into_iter().flatten());
+}
+
+/// Single O(N + E) pass computing cross-directory importer counts for every module.
+fn count_dir_external_importers(ir: &ComplexityIr) -> HashMap<&str, u64> {
+    let dir_of: HashMap<&str, String> = ir
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), parent_dir(&n.id)))
+        .collect();
+    let mut counts: HashMap<&str, u64> = HashMap::new();
+    for caller in &ir.nodes {
+        let caller_dir = &dir_of[caller.id.as_str()];
+        for dep in &caller.deps {
+            if let Some((&target_id, target_dir)) = dir_of.get_key_value(dep.as_str()) {
+                if caller_dir != target_dir {
+                    *counts.entry(target_id).or_insert(0) += 1;
+                }
+            }
+        }
     }
+    counts
 }
 
 /// Detect coarse requirements whose own exclusive module subgraph admits a strictly cheaper
@@ -261,13 +288,85 @@ pub(crate) fn parent_dir(path: &str) -> String {
     }
 }
 
+/// Precompute top-level requirement domains (`req_id.split('.').next()`) for every
+/// production file in a single `O(R + N + E)` downward pass (replaces thousands of
+/// per-cluster `trace_target` calls during finding formatting).
+pub(crate) fn build_file_req_domains<'a>(
+    working: &'a ComplexityIr,
+    spec: &'a ResolvedSpec,
+    map: &'a ComplexityMap,
+) -> HashMap<&'a str, BTreeSet<&'a str>> {
+    if !spec.is_defined || map.mappings.is_empty() {
+        return HashMap::new();
+    }
+    let node_map: HashMap<&str, &IrNode> =
+        working.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let seeds_by_dom = collect_domain_seeds(spec, map, &node_map);
+    let mut out: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    for (dom, seeds) in seeds_by_dom {
+        propagate_domain_downward(dom, &seeds, &node_map, &mut out);
+    }
+    out
+}
+
+fn collect_domain_seeds<'a>(
+    spec: &'a ResolvedSpec,
+    map: &'a ComplexityMap,
+    node_map: &HashMap<&'a str, &'a IrNode>,
+) -> HashMap<&'a str, Vec<&'a str>> {
+    let delegated = map.delegated_ids();
+    let mut seeds_by_dom: HashMap<&str, Vec<&str>> = HashMap::new();
+    for m in &map.mappings {
+        if m.target.contains('*') {
+            continue;
+        }
+        let file_id = m.target.split_once("::").map_or(m.target.as_str(), |(f, _)| f);
+        let Some((&k, _)) = node_map.get_key_value(file_id) else {
+            continue;
+        };
+        for r in &m.satisfies {
+            if spec.requirements.contains_key(r) && !delegated.contains(r.as_str()) {
+                let dom = r.split('.').next().unwrap_or(r.as_str());
+                seeds_by_dom.entry(dom).or_default().push(k);
+            }
+        }
+    }
+    seeds_by_dom
+}
+
+fn propagate_domain_downward<'a>(
+    dom: &'a str,
+    seeds: &[&'a str],
+    node_map: &HashMap<&'a str, &'a IrNode>,
+    out: &mut HashMap<&'a str, BTreeSet<&'a str>>,
+) {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut q: VecDeque<&str> = VecDeque::new();
+    for &f in seeds {
+        if seen.insert(f) {
+            q.push_back(f);
+        }
+    }
+    while let Some(cur) = q.pop_front() {
+        out.entry(cur).or_default().insert(dom);
+        let Some(&node) = node_map.get(cur) else {
+            continue;
+        };
+        for dep in &node.deps {
+            if let Some((&k, _)) = node_map.get_key_value(dep.as_str()) {
+                if seen.insert(k) {
+                    q.push_back(k);
+                }
+            }
+        }
+    }
+}
+
 fn format_file_clusters(
     pg: &PartitionGraph,
     clusters: &[PartitionCluster],
     nodes: &[&IrNode],
-    working: &ComplexityIr,
-    spec: &ResolvedSpec,
-    map: &ComplexityMap,
+    file_domains: &HashMap<&str, BTreeSet<&str>>,
 ) -> String {
     clusters
         .iter()
@@ -280,7 +379,7 @@ fn format_file_clusters(
                 .map(|&i| pg.ids[i].rsplit('/').next().unwrap_or(&pg.ids[i]))
                 .collect();
             let cog: u64 = c.indices.iter().map(|&i| node_cognitive(nodes[i])).sum();
-            let req_tag = format_file_req_tag(pg, c, working, spec, map);
+            let req_tag = format_file_req_tag(pg, c, file_domains);
             format!(
                 "[{} files, cog={cog}: {}]{req_tag}",
                 c.indices.len(),
@@ -294,19 +393,15 @@ fn format_file_clusters(
 fn format_file_req_tag(
     pg: &PartitionGraph,
     c: &PartitionCluster,
-    working: &ComplexityIr,
-    spec: &ResolvedSpec,
-    map: &ComplexityMap,
+    file_domains: &HashMap<&str, BTreeSet<&str>>,
 ) -> String {
-    if !spec.is_defined || map.mappings.is_empty() {
+    if file_domains.is_empty() {
         return String::new();
     }
-    let mut domains = BTreeSet::new();
+    let mut domains: BTreeSet<&str> = BTreeSet::new();
     for &i in c.indices.iter().take(4) {
-        let tr = trace_target(working, spec, map, &pg.ids[i]);
-        for r in tr.requirements {
-            let dom = r.requirement_id.split('.').next().unwrap_or(&r.requirement_id);
-            domains.insert(dom.to_string());
+        if let Some(ds) = file_domains.get(pg.ids[i].as_str()) {
+            domains.extend(ds.iter().copied());
         }
     }
     if domains.is_empty() {

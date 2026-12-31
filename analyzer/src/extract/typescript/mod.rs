@@ -12,28 +12,45 @@ use crate::extract::typescript::project::TsProject;
 use crate::extract::typescript::symbols::collect_ts_symbols;
 use crate::ir::Language;
 use anyhow::{Context, Result};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::Path;
 use tree_sitter::{Node, Parser};
+
+thread_local! {
+    static TS_PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
+    static TSX_PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
+}
+
+fn parse_ts_tree(path: &str, source: &str) -> Result<tree_sitter::Tree> {
+    let is_tsx = path.ends_with(".tsx");
+    let slot = if is_tsx { &TSX_PARSER } else { &TS_PARSER };
+    slot.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        if opt.is_none() {
+            let mut p = Parser::new();
+            if is_tsx {
+                p.set_language(&tree_sitter_typescript::LANGUAGE_TSX.into())
+                    .context("failed to load TSX grammar")?;
+            } else {
+                p.set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+                    .context("failed to load TypeScript grammar")?;
+            }
+            *opt = Some(p);
+        }
+        opt.as_mut()
+            .unwrap()
+            .parse(source, None)
+            .with_context(|| format!("tree-sitter failed to parse {path}"))
+    })
+}
 
 pub(crate) fn parse_typescript(
     path: &str,
     source: &str,
     in_test_file: bool,
 ) -> Result<ExtractedModule> {
-    let mut parser = Parser::new();
-    if path.ends_with(".tsx") {
-        parser
-            .set_language(&tree_sitter_typescript::LANGUAGE_TSX.into())
-            .context("failed to load TSX grammar")?;
-    } else {
-        parser
-            .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
-            .context("failed to load TypeScript grammar")?;
-    }
-    let tree = parser
-        .parse(source, None)
-        .with_context(|| format!("tree-sitter failed to parse {path}"))?;
+    let tree = parse_ts_tree(path, source)?;
 
     let mut stats = WalkStats::default();
     walk_ts(tree.root_node(), source.as_bytes(), &mut stats);

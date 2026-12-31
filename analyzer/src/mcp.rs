@@ -3,7 +3,7 @@ use crate::config::{
     AcceptedWaiver, DeferredPriority, load_map, load_policy, load_spec, parse_iso_date,
     resolve_spec, save_policy,
 };
-use crate::engine::explain::explain_cohesion;
+use crate::engine::cohesion::explain::explain_cohesion;
 use crate::engine::{self, AnalyzeOptions};
 use crate::extract::git::resolve_diff_pair;
 use crate::extract::{extract_repo, extract_repo_at_ref};

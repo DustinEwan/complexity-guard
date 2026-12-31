@@ -12,7 +12,7 @@ Use this playbook when adopting ComplexityGuard on an existing codebase or clear
    - Ask the user whether to install the pre-commit Git hook (`cx hooks install`) and whether they want to:
      - **Option A (Planned incremental adoption — recommended for large repos):** Group legacy findings into prioritized, dated cleanup bundles with `cx policy defer <bundle> --match <glob> --priority p1 --expires YYYY-MM-DD --reason "..."` (so zero *new* debt can enter while you burn down one bundle at a time with `cx analyze --focus <bundle>` and tighten with `cx policy prune`).
      - **Option B (Pay down now):** Keep `accepted: []` and `deferred: []` and clear the existing findings now.
-     - *(Do **not** silence authored code in `.complexityignore` — reserve `.complexityignore` strictly for generated/vendored files.)*
+     - *(Place `.complexityignore` at the **repository root** next to `.gitignore`—never inside `.complexity/`—and reserve it strictly for generated/vendored files, never to silence authored code.)*
 2. **Record the baseline metrics** (`Modules`, `Structural`, `Arch Cost`, `Co-Location`, `certified`, `policy_checks`) and **commit the `.complexity/` setup before modifying any production code.**
 
 ## Phase 2 — Clear Debt in Top-Down Order (One Small Commit per Slice)

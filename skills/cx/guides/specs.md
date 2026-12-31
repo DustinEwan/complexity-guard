@@ -49,7 +49,7 @@ delegated:                  # mutually exclusive with mappings: handled outside 
 
 Keep each governance mechanism focused on its single responsibility — **never** use one to work around another, and **always ask the user** before adding exclusions, waivers, or deferment bundles:
 
-1. **`.complexityignore` — Out-of-scope, non-authored files ONLY:**
+1. **`.complexityignore` (at the repository root, next to `.gitignore` — NOT inside `.complexity/`) — Out-of-scope, non-authored files ONLY:**
    - Use strictly for machine-generated code, vendored third-party files, or build artifacts (`src/generated/**`, `migrations/**`, `vendor/**`).
    - `cx analyze` reports `Ignored: N file(s) excluded via .complexityignore`.
    - **Never** add authored application code to `.complexityignore` to silence complexity findings (skipping authored files breaks dependency reachability and hides real debt).
@@ -83,7 +83,7 @@ deferred:                   # scheduled cleanup bundles (frozen IDs, priority, e
 ## Bootstrapping Checklist (New Repo Setup)
 
 1. Run `extract_spec_context` (or `cx extract-spec --write`) to inspect entry points, flags, and boundaries.
-2. Add `.complexityignore` only if the repo contains generated or vendored code that shouldn't be scanned.
+2. Add `.complexityignore` at the repository root (alongside `.gitignore`, **not** inside `.complexity/`) only if the repo contains generated or vendored code that shouldn't be scanned.
 3. Author clean domain-level `.complexity/spec.yaml` and explicit `.complexity/map.yaml`.
 4. Create `.complexity/policy.yaml` (`allowance: 0`, `accepted: []`). If legacy debt exists, ask the user whether to fix it now or group it into prioritized, dated `deferred:` bundles with `cx policy defer` (`--match`, `--req`, `--kind`, `--priority`, `--expires`).
 5. Add `.complexity/cache.cx` to `.gitignore` — **never delete `.complexity/` or `.complexity/cache.cx`** to tidy `git status`.

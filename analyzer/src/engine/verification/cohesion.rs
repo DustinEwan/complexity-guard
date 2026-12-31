@@ -1,6 +1,7 @@
+use crate::engine::cohesion::parallel::parallel_map_ordered;
+use crate::engine::cohesion::partition::{PartitionCluster, PartitionGraph};
+use crate::engine::cohesion::symbol::{MODULE_BOUNDARY_CEREMONY, bind_method_to_owner};
 use crate::engine::cohesion::{DIRECTORY_BOUNDARY_CEREMONY, parent_dir};
-use crate::engine::partition::{PartitionCluster, PartitionGraph};
-use crate::engine::symbol_cohesion::{MODULE_BOUNDARY_CEREMONY, bind_method_to_owner};
 use crate::engine::verification::subjects::ProdSubjectIndex;
 use crate::ir::{CertifiedFinding, ComplexityIr, Confidence, FindingKind, IrNode};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -32,19 +33,18 @@ pub(crate) fn detect_mixed_responsibility_test_directories(
         }
     }
 
-    for (dir, dir_tests) in by_dir {
-        if dir_tests.len() < 2 {
-            continue;
-        }
+    let dirs: Vec<(String, Vec<&IrNode>)> = by_dir
+        .into_iter()
+        .filter(|(_, tests)| tests.len() >= 2)
+        .collect();
+    let results = parallel_map_ordered(&dirs, |(dir, dir_tests)| {
         let (pg, eff_subjects) =
-            build_test_dir_suite_partition_graph(&dir_tests, &test_roots, prod_index);
-        let Some(outcome) = pg.find_improving_partition() else {
-            continue;
-        };
+            build_test_dir_suite_partition_graph(dir_tests, &test_roots, prod_index);
+        let outcome = pg.find_improving_partition()?;
         let desc = format_test_clusters(&pg, &outcome.clusters, &eff_subjects);
         let savings = (outcome.clusters.len() as u64 - 1) * 5;
         let fid = format!("mixed-dir:{dir}");
-        findings.push(CertifiedFinding {
+        Some(CertifiedFinding {
             accepted: accepted_ids.contains(fid.as_str()),
             id: fid,
             kind: FindingKind::MixedResponsibilityDirectory,
@@ -59,8 +59,9 @@ pub(crate) fn detect_mixed_responsibility_test_directories(
                 outcome.best_cost,
                 desc
             ),
-        });
-    }
+        })
+    });
+    findings.extend(results.into_iter().flatten());
 }
 
 /// Build the `PartitionGraph` for a test module (used by detection and `cx explain-cohesion`).

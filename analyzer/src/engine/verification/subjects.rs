@@ -1,15 +1,33 @@
+use crate::engine::cohesion::partition::BitReachability;
 use crate::engine::trace::short_ident;
 use crate::ir::{ComplexityIr, IrNode, Language, NodeRole};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
+/// Allowed production module scope for symbol-to-subject matching (avoids cloning
+/// all prod IDs per Rust test file and avoids BFS queues when no direct dep re-exports).
+pub(crate) enum AllowedScope<'a> {
+    All,
+    Subset(HashSet<&'a str>),
+}
+
+impl<'a> AllowedScope<'a> {
+    fn contains(&self, id: &str) -> bool {
+        match self {
+            AllowedScope::All => true,
+            AllowedScope::Subset(set) => set.contains(id),
+        }
+    }
+}
+
 /// Production subject lookup & DAG dominance index backing `TestSuiteGraph`
 /// (`formal/CodeComplexity/Models/Verification.lean`).
 pub(crate) struct ProdSubjectIndex<'a> {
     pub(crate) prod_nodes: HashMap<&'a str, &'a IrNode>,
+    prod_idx: HashMap<&'a str, usize>,
     ident_to_mods: HashMap<&'a str, BTreeSet<&'a str>>,
     unique_stem_to_mod: HashMap<String, &'a str>,
-    prod_reaches: HashMap<&'a str, HashSet<&'a str>>,
+    prod_reaches: BitReachability,
 }
 
 impl<'a> ProdSubjectIndex<'a> {
@@ -61,28 +79,38 @@ impl<'a> ProdSubjectIndex<'a> {
             })
             .collect();
 
-        let prod_reaches = compute_prod_reachability(ir, &prod_nodes);
+        let prod_idx: HashMap<&'a str, usize> = ir
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id.as_str(), i))
+            .collect();
+        let prod_reaches = compute_prod_reachability(ir, &prod_idx);
         Self {
             prod_nodes,
+            prod_idx,
             ident_to_mods,
             unique_stem_to_mod,
             prod_reaches,
         }
     }
 
-    pub(crate) fn allowed_prod_scope(&self, tn: &IrNode) -> HashSet<&'a str> {
+    pub(crate) fn allowed_prod_scope(&self, tn: &IrNode) -> AllowedScope<'a> {
         if tn.language == Language::Rust {
-            return self.prod_nodes.keys().copied().collect();
+            return AllowedScope::All;
         }
         let mut scope: HashSet<&'a str> = HashSet::new();
-        let mut q: VecDeque<&'a str> = VecDeque::new();
+        let mut has_reexporter = false;
         for d in &tn.deps {
-            if let Some((&k, _)) = self.prod_nodes.get_key_value(d.as_str()) {
-                if scope.insert(k) {
-                    q.push_back(k);
-                }
+            if let Some((&k, &node)) = self.prod_nodes.get_key_value(d.as_str()) {
+                scope.insert(k);
+                has_reexporter |= has_reexports(node);
             }
         }
+        if !has_reexporter {
+            return AllowedScope::Subset(scope);
+        }
+        let mut q: VecDeque<&'a str> = scope.iter().copied().collect();
         while let Some(cur) = q.pop_front() {
             let Some(&node) = self.prod_nodes.get(cur) else {
                 continue;
@@ -95,35 +123,19 @@ impl<'a> ProdSubjectIndex<'a> {
                 }
             }
         }
-        scope
+        AllowedScope::Subset(scope)
     }
 
     pub(crate) fn symbol_subjects(
         &self,
         direct_deps: &HashSet<&str>,
-        allowed_scope: &HashSet<&'a str>,
+        allowed_scope: &AllowedScope<'a>,
         ext_refs: &[String],
     ) -> BTreeSet<&'a str> {
         let mut out = BTreeSet::new();
         for r in ext_refs {
             if let Some(mods) = self.ident_to_mods.get(r.as_str()) {
-                let direct: Vec<&'a str> = mods
-                    .iter()
-                    .copied()
-                    .filter(|m| direct_deps.contains(*m))
-                    .collect();
-                if !direct.is_empty() {
-                    out.extend(direct);
-                } else {
-                    let in_scope: Vec<&'a str> = mods
-                        .iter()
-                        .copied()
-                        .filter(|m| allowed_scope.contains(m))
-                        .collect();
-                    if in_scope.len() == 1 {
-                        out.extend(in_scope);
-                    }
-                }
+                insert_matching_mods(mods, direct_deps, allowed_scope, &mut out);
             }
             if let Some(&m) = self.unique_stem_to_mod.get(r.as_str()) {
                 if allowed_scope.contains(m) {
@@ -138,16 +150,15 @@ impl<'a> ProdSubjectIndex<'a> {
     pub(crate) fn maximal_subjects(&self, raw: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
         let mut out = BTreeSet::new();
         for &m in raw {
+            let Some(&mi) = self.prod_idx.get(m) else {
+                out.insert(m);
+                continue;
+            };
             let dominated = raw.iter().any(|&other| {
                 other != m
-                    && self
-                        .prod_reaches
-                        .get(other)
-                        .is_some_and(|r| r.contains(m))
-                    && !self
-                        .prod_reaches
-                        .get(m)
-                        .is_some_and(|r| r.contains(other))
+                    && self.prod_idx.get(other).is_some_and(|&oi| {
+                        self.prod_reaches.reaches(oi, mi) && !self.prod_reaches.reaches(mi, oi)
+                    })
             });
             if !dominated {
                 out.insert(m);
@@ -191,6 +202,42 @@ impl<'a> ProdSubjectIndex<'a> {
     }
 }
 
+fn has_reexports(node: &IrNode) -> bool {
+    node.is_reexport_barrel
+        || !node.star_reexports.is_empty()
+        || !node.reexport_targets.is_empty()
+}
+
+fn insert_matching_mods<'a>(
+    mods: &BTreeSet<&'a str>,
+    direct_deps: &HashSet<&str>,
+    allowed_scope: &AllowedScope<'a>,
+    out: &mut BTreeSet<&'a str>,
+) {
+    let mut matched_direct = false;
+    for &m in mods {
+        if direct_deps.contains(m) {
+            out.insert(m);
+            matched_direct = true;
+        }
+    }
+    if matched_direct {
+        return;
+    }
+    let mut single: Option<&'a str> = None;
+    for &m in mods {
+        if allowed_scope.contains(m) {
+            if single.is_some() {
+                return;
+            }
+            single = Some(m);
+        }
+    }
+    if let Some(m) = single {
+        out.insert(m);
+    }
+}
+
 fn reexported_prod_deps(node: &IrNode) -> Vec<&str> {
     if node.is_reexport_barrel {
         node.deps.iter().map(String::as_str).collect()
@@ -218,26 +265,17 @@ fn module_stem(id: &str) -> Option<String> {
 
 fn compute_prod_reachability<'a>(
     ir: &'a ComplexityIr,
-    prod_nodes: &HashMap<&'a str, &'a IrNode>,
-) -> HashMap<&'a str, HashSet<&'a str>> {
-    let mut out = HashMap::new();
-    for node in &ir.nodes {
-        let mut visited: HashSet<&'a str> = HashSet::new();
-        let mut q: VecDeque<&'a str> = VecDeque::from([node.id.as_str()]);
-        visited.insert(node.id.as_str());
-        while let Some(cur) = q.pop_front() {
-            let Some(&cn) = prod_nodes.get(cur) else {
-                continue;
-            };
-            for dep in &cn.deps {
-                if let Some((&k, _)) = prod_nodes.get_key_value(dep.as_str()) {
-                    if visited.insert(k) {
-                        q.push_back(k);
-                    }
+    prod_idx: &HashMap<&'a str, usize>,
+) -> BitReachability {
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); ir.nodes.len()];
+    for (u, node) in ir.nodes.iter().enumerate() {
+        for dep in &node.deps {
+            if let Some(&v) = prod_idx.get(dep.as_str()) {
+                if u != v {
+                    adj[u].push(v);
                 }
             }
         }
-        out.insert(node.id.as_str(), visited);
     }
-    out
+    BitReachability::compute(ir.nodes.len(), &adj)
 }

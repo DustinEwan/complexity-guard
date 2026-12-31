@@ -122,7 +122,7 @@ Adopting a strict complexity gate on an existing repository can surface dozens o
 
 | Mechanism | When to use it | When **not** to use it |
 |---|---|---|
-| **`.complexityignore`** | Non-authored files (`src/generated/**`, `migrations/**`, `vendor/**`). Always reported in output (`Ignored: N file(s)`). | Never use to hide hand-written code or legacy tech debt. |
+| **`.complexityignore`** *(repo root, next to `.gitignore`)* | Non-authored files (`src/generated/**`, `migrations/**`, `vendor/**`). Always reported in output (`Ignored: N file(s)`). | Never use to hide hand-written code or legacy tech debt, and don't place it inside `.complexity/`. |
 | **`accepted:`** (`cx policy waive`) | Permanent, intentional architectural tradeoffs backed by a `reason` (and optional `adr:`). Tracked honestly in `waived` debt. | Never use to park temporary cleanup you plan to pay down later. |
 | **`deferred:`** (`cx policy defer`) | Breaking brownfield debt into named, prioritized (`p0`–`p3`), optionally expiring (`YYYY-MM-DD`) cleanup bundles. | Never use for permanent tradeoffs or generated code. |
 

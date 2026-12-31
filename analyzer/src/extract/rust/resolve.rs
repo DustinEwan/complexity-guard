@@ -31,16 +31,16 @@ fn rust_child_module_prefix(id: &str) -> Option<String> {
     id.strip_suffix(".rs").map(|stem| format!("{stem}/"))
 }
 
-pub(crate) fn collect_rust_descendant_refs(
+pub(crate) fn collect_rust_descendant_refs<'a>(
     id: &str,
     m: &ExtractedModule,
-    extracted: &BTreeMap<String, ExtractedModule>,
+    extracted: &BTreeMap<&'a str, &'a ExtractedModule>,
 ) -> Vec<String> {
     let Some(prefix) = rust_child_module_prefix(id) else {
         return Vec::new();
     };
     let mut desc_idents: BTreeSet<&str> = BTreeSet::new();
-    for (other_id, om) in extracted {
+    for (&other_id, &om) in extracted {
         if other_id == id || om.language != Language::Rust || !other_id.starts_with(&prefix) {
             continue;
         }

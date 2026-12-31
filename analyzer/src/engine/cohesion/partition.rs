@@ -1,5 +1,153 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap};
+
+/// Compact Tarjan-SCC + bitset transitive reachability matrix (`O((V + E) + C * V / 64)`),
+/// replacing `O(V * (V + E))` dense BFS on large packages/directories.
+pub(crate) struct BitReachability {
+    words: usize,
+    bits: Vec<u64>,
+}
+
+impl BitReachability {
+    pub(crate) fn compute(n: usize, adj: &[Vec<usize>]) -> Self {
+        let words = n.div_ceil(64);
+        if n == 0 {
+            return Self {
+                words: 0,
+                bits: Vec::new(),
+            };
+        }
+        let (comp_of, comps) = tarjan_scc_indices(n, adj);
+        let c_count = comps.len();
+        let mut comp_bits = vec![0u64; c_count * words];
+        // Tarjan emits SCCs in reverse topological order (sinks first), so iterating
+        // `0..c_count` computes exact transitive bitset reachability in a single linear pass!
+        for (cid, members) in comps.iter().enumerate() {
+            let base = cid * words;
+            for &u in members {
+                comp_bits[base + (u / 64)] |= 1u64 << (u % 64);
+            }
+            for &u in members {
+                for &v in &adj[u] {
+                    let vc = comp_of[v];
+                    if vc != cid {
+                        let vbase = vc * words;
+                        for w in 0..words {
+                            comp_bits[base + w] |= comp_bits[vbase + w];
+                        }
+                    }
+                }
+            }
+        }
+        let mut bits = vec![0u64; n * words];
+        for u in 0..n {
+            let src = comp_of[u] * words;
+            let dst = u * words;
+            bits[dst..dst + words].copy_from_slice(&comp_bits[src..src + words]);
+        }
+        Self { words, bits }
+    }
+
+    #[inline]
+    pub(crate) fn reaches(&self, u: usize, v: usize) -> bool {
+        (self.bits[u * self.words + (v / 64)] & (1u64 << (v % 64))) != 0
+    }
+}
+
+pub(crate) fn tarjan_scc_indices(n: usize, adj: &[Vec<usize>]) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let mut index = 0usize;
+    let mut indices = vec![usize::MAX; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut stack = Vec::new();
+    let mut comp_of = vec![0usize; n];
+    let mut comps = Vec::new();
+
+    for start in 0..n {
+        if indices[start] != usize::MAX {
+            continue;
+        }
+        tarjan_iterative(
+            start,
+            adj,
+            &mut index,
+            &mut indices,
+            &mut lowlink,
+            &mut on_stack,
+            &mut stack,
+            &mut comp_of,
+            &mut comps,
+        );
+    }
+    (comp_of, comps)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tarjan_iterative(
+    start: usize,
+    adj: &[Vec<usize>],
+    index: &mut usize,
+    indices: &mut [usize],
+    lowlink: &mut [usize],
+    on_stack: &mut [bool],
+    stack: &mut Vec<usize>,
+    comp_of: &mut [usize],
+    comps: &mut Vec<Vec<usize>>,
+) {
+    let mut frames: Vec<(usize, usize)> = vec![(start, 0)];
+    indices[start] = *index;
+    lowlink[start] = *index;
+    *index += 1;
+    stack.push(start);
+    on_stack[start] = true;
+
+    while let Some((v, next_i)) = frames.last_mut() {
+        let cur = *v;
+        if *next_i < adj[cur].len() {
+            let w = adj[cur][*next_i];
+            *next_i += 1;
+            if indices[w] == usize::MAX {
+                indices[w] = *index;
+                lowlink[w] = *index;
+                *index += 1;
+                stack.push(w);
+                on_stack[w] = true;
+                frames.push((w, 0));
+            } else if on_stack[w] && indices[w] < lowlink[cur] {
+                lowlink[cur] = indices[w];
+            }
+        } else {
+            let finished = cur;
+            frames.pop();
+            if let Some(&(parent, _)) = frames.last() {
+                lowlink[parent] = lowlink[parent].min(lowlink[finished]);
+            }
+            if lowlink[finished] == indices[finished] {
+                pop_scc_component(finished, on_stack, stack, comp_of, comps);
+            }
+        }
+    }
+}
+
+fn pop_scc_component(
+    root: usize,
+    on_stack: &mut [bool],
+    stack: &mut Vec<usize>,
+    comp_of: &mut [usize],
+    comps: &mut Vec<Vec<usize>>,
+) {
+    let cid = comps.len();
+    let mut members = Vec::new();
+    while let Some(w) = stack.pop() {
+        on_stack[w] = false;
+        comp_of[w] = cid;
+        members.push(w);
+        if w == root {
+            break;
+        }
+    }
+    comps.push(members);
+}
 
 /// Weighted dependency graph mirroring `PartitionGraph` in `formal/CodeComplexity/Models/Cohesion.lean`.
 ///
@@ -29,8 +177,8 @@ pub(crate) struct PartitionOutcome {
 }
 
 impl PartitionGraph {
-    /// Transitive reachability matrix `reaches[u][v]` along directed edges in `self.edges`.
-    fn compute_reachability(&self) -> Vec<Vec<bool>> {
+    /// Transitive reachability via Tarjan SCC + bitset DP (`O(V + E + C*V/64)`).
+    fn compute_reachability(&self) -> BitReachability {
         let n = self.ids.len();
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         for &(u, v, _) in &self.edges {
@@ -38,25 +186,12 @@ impl PartitionGraph {
                 adj[u].push(v);
             }
         }
-        let mut reaches = vec![vec![false; n]; n];
-        for start in 0..n {
-            reaches[start][start] = true;
-            let mut q = VecDeque::from([start]);
-            while let Some(u) = q.pop_front() {
-                for &v in &adj[u] {
-                    if !reaches[start][v] {
-                        reaches[start][v] = true;
-                        q.push_back(v);
-                    }
-                }
-            }
-        }
-        reaches
+        BitReachability::compute(n, &adj)
     }
 
     /// Exact `coLocationCost` matching Lean `PartitionGraph.coLocationCost`:
     /// sums `demand[u] * exposure[v]` over distinct same-cluster unrelated pairs `(u, v)`.
-    pub(crate) fn co_location_cost(&self, part: &[usize], reaches: &[Vec<bool>]) -> u64 {
+    pub(crate) fn co_location_cost(&self, part: &[usize], reaches: &BitReachability) -> u64 {
         let n = self.ids.len();
         let mut total: u128 = 0;
         for u in 0..n {
@@ -65,7 +200,7 @@ impl PartitionGraph {
                 continue;
             }
             for v in 0..n {
-                if u != v && part[u] == part[v] && !reaches[u][v] && !reaches[v][u] {
+                if u != v && part[u] == part[v] && !reaches.reaches(u, v) && !reaches.reaches(v, u) {
                     total += du * (self.exposure[v] as u128);
                 }
             }
@@ -97,7 +232,7 @@ impl PartitionGraph {
     }
 
     /// Total partitioning cost matching Lean `PartitionGraph.partitionCost`.
-    pub(crate) fn partition_cost(&self, part: &[usize], reaches: &[Vec<bool>]) -> u64 {
+    pub(crate) fn partition_cost(&self, part: &[usize], reaches: &BitReachability) -> u64 {
         self.co_location_cost(part, reaches)
             .saturating_add(self.cut_cost(part))
             .saturating_add(self.ceremony_cost(part))
@@ -148,7 +283,7 @@ impl PartitionGraph {
         })
     }
 
-    fn agglomerative_merge(&self, reaches: &[Vec<bool>]) -> Vec<usize> {
+    fn agglomerative_merge(&self, reaches: &BitReachability) -> Vec<usize> {
         let n = self.ids.len();
         let mut coloc = self.build_coloc_matrix(reaches);
         let mut cut = self.build_cut_matrix();
@@ -188,12 +323,12 @@ impl PartitionGraph {
         part
     }
 
-    fn build_coloc_matrix(&self, reaches: &[Vec<bool>]) -> Vec<u128> {
+    fn build_coloc_matrix(&self, reaches: &BitReachability) -> Vec<u128> {
         let n = self.ids.len();
         let mut mat = vec![0u128; n * n];
         for u in 0..n {
             for v in (u + 1)..n {
-                if !reaches[u][v] && !reaches[v][u] {
+                if !reaches.reaches(u, v) && !reaches.reaches(v, u) {
                     let pair = (self.demand[u] as u128) * (self.exposure[v] as u128)
                         + (self.demand[v] as u128) * (self.exposure[u] as u128);
                     mat[u * n + v] = pair;
@@ -216,7 +351,7 @@ impl PartitionGraph {
         mat
     }
 
-    fn refine_single_moves(&self, part: &mut [usize], reaches: &[Vec<bool>]) {
+    fn refine_single_moves(&self, part: &mut [usize], reaches: &BitReachability) {
         let n = part.len();
         if n > 100 {
             return;

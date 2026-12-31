@@ -7,18 +7,29 @@ use crate::extract::symbols::{
 };
 use crate::ir::{Language, SymbolKind};
 use anyhow::{Context, Result};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use tree_sitter::{Node, Parser};
 
+thread_local! {
+    static PYTHON_PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
+}
+
 pub(crate) fn parse_python(path: &str, source: &str) -> Result<ExtractedModule> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_python::LANGUAGE.into())
-        .context("failed to load Python grammar")?;
-    let tree = parser
-        .parse(source, None)
-        .with_context(|| format!("tree-sitter failed to parse {path}"))?;
+    let tree = PYTHON_PARSER.with(|cell| -> Result<tree_sitter::Tree> {
+        let mut opt = cell.borrow_mut();
+        if opt.is_none() {
+            let mut p = Parser::new();
+            p.set_language(&tree_sitter_python::LANGUAGE.into())
+                .context("failed to load Python grammar")?;
+            *opt = Some(p);
+        }
+        opt.as_mut()
+            .unwrap()
+            .parse(source, None)
+            .with_context(|| format!("tree-sitter failed to parse {path}"))
+    })?;
 
     let mut stats = WalkStats::default();
     walk_python(tree.root_node(), source.as_bytes(), &mut stats);
@@ -218,8 +229,8 @@ fn find_child_of_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     node.children(&mut cursor).find(|c| c.kind() == kind)
 }
 
-pub(crate) fn collect_python_imported_symbols(
-    extracted: &BTreeMap<String, ExtractedModule>,
+pub(crate) fn collect_python_imported_symbols<'a>(
+    extracted: &BTreeMap<&'a str, &'a ExtractedModule>,
 ) -> BTreeSet<String> {
     let mut syms: BTreeSet<String> = BTreeSet::new();
     for m in extracted.values().filter(|m| m.language == Language::Python) {

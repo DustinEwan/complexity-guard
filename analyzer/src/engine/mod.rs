@@ -1,18 +1,15 @@
 pub mod cohesion;
 pub mod detect;
-pub mod explain;
 pub mod graph;
 pub mod layout;
-pub mod partition;
 pub mod query;
-pub mod symbol_cohesion;
 pub mod trace;
 pub mod traceability;
 pub mod transform;
 pub mod verification;
 
-pub use explain::explain_cohesion;
-pub use symbol_cohesion::total_intra_module_colocation;
+pub use cohesion::explain::explain_cohesion;
+pub use cohesion::symbol::total_intra_module_colocation;
 pub use graph::{
     arch_cost, multi_axis_cost, propagated_volatility, reachable_nodes,
     strongly_connected_components, unified_multi_axis_cost,
@@ -30,7 +27,7 @@ use crate::config::{
 use crate::engine::cohesion::{
     detect_mixed_responsibility_directories, detect_mixed_responsibility_requirements,
 };
-use crate::engine::symbol_cohesion::detect_mixed_responsibility_modules;
+use crate::engine::cohesion::symbol::detect_mixed_responsibility_modules;
 use crate::engine::detect::{
     detect_complex_symbols, detect_cyclic_sccs, detect_dead_modules, detect_dead_symbols,
     detect_hybrid_reexports, detect_shallow_ports,
@@ -67,6 +64,23 @@ pub fn analyze(
     analyze_with_options(ir, spec, map, policy, AnalyzeOptions::default())
 }
 
+/// Clone only the production stratum of `ir` for the sequential `ReductionChain`
+/// (`analyze_test_stratum` reads `ir.test_nodes` / `ir.test_roots` directly from `&ir`).
+fn clone_prod_ir(ir: &ComplexityIr) -> ComplexityIr {
+    ComplexityIr {
+        schema_version: ir.schema_version.clone(),
+        root: ir.root.clone(),
+        boundary_mode: ir.boundary_mode,
+        confidence: ir.confidence,
+        roots: ir.roots.clone(),
+        ops_cost: ir.ops_cost,
+        ignored_files: ir.ignored_files,
+        nodes: ir.nodes.clone(),
+        test_roots: Vec::new(),
+        test_nodes: Vec::new(),
+    }
+}
+
 /// Run the full certified analysis with explicit `AnalyzeOptions` (`as_of`, `focus_bundle`).
 ///
 /// Findings are constructed along a sequential **composable `ReductionChain`** so savings
@@ -93,7 +107,7 @@ pub fn analyze_with_options(
     let accepted_ids = &effective.all_active_ids;
     let mapped_targets: HashSet<&str> = map.mappings.iter().map(|m| m.target.as_str()).collect();
 
-    let mut working = ir.clone();
+    let mut working = clone_prod_ir(ir);
     let mut findings: Vec<CertifiedFinding> = Vec::new();
     let mut protected_ports: Vec<String> = Vec::new();
 

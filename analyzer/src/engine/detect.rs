@@ -35,14 +35,18 @@ pub(crate) fn detect_dead_modules(
             rev_deps.entry(dep.clone()).or_default().push(n.id.clone());
         }
     }
+    let mut node_idx: HashMap<String, usize> = working
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.clone(), i))
+        .collect();
 
     let mut removed: HashSet<String> = HashSet::new();
     for dead_id in dead_candidates {
-        let has_live_caller = rev_deps
-            .get(&dead_id)
-            .is_some_and(|cs| cs.iter().any(|c| c != &dead_id && alive.contains(c)));
-        let savings = if !has_live_caller {
-            exact_zero_indeg_removal_savings(working, &dead_id, &alive, &eff_vol)
+        let has_leaky_caller = has_alive_leaky_caller(working, &node_idx, &rev_deps, &alive, &dead_id);
+        let savings = if !has_leaky_caller {
+            exact_non_leaky_removal_savings(working, &node_idx, &rev_deps, &dead_id, &alive, &eff_vol)
         } else {
             flush_removed_nodes(working, &mut removed);
             let before = arch_cost(working);
@@ -51,6 +55,12 @@ pub(crate) fn detect_dead_modules(
             if after < before {
                 *working = after_ir;
                 eff_vol = propagated_volatility(working);
+                node_idx = working
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (n.id.clone(), i))
+                    .collect();
             }
             before.saturating_sub(after)
         };
@@ -68,12 +78,30 @@ pub(crate) fn detect_dead_modules(
                 ),
             });
             alive.remove(&dead_id);
-            if !has_live_caller {
+            if !has_leaky_caller {
                 removed.insert(dead_id);
             }
         }
     }
     flush_removed_nodes(working, &mut removed);
+}
+
+fn has_alive_leaky_caller(
+    working: &ComplexityIr,
+    node_idx: &HashMap<String, usize>,
+    rev_deps: &HashMap<String, Vec<String>>,
+    alive: &HashSet<String>,
+    dead_id: &str,
+) -> bool {
+    rev_deps.get(dead_id).is_some_and(|cs| {
+        cs.iter().any(|c| {
+            c != dead_id
+                && alive.contains(c)
+                && node_idx
+                    .get(c)
+                    .is_some_and(|&idx| working.nodes[idx].leaky)
+        })
+    })
 }
 
 fn flush_removed_nodes(working: &mut ComplexityIr, removed: &mut HashSet<String>) {
@@ -88,28 +116,43 @@ fn flush_removed_nodes(working: &mut ComplexityIr, removed: &mut HashSet<String>
     removed.clear();
 }
 
-fn exact_zero_indeg_removal_savings(
+/// Exact `O(deg(d))` ArchGraph removal delta when no still-alive caller of `dead_id` is leaky
+/// (removing `dead_id` cannot alter any other alive node's `eff_vol`).
+fn exact_non_leaky_removal_savings(
     working: &ComplexityIr,
+    node_idx: &HashMap<String, usize>,
+    rev_deps: &HashMap<String, Vec<String>>,
     dead_id: &str,
     alive: &HashSet<String>,
     eff_vol: &HashMap<String, u64>,
 ) -> u64 {
-    let Some(node) = working.nodes.iter().find(|n| n.id == dead_id) else {
+    let Some(&idx) = node_idx.get(dead_id) else {
         return 0;
     };
-    let node_map: HashMap<&str, &IrNode> =
-        working.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let node = &working.nodes[idx];
     let outgoing: u64 = node
         .deps
         .iter()
         .filter(|d| d.as_str() != dead_id && alive.contains(d.as_str()))
-        .filter_map(|d| node_map.get(d.as_str()))
+        .filter_map(|d| node_idx.get(d.as_str()).map(|&i| &working.nodes[i]))
         .map(|t| {
             t.surface
                 .saturating_add(eff_vol.get(&t.id).copied().unwrap_or(0))
         })
         .fold(0u64, |a, b| a.saturating_add(b));
-    node.impl_cost.saturating_add(outgoing)
+    let incoming_callers = rev_deps
+        .get(dead_id)
+        .map_or(0u64, |cs| {
+            cs.iter()
+                .filter(|c| c.as_str() != dead_id && alive.contains(c.as_str()))
+                .count() as u64
+        });
+    let self_edge_cost = node
+        .surface
+        .saturating_add(eff_vol.get(dead_id).copied().unwrap_or(0));
+    node.impl_cost
+        .saturating_add(outgoing)
+        .saturating_add(incoming_callers.saturating_mul(self_edge_cost))
 }
 
 pub(crate) fn detect_shallow_ports(

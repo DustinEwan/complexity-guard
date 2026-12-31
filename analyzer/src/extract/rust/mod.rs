@@ -9,21 +9,32 @@ use crate::extract::symbols::{
 };
 use crate::ir::{Language, ProtectedAspect, SymbolKind};
 use anyhow::{Context, Result};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser};
+
+thread_local! {
+    static RUST_PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
+}
 
 pub(crate) fn parse_rust(
     path: &str,
     source: &str,
     in_test_file: bool,
 ) -> Result<ExtractedModule> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .context("failed to load Rust grammar")?;
-    let tree = parser
-        .parse(source, None)
-        .with_context(|| format!("tree-sitter failed to parse {path}"))?;
+    let tree = RUST_PARSER.with(|cell| -> Result<tree_sitter::Tree> {
+        let mut opt = cell.borrow_mut();
+        if opt.is_none() {
+            let mut p = Parser::new();
+            p.set_language(&tree_sitter_rust::LANGUAGE.into())
+                .context("failed to load Rust grammar")?;
+            *opt = Some(p);
+        }
+        opt.as_mut()
+            .unwrap()
+            .parse(source, None)
+            .with_context(|| format!("tree-sitter failed to parse {path}"))
+    })?;
 
     let mut stats = WalkStats::default();
     walk_rust(tree.root_node(), source.as_bytes(), !in_test_file, &mut stats);
