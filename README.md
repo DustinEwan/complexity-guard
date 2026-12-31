@@ -50,6 +50,48 @@ Add `cx mcp` to any MCP-compatible client:
   - Useful abstraction boundaries (interfaces/adapters that reduce fan-in, hide internals, or insulate callers from high-churn dependencies)
   - Cross-layer requirements explicitly delegated to infrastructure outside this repo
 
+## Real-World Case Study
+
+Most codebases don't become hard to navigate all at once—they drift. A folder that started with five files quietly grows to fifty; a module absorbs a second unrelated concern because it's convenient; a test suite ends up verifying half the app in a single file. Traditional linters either ignore these structural problems or enforce arbitrary caps ("no file over 300 lines") that punish legitimately hard code.
+
+ComplexityGuard works as a **tradeoff optimizer** instead. It weighs the distraction of keeping unrelated concerns together against the wiring overhead of splitting them apart, showing *when* a change actually pays for itself—whether that means splitting a tangled file, organizing a flat folder by feature, or merging an over-split helper back into its only caller.
+
+Historically, tying a codebase's structure to an explicit requirements spec and symbol map would have been too tedious for a development team to keep up to date by hand. **Coding agents change that equation:** keeping `.complexity/{spec,map,policy}.yaml` current is trivial for an agent, and in return both the team and the agent get an objective map of what every module exists for and when structure is drifting—as the results below demonstrate.
+
+We ran ComplexityGuard (`allowance: 0`, zero waivers, zero `.complexityignore` exclusions) on an existing **~18k LOC production TypeScript web application** using a Hexagonal architecture (`core/`, `ports/`, `adapters/`, `entrypoints/`, plus 364 automated tests):
+
+| Metric | Before | After | Change |
+|---|---:|---:|---:|
+| **Total Structural Cost** | `80,401` | **`44,000`** | **`-45.3%`** (`-36,401`) |
+| **Intra-Module Co-Location** | `61,119` | **`25,075`** | **`-59.0%`** (`-36,044`) |
+| **Inter-Module Arch Cost** | `19,282` | **`18,925`** | **`-1.9%`** (`-357`) |
+| **Findings Resolved** | `49` | **`0`** | **`100%`** (`0` waivers) |
+
+- **Flat kitchen sinks → domain-sliced architecture:** Reorganized flat `adapters/` (53 files), `core/`, `ports/`, and `tests/` (80 files) into 68 cohesive feature subdirectories while **lowering** inter-module Arch Cost below baseline.
+- **Two-sided optimization:** Split 8 mixed-responsibility production modules (including wide port "God-Contracts") and 7 monolithic test suites, while **merging 3 over-fragmented private modules** back into their sole callers and decomposing 25 high-cognitive functions (`cog > 20`).
+- **Zero regressions & Lean-verified:** All **364 unit tests** and `tsc --noEmit` passed cleanly, and the native Lean 4 verifier (`cx verify-lean`) independently confirmed all `116` production modules, `94` live test suites, and `28` directory `PartitionGraph`s (`dead_weight=0`, `shallow_ports=0`).
+
+For example, `cx` flagged the flat `adapters/` folder from its dependency clusters alone—no arbitrary file-count cap—and guided it into a domain-sliced layout while actually *reducing* cross-file coupling:
+
+```text
+BEFORE (master): 53 flat files                 AFTER: 11 cohesive feature subdirectories
+──────────────────────────────────────────     ──────────────────────────────────────────
+adapters/                                      adapters/
+├── auth.ts                                    ├── automation/      (execution/, persistence/)
+├── automation-api.ts                          ├── billing/         (gateway/, persistence/)
+├── automation-run-executor.ts                 ├── checks/          (5 files)
+├── automation-webhook-api.ts                  ├── decisions/       (1 file)
+├── billing-api.ts                             ├── http/            (6 files)
+├── billing-write-lease.ts                     ├── identity/        (4 files)
+├── check-history-api.ts                       ├── infrastructure/
+├── ... (46 more flat files)                   ├── rules/           (2 files)
+                                               ├── trackers/        (credentials/, sources/, persistence/)
+                                               ├── web/             (2 files)
+                                               └── workflows/       (evaluation/, stores/)
+```
+
+Read the full anonymized breakdown in [docs/case-study-brownfield-typescript.md](docs/case-study-brownfield-typescript.md) for the complete before/after exhibits—including splitting a 1,212-line port "God-Contract", untangling a 190-line state machine, merging an over-fragmented single-caller file, and breaking up a 1,185-line test monolith.
+
 ## Scope Boundary: Complexity vs. Correctness
 
 **Correctness** and **unnecessary complexity** are independent questions:
@@ -72,7 +114,35 @@ ComplexityGuard focuses strictly on two questions and leaves correctness to test
 
 - **`.complexity/spec.yaml`** — What the software must do (zero file paths). Supports composable requirement packs (`imports: [std/hipaa, std/multi-tenant]`) and dot-delimited requirement hierarchies (`auth`, `auth.totp`). Removing a requirement automatically retires it, flagging any code or feature flag that only existed for it.
 - **`.complexity/map.yaml`** — Connects each requirement to either explicit code targets in `mappings` (`src/service.ts::searchBooks` or a module path—no wildcards) or another system layer in `delegated` (justifying zero local code). Unmapped requirements, orphaned mappings, and code unreachable from any mapped target all fail the check.
-- **`.complexity/policy.yaml`** — Sets the debt allowance (`0` for a strict ratchet), per-function readability caps (`max_cognitive`, `max_cyclomatic`), and any explicitly approved waivers (`accepted`).
+- **`.complexity/policy.yaml`** — Sets the debt allowance (`0` for a strict ratchet), per-function readability caps (`max_cognitive`, `max_cyclomatic`), permanent waivers (`accepted`), and scheduled cleanup bundles (`deferred`).
+
+## Managing Adoption & Deferment
+
+Adopting a strict complexity gate on an existing repository can surface dozens of findings at once. ComplexityGuard provides **three distinct tools**, each with one job:
+
+| Mechanism | When to use it | When **not** to use it |
+|---|---|---|
+| **`.complexityignore`** | Non-authored files (`src/generated/**`, `migrations/**`, `vendor/**`). Always reported in output (`Ignored: N file(s)`). | Never use to hide hand-written code or legacy tech debt. |
+| **`accepted:`** (`cx policy waive`) | Permanent, intentional architectural tradeoffs backed by a `reason` (and optional `adr:`). Tracked honestly in `waived` debt. | Never use to park temporary cleanup you plan to pay down later. |
+| **`deferred:`** (`cx policy defer`) | Breaking brownfield debt into named, prioritized (`p0`–`p3`), optionally expiring (`YYYY-MM-DD`) cleanup bundles. | Never use for permanent tradeoffs or generated code. |
+
+**How `deferred:` bundles keep the ratchet honest:**
+
+- **Frozen exact finding IDs (zero silent new debt):** `cx policy defer` accepts `--match` globs, `--kind`, or `--req` filters as selection shortcuts, then freezes the **exact matching finding IDs** into `.complexity/policy.yaml`. Any new complexity introduced later fails CI immediately—even inside a deferred file or folder.
+- **Hard-fail on expiration:** Once `today > expires`, the bundle lapses and fails the policy gate until the findings are fixed or the expiry is explicitly extended in a reviewed PR. Use `--as-of YYYY-MM-DD` with `cx analyze` or `cx diff` for deterministic date checks.
+- **Focused burn-down & ratchet tightening:** Work through one bundle at a time with `cx analyze --focus <bundle_id>` (which temporarily makes only that bundle actionable while keeping others deferred), then run `cx policy prune` to remove resolved finding IDs and drop empty bundles.
+
+```bash
+# Group legacy billing findings into a dated p1 cleanup bundle
+cx policy defer legacy-billing --match "src/billing/**" --priority p1 --expires 2026-09-01 \
+  --reason "Decompose billing adapters after Q3 checkout migration"
+
+# Work through just that bundle while keeping other deferred bundles out of the way
+cx analyze --focus legacy-billing --check
+
+# Tighten the ratchet once findings are fixed
+cx policy prune
+```
 
 ## CLI & MCP Usage (`analyzer/`)
 
@@ -120,7 +190,7 @@ complexity-guard/
 ├── packs/           # Reusable requirement packs (hipaa, multi-tenant, high-availability)
 ├── schema/          # Shared JSON schemas for ComplexityIR and .complexity/{spec,map,policy}.yaml
 ├── skills/cx/       # Agent Skill (`SKILL.md`) teaching coding agents how to use `cx`
-├── docs/            # Interactive agent setup runbook (`agent-setup.md`)
+├── docs/            # Interactive agent setup runbook (`agent-setup.md`) & brownfield case study
 ├── AGENTS.md        # Concise agent quick reference
 └── README.md
 ```
@@ -129,7 +199,7 @@ complexity-guard/
 
 The analyzer's rules are derived from a machine-checked **Lean 4 + Mathlib** specification (zero `sorry`) rather than ad-hoc heuristics:
 
-- **`CodeComplexity/`** — general theory: `Core` (intrinsic/extrinsic definitions, requirement retirement), `Boundary` (observation boundaries, 3-way decomposition), `Refinement` (SLAs and non-determinism), `Witness` (sound zero-false-positive reductions), `Delta` (diff accounting), `Decomposition` (hierarchical `own` + child rollups, cross-layer delegation, shared reuse), `MultiAxis` (Pareto tradeoffs across code/ops/cognitive axes), `Policy` (composable reduction chains, waivers, ratchets, separation of certified debt vs. readability checks), and reusable models in `Models/{CallGraph,StateMachine,Architecture,Cohesion}.lean`.
+- **`CodeComplexity/`** — general theory: `Core` (intrinsic/extrinsic definitions, requirement retirement), `Boundary` (observation boundaries, 3-way decomposition), `Refinement` (SLAs and non-determinism), `Witness` (sound zero-false-positive reductions), `Delta` (diff accounting), `Decomposition` (hierarchical `own` + child rollups, cross-layer delegation, shared reuse), `MultiAxis` (Pareto tradeoffs across code/ops/cognitive axes), `Policy` (composable reduction chains, waivers, scheduled deferment bundles, three-way debt conservation, separation of certified debt vs. readability checks), and reusable models in `Models/{CallGraph,StateMachine,Architecture,Cohesion,Unified,Verification}.lean`.
 - **`Examples/`** — concrete exercises validating the general theorems (`Coupling`, `BoundaryBlindness`, `LibraryCatalog`, `RedundantStates`, `HexagonalPort`, `FeatureFlagLifecycle`, `ResponsibilityCohesion`).
 
 ```bash
