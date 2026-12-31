@@ -293,6 +293,32 @@ pub fn extract_repo(
     Ok(out.ir)
 }
 
+/// Extract a `ComplexityIr` from `snapshot_root` while sourcing Git churn/leakiness history
+/// from `git_repo_root` at `git_ref` (used for accurate Git-ref `cx diff` comparisons).
+pub fn extract_repo_at_ref(
+    snapshot_root: &Path,
+    git_repo_root: &Path,
+    git_ref: Option<&str>,
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+) -> Result<ComplexityIr> {
+    let canonical_root = snapshot_root
+        .canonicalize()
+        .unwrap_or_else(|_| snapshot_root.to_path_buf());
+    let (scanned, _manifests, ops_cost) = scan_repo_files(&canonical_root);
+    let mut ephemeral = RepoCache::default();
+    let (extracted, _) = extract_modules_incremental(&scanned, &mut ephemeral)?;
+    let git_signals = GitSignals::collect_at_ref(git_repo_root, git_ref, 200);
+    Ok(build_ir(
+        &canonical_root,
+        &extracted,
+        ops_cost,
+        &git_signals,
+        spec,
+        map,
+    ))
+}
+
 fn build_ir(
     canonical_root: &Path,
     extracted: &BTreeMap<String, ExtractedModule>,
@@ -353,6 +379,32 @@ fn build_ir(
             &go_project,
             &go_index,
         );
+        let direct_import_deps = resolve_imports(
+            id,
+            m.language,
+            &m.raw_direct_imports,
+            &all_ids,
+            rust_crate_name.as_deref(),
+            &ts_project,
+            &go_project,
+            &go_index,
+        );
+        let reexport_raws: Vec<String> =
+            m.reexport_counts.iter().map(|(raw, _)| raw.clone()).collect();
+        let reexport_targets = if m.is_reexport_barrel || reexport_raws.is_empty() {
+            Vec::new()
+        } else {
+            resolve_imports(
+                id,
+                m.language,
+                &reexport_raws,
+                &all_ids,
+                rust_crate_name.as_deref(),
+                &ts_project,
+                &go_project,
+                &go_index,
+            )
+        };
         let mut volatility = git_signals.volatility_for(id);
         let leaky = m.is_reexport_barrel || git_signals.is_leaky(id, &deps);
         let mut protected: BTreeSet<ProtectedAspect> =
@@ -392,10 +444,15 @@ fn build_ir(
             top_level_external_refs: m.top_level_external_refs.clone(),
             is_reexport_barrel: m.is_reexport_barrel,
             declared_idents: m.declared_idents.clone(),
+            local_declared_idents: m.local_declared_idents.clone(),
+            reexport_targets,
+            direct_import_deps,
+            reexport_surface: 0,
+            reexport_impl_cost: if m.is_reexport_barrel { 0 } else { m.reexport_stmts },
         });
     }
 
-    propagate_barrel_surfaces(
+    propagate_reexport_surfaces(
         &mut nodes,
         extracted,
         &all_ids,
@@ -419,18 +476,18 @@ fn build_ir(
     }
 }
 
-fn propagate_barrel_surfaces(
-    nodes: &mut [IrNode],
+#[allow(clippy::too_many_arguments)]
+fn collect_reexport_target_counts(
     extracted: &BTreeMap<String, ExtractedModule>,
     all_ids: &BTreeSet<String>,
     rust_crate_name: Option<&str>,
     ts_project: &TsProject,
     go_project: &GoProject,
     go_index: &GoPackageIndex,
-) {
-    let mut barrel_target_counts: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+) -> BTreeMap<String, BTreeMap<String, u64>> {
+    let mut out: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     for (id, m) in extracted {
-        if !m.is_reexport_barrel {
+        if m.reexport_counts.is_empty() {
             continue;
         }
         let mut counts: BTreeMap<String, u64> = BTreeMap::new();
@@ -452,25 +509,58 @@ fn propagate_barrel_surfaces(
                     .or_insert(*cnt);
             }
         }
-        barrel_target_counts.insert(id.clone(), counts);
+        if !counts.is_empty() {
+            out.insert(id.clone(), counts);
+        }
     }
-    if barrel_target_counts.is_empty() {
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn propagate_reexport_surfaces(
+    nodes: &mut [IrNode],
+    extracted: &BTreeMap<String, ExtractedModule>,
+    all_ids: &BTreeSet<String>,
+    rust_crate_name: Option<&str>,
+    ts_project: &TsProject,
+    go_project: &GoProject,
+    go_index: &GoPackageIndex,
+) {
+    let reexport_target_counts = collect_reexport_target_counts(
+        extracted,
+        all_ids,
+        rust_crate_name,
+        ts_project,
+        go_project,
+        go_index,
+    );
+    if reexport_target_counts.is_empty() {
         return;
     }
 
-    // Fixpoint pass (handles stacked barrels like state-machine.ts -> checkout.ts -> leaf.ts)
-    // so re-export barrels cannot claim fake surface compression while passing symbols verbatim.
+    let base_surface: BTreeMap<String, u64> =
+        nodes.iter().map(|n| (n.id.clone(), n.surface)).collect();
+
+    // Fixpoint pass (handles stacked barrels and hybrid re-exporters) so pass-through
+    // re-exports cannot claim fake surface compression while forwarding symbols verbatim.
     for _ in 0..6 {
         let snap_surface: BTreeMap<String, u64> =
             nodes.iter().map(|n| (n.id.clone(), n.surface)).collect();
         let mut changed = false;
         for node in nodes.iter_mut() {
-            let Some(tcounts) = barrel_target_counts.get(&node.id) else {
+            let Some(tcounts) = reexport_target_counts.get(&node.id) else {
                 continue;
             };
             let pass_through = compute_barrel_pass_through(tcounts, &snap_surface, extracted);
-            if pass_through > node.surface {
-                node.surface = pass_through;
+            let base = base_surface.get(&node.id).copied().unwrap_or(node.surface);
+            let target_surface = if node.is_reexport_barrel {
+                base.max(pass_through)
+            } else {
+                node.reexport_surface = pass_through;
+                base.saturating_add(pass_through)
+            };
+            if target_surface != node.surface {
+                node.surface = target_surface;
                 changed = true;
             }
         }

@@ -1,7 +1,7 @@
 use crate::config::ComplexityPolicy;
-use crate::engine::graph::{
-    arch_cost, inline_port, is_inlineable_port, propagated_volatility, remove_node,
-    strongly_connected_components,
+use crate::engine::graph::{arch_cost, propagated_volatility, strongly_connected_components};
+use crate::engine::transform::{
+    bypass_reexports, inline_port, is_bypassable_reexporter, is_inlineable_port, remove_node,
 };
 use crate::ir::{CertifiedFinding, ComplexityIr, Confidence, FindingKind, IrNode, NodeRole};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -151,6 +151,47 @@ pub(crate) fn detect_shallow_ports(
             *working = inlined_ir;
         } else {
             protected_ports.push(port_id);
+        }
+    }
+}
+
+/// Detect hybrid "half-barrel" concrete modules carrying pass-through re-exports
+/// (`bypassReexportsReduction` in `formal/CodeComplexity/Models/Architecture.lean`).
+pub(crate) fn detect_hybrid_reexports(
+    working: &mut ComplexityIr,
+    accepted_ids: &HashSet<&str>,
+    confidence: Confidence,
+    findings: &mut Vec<CertifiedFinding>,
+) {
+    let candidates: Vec<(String, usize)> = working
+        .nodes
+        .iter()
+        .filter(|n| is_bypassable_reexporter(working, &n.id))
+        .map(|n| (n.id.clone(), n.reexport_targets.len()))
+        .collect();
+
+    for (node_id, target_count) in candidates {
+        if !is_bypassable_reexporter(working, &node_id) {
+            continue;
+        }
+        let before = arch_cost(working);
+        let bypassed_ir = bypass_reexports(working, &node_id);
+        let after = arch_cost(&bypassed_ir);
+        if after < before {
+            let savings = before - after;
+            let fid = format!("reexport-bypass:{node_id}");
+            findings.push(CertifiedFinding {
+                accepted: accepted_ids.contains(fid.as_str()),
+                id: fid,
+                kind: FindingKind::PassThroughReexport,
+                node_id: node_id.clone(),
+                savings,
+                confidence,
+                reason: format!(
+                    "Module '{node_id}' mixes local code with pass-through re-exports from {target_count} module(s); importing directly from defining modules lowers arch_cost from {before} to {after} (saves {savings})."
+                ),
+            });
+            *working = bypassed_ir;
         }
     }
 }

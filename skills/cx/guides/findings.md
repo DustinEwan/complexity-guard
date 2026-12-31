@@ -18,6 +18,9 @@
   - Run `cx explain-boundary <node_id>` (or MCP `explain_boundary`) first.
   - Useful abstraction boundaries (interfaces/adapters that reduce fan-in, hide wide surfaces, or isolate high-churn dependencies) and `OpenWorld` package roots are protected automatically.
   - Genuine 1:1 pass-through wrappers and internal pass-through re-export barrel shims (`export { ... } from ...` that hide nothing) should be inlined/removed by updating callers to import the real modules directly.
+- **`reexport-bypass` (`PassThroughReexport`):**
+  - The module mixes local concrete logic with pass-through `export { ... } from ...` re-exports from other files (a "half-barrel").
+  - Remove the pass-through re-export lines, keep the module's own local logic intact, and update callers to import the re-exported symbols directly from their defining modules.
 - **`cyclic-scc` (`CyclicCoupling`):**
   - Break circular runtime imports by extracting shared domain types into a leaf module or inverting one edge behind a real port interface.
 
@@ -28,6 +31,12 @@
   - **`mixed-dir` (kitchen-sink directory):** Organize files into cohesive feature subdirectories and update callers' imports directly (do **not** leave re-export barrel shims behind).
   - **`mixed-module` (kitchen-sink file):** Split along genuine domain boundaries. Do **not** split a class via inheritance chains (`extends`), do **not** turn a class into a pass-through delegating shell over free-function bags, and do **not** leave stacked re-export barrels. If a single cohesive class implements a single port interface (e.g. a repository or external gateway), consider whether the port interface itself conflates multiple responsibilities — if so, discuss splitting the port vs. recording an ADR waiver with the user.
   - **`mixed-req` (overly broad requirement):** Decompose into dot-delimited sub-requirements (`billing.checkout`, `billing.webhooks`). Keep genuine cross-cutting glue on the parent (`own`) and move focused sub-areas onto children (`subtree`).
+- **`over-fragmented` (`OverFragmentedModule`):**
+  - A private module is imported by only a single sibling in the same directory and duplicates shared dependency imports, inflating `Arch Cost` more than any unrelated co-location saved.
+  - Consolidate the private fragment back into its sole sibling caller (making its helpers private/unexported) instead of scattering a single responsibility across micro-files.
+- **`misplaced` (`MisplacedModule`):**
+  - The module has zero connections inside its current directory while 100% of its active callers and dependencies live in a single other non-entrypoint directory.
+  - Relocate the file into that owning directory and update its imports and `.complexity/map.yaml` path.
 
 ## Structural Readability Checks (`policy_checks`)
 

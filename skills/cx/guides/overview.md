@@ -9,7 +9,7 @@ ComplexityGuard maps a codebase's symbol and dependency graph to an explicit spe
   1. **Justification:** Does this file, symbol, or feature flag serve an active requirement in `.complexity/spec.yaml`?
   2. **Structure:** Can dead weight, pass-through wrappers/barrels, circular dependencies, or unrelated lumped concerns be removed or separated without changing behavior?
 - **Two separate report buckets:**
-  - **Certified Debt (`certified`):** Unjustified or removable structural complexity (dead code, retired flags, pass-through wrappers/barrels, dependency cycles, unmapped/orphaned specs, mixed-responsibility files/folders/requirements).
+  - **Certified Debt (`certified`):** Unjustified or removable structural complexity (dead code, retired flags, pass-through wrappers/barrels and hybrid re-export facades, dependency cycles, unmapped/orphaned specs, mixed-responsibility files/folders/requirements, over-fragmented private modules, and misplaced files).
   - **Readability Policy Checks (`policy_checks`):** Local per-function caps (`max_cognitive`, `max_cyclomatic`). They gate `Policy Gate: PASS/FAIL` without inflating certified debt.
 
 ## MCP Tools (Preferred) vs. CLI
@@ -24,7 +24,7 @@ Prefer MCP tools when connected to `cx mcp`; fall back to CLI commands in a shel
 | Check if a boundary pays for itself | `explain_boundary` (`path`, `node_id`) | `cx explain-boundary <node_id> [path]` |
 | Full cluster breakdown for cohesion | `explain_cohesion` (`path`, `target`, `no_cache`) | `cx explain-cohesion <target> [path] [--json]` |
 | Draft initial spec/map for a repo | `extract_spec_context` (`path`) | `cx extract-spec [path] [--write]` |
-| Compare two snapshots | `diff_paths` (`base_path`, `head_path`) | `cx diff <base> <head>` |
+| Compare two snapshots or Git refs | `diff_paths` (`base_path`, `head_path`, `path`) | `cx diff <base_ref\|path> [head] [--repo <dir>]` |
 | Record an approved waiver | `policy_waive` (`path`, `finding_id`, `reason`, `adr`) | `cx policy waive <id> --reason "..." [--adr "..."]` |
 | Ratchet baseline (`allowance: 0`) | `policy_ratchet` (`path`) | `cx policy ratchet [path]` |
 | Retire a requirement from spec | *(edit `spec.yaml` or CLI)* | `cx policy retire-requirement <req_id> [path]` |

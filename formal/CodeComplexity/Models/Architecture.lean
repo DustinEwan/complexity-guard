@@ -671,6 +671,152 @@ theorem cycle_amplifies_volatility (G : ArchGraph) (leaky : ℕ → Bool) {C : F
   rw [hconst]
   exact Finset.sum_le_sum hper
 
+/-! ### Part 6: Hybrid Re-Export Bypass (Partial Barrel Stripping) -/
+
+/-- A non-root active module `m` has pass-through re-export targets `R` when `R` is a
+non-self subset of `m`'s active dependencies. -/
+def HasReexportTargets (G : ArchGraph) (m : ℕ) (R : Finset ℕ) : Prop :=
+  m ∈ G.nodes ∧ m ∉ G.roots ∧ R ⊆ G.deps m ∩ G.nodes ∧ m ∉ R
+
+instance (G : ArchGraph) (m : ℕ) (R : Finset ℕ) :
+    Decidable (G.HasReexportTargets m R) := by
+  unfold HasReexportTargets
+  infer_instance
+
+/-- **Pass-Through Re-Export Bypass Transformation:**
+Strips pass-through re-export targets `R` from a hybrid module `m` (which retains its own
+concrete body with reduced cost `newImplM` and surface `newSurfM`) and wires callers of `m`
+directly to `R`. Unlike `inlinePort`, `m` stays in `G.nodes` for its own concrete capability. -/
+def bypassReexports (G : ArchGraph) (m : ℕ) (R : Finset ℕ)
+    (newImplM newSurfM : ℕ) : ArchGraph where
+  nodes := G.nodes
+  deps u :=
+    if u = m then G.deps m \ R
+    else if m ∈ G.deps u then G.deps u ∪ R
+    else G.deps u
+  role := G.role
+  implCost u := if u = m then newImplM else G.implCost u
+  surface u := if u = m then newSurfM else G.surface u
+  volatility := G.volatility
+  roots := G.roots
+
+lemma reaches_of_bypassReexports_edge {G : ArchGraph} {m : ℕ} {R : Finset ℕ}
+    {newImplM newSurfM u v : ℕ} (hm : G.HasReexportTargets m R)
+    (hedge : (G.bypassReexports m R newImplM newSurfM).Edge u v) :
+    G.Reaches u v := by
+  rcases hedge with ⟨huG, hvG, hdep⟩
+  change v ∈ (if u = m then G.deps m \ R
+    else if m ∈ G.deps u then G.deps u ∪ R
+    else G.deps u) at hdep
+  by_cases hum : u = m
+  · subst hum
+    simp only [↓reduceIte, Finset.mem_sdiff] at hdep
+    exact Relation.ReflTransGen.single ⟨huG, hvG, hdep.1⟩
+  · simp only [hum, ↓reduceIte] at hdep
+    by_cases hmu : m ∈ G.deps u
+    · simp only [hmu, ↓reduceIte, Finset.mem_union] at hdep
+      rcases hdep with horig | hvR
+      · exact Relation.ReflTransGen.single ⟨huG, hvG, horig⟩
+      · have hmv : v ∈ G.deps m := (Finset.mem_inter.mp (hm.2.2.1 hvR)).1
+        exact Relation.ReflTransGen.tail
+          (Relation.ReflTransGen.single ⟨huG, hm.1, hmu⟩)
+          ⟨hm.1, hvG, hmv⟩
+    · simp only [hmu, ↓reduceIte] at hdep
+      exact Relation.ReflTransGen.single ⟨huG, hvG, hdep⟩
+
+lemma reaches_of_bypassReexports_reaches {G : ArchGraph} {m : ℕ} {R : Finset ℕ}
+    {newImplM newSurfM a b : ℕ} (hm : G.HasReexportTargets m R)
+    (hreach : (G.bypassReexports m R newImplM newSurfM).Reaches a b) :
+    G.Reaches a b := by
+  induction hreach with
+  | refl => exact Relation.ReflTransGen.refl
+  | @tail b c _ hbc ih =>
+    exact Relation.ReflTransGen.trans ih (G.reaches_of_bypassReexports_edge hm hbc)
+
+lemma bypassReexports_reaches_of_reaches {G : ArchGraph} {m : ℕ} {R : Finset ℕ}
+    {newImplM newSurfM a b : ℕ} (hm : G.HasReexportTargets m R)
+    (hreach : G.Reaches a b) (ha : a ≠ m) :
+    (G.bypassReexports m R newImplM newSurfM).Reaches a b := by
+  suffices h :
+      (G.bypassReexports m R newImplM newSurfM).Reaches a b ∧
+      (b = m → ∃ p, p ≠ m ∧ p ∈ G.nodes ∧ m ∈ G.deps p ∧
+        (G.bypassReexports m R newImplM newSurfM).Reaches a p) from h.1
+  induction hreach with
+  | refl => exact ⟨Relation.ReflTransGen.refl, fun heq => absurd heq ha⟩
+  | @tail b c _ hbc ih =>
+    rcases hbc with ⟨hbG, hcG, hbc_dep⟩
+    rcases ih with ⟨hab', hpred⟩
+    by_cases hbm : b = m
+    · rcases hpred hbm with ⟨p, hpm, hpG, hmp, hap'⟩
+      have hmc_orig : c ∈ G.deps m := hbm ▸ hbc_dep
+      by_cases hcR : c ∈ R
+      · have hpc_dep : c ∈ (G.bypassReexports m R newImplM newSurfM).deps p := by
+          change c ∈ (if p = m then G.deps m \ R
+            else if m ∈ G.deps p then G.deps p ∪ R
+            else G.deps p)
+          simp [hpm, hmp, hcR]
+        have hac' : (G.bypassReexports m R newImplM newSurfM).Reaches a c :=
+          Relation.ReflTransGen.tail hap' ⟨hpG, hcG, hpc_dep⟩
+        exact ⟨hac', fun hcm => absurd (hcm ▸ hcR) hm.2.2.2⟩
+      · have hmc_dep : c ∈ (G.bypassReexports m R newImplM newSurfM).deps b := by
+          rw [hbm]
+          change c ∈ (if m = m then G.deps m \ R
+            else if m ∈ G.deps m then G.deps m ∪ R
+            else G.deps m)
+          simp [hmc_orig, hcR]
+        have hac' : (G.bypassReexports m R newImplM newSurfM).Reaches a c :=
+          Relation.ReflTransGen.tail hab' ⟨hbG, hcG, hmc_dep⟩
+        exact ⟨hac', fun _ => ⟨p, hpm, hpG, hmp, hap'⟩⟩
+    · have hbc_dep' : c ∈ (G.bypassReexports m R newImplM newSurfM).deps b := by
+        change c ∈ (if b = m then G.deps m \ R
+          else if m ∈ G.deps b then G.deps b ∪ R
+          else G.deps b)
+        by_cases hmb : m ∈ G.deps b <;> simp [hbm, hmb, hbc_dep]
+      have hac' : (G.bypassReexports m R newImplM newSurfM).Reaches a c :=
+        Relation.ReflTransGen.tail hab' ⟨hbG, hcG, hbc_dep'⟩
+      exact ⟨hac', fun hcm => ⟨b, hbm, hbG, hcm ▸ hbc_dep, hab'⟩⟩
+
+/-- **Behavioral Equivalence Theorem (Hybrid Re-Export Bypass):**
+Stripping pass-through re-export targets `R` from any non-root module `m` leaves
+end-to-end capability reachability from every root completely unchanged. -/
+theorem observeCapabilities_bypassReexports {G : ArchGraph} {m : ℕ} {R : Finset ℕ}
+    {newImplM newSurfM : ℕ} (hm : G.HasReexportTargets m R) :
+    (G.bypassReexports m R newImplM newSurfM).observeCapabilities = G.observeCapabilities := by
+  unfold observeCapabilities
+  congr 1
+  funext r c
+  apply propext
+  constructor
+  · rintro ⟨hr, hc, hreach⟩
+    exact ⟨hr, hc, G.reaches_of_bypassReexports_reaches hm hreach⟩
+  · rintro ⟨hr, hc, hreach⟩
+    have hrm : r ≠ m := fun heq => hm.2.1 (heq ▸ hr)
+    exact ⟨hr, hc, G.bypassReexports_reaches_of_reaches hm hreach hrm⟩
+
 end ArchGraph
+
+/-- Executable candidate check: does bypassing re-exports `R` of `m` strictly lower `archCost`? -/
+def shouldBypassReexports (G : ArchGraph) (m : ℕ) (R : Finset ℕ)
+    (newImplM newSurfM : ℕ) : Bool :=
+  decide (G.HasReexportTargets m R ∧ (G.bypassReexports m R newImplM newSurfM).archCost < G.archCost)
+
+/-- **Certified Hybrid Re-Export Bypass Detector (`bypassReexportsReduction`):**
+Fires iff stripping pass-through re-exports `R` from a concrete module `m` strictly reduces
+`archCost` — certifying positive extrinsic complexity with zero false positives while
+preserving `m`'s own concrete implementation. -/
+def bypassReexportsReduction (m : ℕ) (R : Finset ℕ) (newImplM newSurfM : ℕ) :
+    archSystem.SoundReduction ArchGraph.observeCapabilities where
+  apply G := if shouldBypassReexports G m R newImplM newSurfM
+    then some (G.bypassReexports m R newImplM newSurfM) else none
+  sound G G' h := by
+    by_cases hcond : shouldBypassReexports G m R newImplM newSurfM = true
+    · simp only [hcond] at h
+      cases h
+      simp only [shouldBypassReexports, decide_eq_true_eq] at hcond
+      refine ⟨G.observeCapabilities_bypassReexports hcond.1, ?_⟩
+      change ((G.bypassReexports m R newImplM newSurfM).archCost : NNReal) < (G.archCost : NNReal)
+      exact_mod_cast hcond.2
+    · simp only [hcond] at h
+      cases h
 
 end CodeComplexity.Models

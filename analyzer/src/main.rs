@@ -5,7 +5,8 @@ use code_complexity_analyzer::config::{
     AcceptedWaiver, load_map, load_policy, load_spec, resolve_spec, save_policy, save_spec,
 };
 use code_complexity_analyzer::engine;
-use code_complexity_analyzer::extract::extract_repo;
+use code_complexity_analyzer::extract::git::resolve_diff_pair;
+use code_complexity_analyzer::extract::{extract_repo, extract_repo_at_ref};
 use code_complexity_analyzer::ir::AnalysisReport;
 use code_complexity_analyzer::lean_verify;
 use code_complexity_analyzer::mcp;
@@ -112,10 +113,16 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Compare complexity and Pareto deltas between two repository snapshots.
+    /// Compare complexity and Pareto deltas between two directories or Git refs
+    /// (e.g. `cx diff master`, `cx diff master..HEAD`, or `cx diff /base /head`).
     Diff {
-        base_path: PathBuf,
-        head_path: PathBuf,
+        /// Base directory path, Git ref (`master`, `HEAD~1`), or Git range (`master..HEAD`).
+        base: String,
+        /// Optional head directory path or Git ref (defaults to working tree).
+        head: Option<String>,
+        /// Repository path used when resolving Git refs (defaults to `.`).
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -255,10 +262,11 @@ fn main() -> Result<ExitCode> {
         ),
         Commands::ExtractSpec { path, write, json } => cmd_extract_spec(&path, write, json),
         Commands::Diff {
-            base_path,
-            head_path,
+            base,
+            head,
+            repo,
             json,
-        } => cmd_diff(&base_path, &head_path, json),
+        } => cmd_diff(&base, head.as_deref(), &repo, json),
         Commands::Policy { action } => cmd_policy(action),
         Commands::VerifyLean {
             path,
@@ -682,14 +690,27 @@ fn cmd_extract_spec(path: &Path, write: bool, json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_diff(base_path: &Path, head_path: &Path, json: bool) -> Result<ExitCode> {
-    let base_spec = resolve_spec(base_path, &load_spec(base_path)?)?;
-    let head_spec = resolve_spec(head_path, &load_spec(head_path)?)?;
-    let base_map = load_map(base_path)?;
-    let head_map = load_map(head_path)?;
-    let policy = load_policy(head_path)?;
-    let base_ir = extract_repo(base_path, &base_spec, &base_map)?;
-    let head_ir = extract_repo(head_path, &head_spec, &head_map)?;
+fn cmd_diff(base: &str, head: Option<&str>, repo: &Path, json: bool) -> Result<ExitCode> {
+    let (base_snap, head_snap) = resolve_diff_pair(base, head, repo)?;
+    let base_spec = resolve_spec(&base_snap.path, &load_spec(&base_snap.path)?)?;
+    let head_spec = resolve_spec(&head_snap.path, &load_spec(&head_snap.path)?)?;
+    let base_map = load_map(&base_snap.path)?;
+    let head_map = load_map(&head_snap.path)?;
+    let policy = load_policy(&head_snap.path)?;
+    let base_ir = extract_repo_at_ref(
+        &base_snap.path,
+        &base_snap.git_repo_root,
+        base_snap.git_ref.as_deref(),
+        &base_spec,
+        &base_map,
+    )?;
+    let head_ir = extract_repo_at_ref(
+        &head_snap.path,
+        &head_snap.git_repo_root,
+        head_snap.git_ref.as_deref(),
+        &head_spec,
+        &head_map,
+    )?;
     let diff = engine::diff_irs(
         &base_ir, &head_ir, &base_spec, &head_spec, &base_map, &head_map, &policy,
     );

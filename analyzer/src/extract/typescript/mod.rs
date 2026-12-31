@@ -86,6 +86,7 @@ fn detect_dynamic_ts_import(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
     if let Some(raw) = extract_first_quoted_literal(node_text(args, src)) {
         if !raw.is_empty() {
             stats.imports.insert(raw.clone());
+            stats.direct_imports.insert(raw.clone());
             stats.runtime_imports.insert(raw);
             stats.has_value_imports = true;
         }
@@ -102,6 +103,8 @@ fn visit_ts_import_export(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
             stats.imports.insert(raw.clone());
             if node.kind() == "export_statement" {
                 record_ts_reexport(node, src, &raw, trimmed, stats);
+            } else {
+                stats.direct_imports.insert(raw.clone());
             }
             if !is_type_only {
                 stats.runtime_imports.insert(raw);
@@ -201,6 +204,7 @@ fn record_named_ts_export(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
         let text = node_text(name, src).trim();
         if !text.is_empty() {
             stats.declared_idents.insert(text.to_string());
+            stats.local_declared_idents.insert(text.to_string());
             stats.exported_decl_count += 1;
         }
     }

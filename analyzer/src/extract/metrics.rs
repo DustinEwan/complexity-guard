@@ -13,6 +13,8 @@ pub struct ExtractedModule {
     pub raw_imports: Vec<String>,
     pub raw_runtime_imports: Vec<String>,
     pub raw_star_reexports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_direct_imports: Vec<String>,
     pub flag_refs: Vec<FlagRef>,
     pub protected_aspects: Vec<ProtectedAspect>,
     pub is_entrypoint_hint: bool,
@@ -25,6 +27,9 @@ pub struct ExtractedModule {
     /// Top-level declared identifiers (functions, methods, types, vars, consts) for package-level resolution.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared_idents: Vec<String>,
+    /// Top-level identifiers declared locally in this module (excluding pass-through re-exports).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_declared_idents: Vec<String>,
     /// True when the module defines a package initializer executed on import (e.g. Go `func init()`).
     #[serde(default)]
     pub has_init_fn: bool,
@@ -34,6 +39,9 @@ pub struct ExtractedModule {
     /// Count of top-level exported declarations (used to compute proportional pass-through surface for barrels).
     #[serde(default)]
     pub exported_decl_count: u64,
+    /// Count of re-export statements (`export ... from '...'`) contributing to `impl_cost`.
+    #[serde(default)]
+    pub reexport_stmts: u64,
     /// Raw import specifier -> count of re-exported items (`u64::MAX` for wildcard `export *`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reexport_counts: Vec<(String, u64)>,
@@ -51,12 +59,14 @@ pub(crate) struct WalkStats {
     pub imports: BTreeSet<String>,
     pub runtime_imports: BTreeSet<String>,
     pub star_reexports: BTreeSet<String>,
+    pub direct_imports: BTreeSet<String>,
     pub has_value_imports: bool,
     pub flag_refs: Vec<FlagRef>,
     pub protected_aspects: BTreeSet<ProtectedAspect>,
     pub has_main_fn: bool,
     pub package_name: Option<String>,
     pub declared_idents: BTreeSet<String>,
+    pub local_declared_idents: BTreeSet<String>,
     pub has_init_fn: bool,
     pub exported_decl_count: u64,
     pub reexport_counts: std::collections::BTreeMap<String, u64>,
@@ -257,6 +267,7 @@ pub(crate) fn finalize_module(
         raw_imports: stats.imports.into_iter().collect(),
         raw_runtime_imports: stats.runtime_imports.into_iter().collect(),
         raw_star_reexports: stats.star_reexports.into_iter().collect(),
+        raw_direct_imports: stats.direct_imports.into_iter().collect(),
         flag_refs: stats.flag_refs,
         protected_aspects: stats.protected_aspects.into_iter().collect(),
         is_entrypoint_hint: stats.has_main_fn,
@@ -265,9 +276,11 @@ pub(crate) fn finalize_module(
         top_level_external_refs,
         package_name: stats.package_name,
         declared_idents: stats.declared_idents.into_iter().collect(),
+        local_declared_idents: stats.local_declared_idents.into_iter().collect(),
         has_init_fn: stats.has_init_fn,
         is_reexport_barrel,
         exported_decl_count: stats.exported_decl_count.max(1),
+        reexport_stmts: stats.reexports,
         reexport_counts: stats.reexport_counts.into_iter().collect(),
     }
 }

@@ -27,11 +27,13 @@ Work in this exact order so earlier cleanups simplify later ones, running focuse
 3. **Function readability (`cognitive`, `cyclomatic`):**
    - Flatten deeply nested control flow with early returns and clean domain helpers inside the owning module.
    - Verify tests and commit.
-4. **Requirement & module splits (`mixed-req`, `mixed-module`, `shallow-port`, `cyclic-scc`):**
+4. **Requirement, module, and layout cleanup (`mixed-req`, `mixed-module`, `shallow-port`, `reexport-bypass`, `over-fragmented`, `misplaced`, `cyclic-scc`):**
    - Run `cx explain-cohesion <target>` to inspect the **complete** cluster membership.
    - For `mixed-req`, refine `.complexity/spec.yaml` into natural dot-delimited sub-requirements and update `map.yaml`.
    - For `mixed-module`, split only along genuine domain seams and update callers directly.
-   - Verify `Arch Cost` is trending down (or stable), run tests, and commit.
+   - For `reexport-bypass`, strip pass-through `export { ... } from ...` re-exports and update callers to import from the defining modules.
+   - For `over-fragmented`, merge single-caller micro-fragments back into their sole sibling caller; for `misplaced`, relocate isolated files into the directory that owns 100% of their neighborhood.
+   - Run `cx diff <base_branch>` (e.g., `cx diff main` or `cx diff master`, or MCP `diff_paths`) before finishing to verify `Arch Cost` and Pareto verdict (`ParetoImprovement` or justified tradeoff — not an accidental `Arch Cost` spike from over-fragmentation), run tests, and commit.
 
 ## Hard Anti-Ceremony Guardrails
 
@@ -41,7 +43,7 @@ If you catch yourself doing any of these, **STOP** — you are adding ceremony i
 - **No inheritance-chain class splits:** Never break a class into `class C extends B extends A` just to spread methods across files.
 - **No pass-through re-export barrels:** Never split 1 file into 10 micro-files glued together by `export { ... } from ...` shims to avoid updating imports (`cx` flags internal pass-through barrels as `ShallowPort` anyway, and `Arch Cost` will spike).
 - **No delegating shell classes over free-function bags:** Turning a cohesive class into a forwarding shell over generated function files adds indirection without reducing complexity.
-- **Watch `Arch Cost` and module count:** If clearing a `mixed-module` finding adds +15 micro-files and pushes `Arch Cost` *up* significantly, the split is ceremony, not simplification.
+- **Watch `Arch Cost` and module count with `cx diff <base_ref>`:** If clearing a `mixed-module` finding adds +15 micro-files and pushes `Arch Cost` *up* significantly against the base branch, the split is ceremony, not simplification.
 - **Never inspect or modify `cx`'s own source code** to reverse-engineer clusters — use `cx explain-cohesion <target>` and `cx explain-boundary <node_id>`.
 
 ## When to Escalate to the User

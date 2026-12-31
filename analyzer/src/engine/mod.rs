@@ -1,15 +1,20 @@
 pub mod cohesion;
 pub mod detect;
 pub mod graph;
+pub mod layout;
 pub mod partition;
 pub mod query;
 pub mod trace;
 pub mod traceability;
+pub mod transform;
 
 pub use cohesion::explain_cohesion;
 pub use graph::{
-    arch_cost, inline_port, is_inlineable_port, multi_axis_cost, propagated_volatility,
-    reachable_nodes, strongly_connected_components,
+    arch_cost, multi_axis_cost, propagated_volatility, reachable_nodes,
+    strongly_connected_components,
+};
+pub use transform::{
+    bypass_reexports, inline_port, is_bypassable_reexporter, is_inlineable_port,
 };
 pub use query::{query_requirements, query_symbols};
 pub use trace::trace_target;
@@ -23,8 +28,9 @@ use crate::engine::cohesion::{
 };
 use crate::engine::detect::{
     detect_complex_symbols, detect_cyclic_sccs, detect_dead_modules, detect_dead_symbols,
-    detect_shallow_ports,
+    detect_hybrid_reexports, detect_shallow_ports,
 };
+use crate::engine::layout::{detect_misplaced_modules, detect_over_fragmented_modules};
 use crate::engine::traceability::{
     detect_orphaned_mappings, detect_retired_flags, detect_unmapped_requirements,
     detect_unmapped_targets_and_symbols,
@@ -71,6 +77,7 @@ pub fn analyze(
         &mut findings,
         &mut protected_ports,
     );
+    detect_hybrid_reexports(&mut working, &accepted_ids, ir.confidence, &mut findings);
     detect_cyclic_sccs(&working, &accepted_ids, ir.confidence, &mut findings);
     detect_dead_symbols(
         &working,
@@ -115,6 +122,8 @@ pub fn analyze(
     detect_mixed_responsibility_modules(&working, spec, map, &accepted_ids, &mut findings);
     detect_mixed_responsibility_directories(&working, spec, map, &accepted_ids, &mut findings);
     detect_mixed_responsibility_requirements(&working, spec, map, &accepted_ids, &mut findings);
+    detect_over_fragmented_modules(&working, &accepted_ids, &mut findings);
+    detect_misplaced_modules(&working, &accepted_ids, &mut findings);
 
     // Epistemic separation (`CombinedPolicy.certified_debt_independent_of_style` in `Policy.lean`):
     // certified extrinsic savings never include structural readability policy checks.

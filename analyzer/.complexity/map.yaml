@@ -45,11 +45,15 @@ mappings:
     satisfies: [cx.certified-engine]
   - target: src/engine/graph.rs
     satisfies: [cx.certified-engine.graph]
+  - target: src/engine/transform.rs
+    satisfies: [cx.certified-engine.graph]
   - target: src/engine/detect.rs
     satisfies: [cx.certified-engine.detect]
   - target: src/engine/traceability.rs
     satisfies: [cx.certified-engine.traceability]
   - target: src/engine/cohesion.rs
+    satisfies: [cx.certified-engine.cohesion]
+  - target: src/engine/layout.rs
     satisfies: [cx.certified-engine.cohesion]
   - target: src/engine/partition.rs
     satisfies: [cx.certified-engine.cohesion]

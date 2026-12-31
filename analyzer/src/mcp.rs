@@ -1,7 +1,8 @@
 use crate::cache;
 use crate::config::{AcceptedWaiver, load_map, load_policy, load_spec, resolve_spec, save_policy};
 use crate::engine;
-use crate::extract::extract_repo;
+use crate::extract::git::resolve_diff_pair;
+use crate::extract::{extract_repo, extract_repo_at_ref};
 use crate::lean_verify;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -188,13 +189,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "diff_paths",
-            "description": "Compare two repository snapshots (base vs. head) and report complexity changes, whether complexity improved, regressed, or shifted across axes (code/ops/cognitive), and any new unwaived findings.",
+            "description": "Compare two repository snapshots or Git refs (e.g., base_path='master' vs. working tree or 'master..HEAD') and report Arch Cost delta, Pareto verdict (improvement, regression, or complexity-shifting tradeoff), and new/resolved findings.",
             "inputSchema": {
                 "type": "object",
-                "required": ["base_path", "head_path"],
+                "required": ["base_path"],
                 "properties": {
-                    "base_path": { "type": "string" },
-                    "head_path": { "type": "string" }
+                    "base_path": { "type": "string", "description": "Base directory path, Git ref (e.g. 'master', 'HEAD~1'), or Git range ('master..HEAD')" },
+                    "head_path": { "type": "string", "description": "Optional head directory path or Git ref (defaults to working tree at 'path')" },
+                    "path": { "type": "string", "description": "Repository root used to resolve Git refs (defaults to '.')" }
                 }
             }
         },
@@ -319,23 +321,31 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             Ok(serde_json::to_value(ctx)?)
         }
         "diff_paths" => {
-            let base_p = Path::new(
-                args.get("base_path")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow::anyhow!("missing base_path"))?,
-            );
-            let head_p = Path::new(
-                args.get("head_path")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow::anyhow!("missing head_path"))?,
-            );
-            let base_spec = resolve_spec(base_p, &load_spec(base_p)?)?;
-            let head_spec = resolve_spec(head_p, &load_spec(head_p)?)?;
-            let base_map = load_map(base_p)?;
-            let head_map = load_map(head_p)?;
-            let policy = load_policy(head_p)?;
-            let base_ir = extract_repo(base_p, &base_spec, &base_map)?;
-            let head_ir = extract_repo(head_p, &head_spec, &head_map)?;
+            let base = args
+                .get("base_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("missing base_path"))?;
+            let head = args.get("head_path").and_then(Value::as_str);
+            let (base_snap, head_snap) = resolve_diff_pair(base, head, repo_root)?;
+            let base_spec = resolve_spec(&base_snap.path, &load_spec(&base_snap.path)?)?;
+            let head_spec = resolve_spec(&head_snap.path, &load_spec(&head_snap.path)?)?;
+            let base_map = load_map(&base_snap.path)?;
+            let head_map = load_map(&head_snap.path)?;
+            let policy = load_policy(&head_snap.path)?;
+            let base_ir = extract_repo_at_ref(
+                &base_snap.path,
+                &base_snap.git_repo_root,
+                base_snap.git_ref.as_deref(),
+                &base_spec,
+                &base_map,
+            )?;
+            let head_ir = extract_repo_at_ref(
+                &head_snap.path,
+                &head_snap.git_repo_root,
+                head_snap.git_ref.as_deref(),
+                &head_spec,
+                &head_map,
+            )?;
             let diff = engine::diff_irs(
                 &base_ir, &head_ir, &base_spec, &head_spec, &base_map, &head_map, &policy,
             );

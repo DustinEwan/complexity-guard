@@ -29,7 +29,7 @@ Newline-delimited JSON-RPC 2.0 over stdio (`serverInfo.name = "complexity-guard"
 | `explain_boundary` | Explain whether an abstraction module pulls its weight or is a pass-through wrapper | `path`, `node_id` |
 | `explain_cohesion` | Show full responsibility-cohesion cluster breakdown for a module, directory, or requirement | `path`, `target`, `no_cache` |
 | `extract_spec_context` | Scan a repo without a spec and draft an initial `.complexity/spec.yaml` | `path` |
-| `diff_paths` | Compare base vs. head snapshots for complexity improvements, regressions, or tradeoffs | `base_path`, `head_path` |
+| `diff_paths` | Compare base vs. head snapshots or Git refs for complexity improvements, regressions, or tradeoffs | `base_path`, `head_path`, `path` |
 | `policy_waive` | Record an explicitly approved waiver in `.complexity/policy.yaml` | `path`, `finding_id`, `reason`, `adr` |
 | `policy_ratchet` | Freeze current baseline waivers with `allowance: 0` | `path` |
 | `verify_with_lean` | Run the optional native Lean 4 verifier (`cx-verify`) on the extracted graph | `path`, `verifier_bin` |
@@ -44,7 +44,7 @@ cx trace <file[::symbol]> [path] [--req <pattern>] [--all]
 cx explain-boundary <node_id> [path]
 cx explain-cohesion <target> [path] [--json]
 cx extract-spec [path] [--write]
-cx diff <base_path> <head_path> [--json]
+cx diff <base_ref|path> [head] [--repo <dir>] [--json]
 cx policy waive <finding_id> --reason "..." [--adr "..."] [path]
 cx policy ratchet [path]
 cx policy retire-requirement <req_id> [path]

@@ -124,6 +124,22 @@ pub struct IrNode {
     /// Top-level declared or re-exported identifiers (functions, classes, types, consts) for precise barrel inlining.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared_idents: Vec<String>,
+    /// Top-level identifiers declared locally in this module (excluding pass-through re-exports).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_declared_idents: Vec<String>,
+    /// Resolved dependency IDs re-exported via `export { ... } from '...'` / `export * from '...'`
+    /// on a non-barrel concrete module (`ArchGraph.HasReexportTargets` in `Architecture.lean`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reexport_targets: Vec<String>,
+    /// Resolved dependency IDs imported directly for local implementation use (not solely re-exported).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_import_deps: Vec<String>,
+    /// Exported surface contributed by pass-through re-exports on a hybrid module.
+    #[serde(default)]
+    pub reexport_surface: u64,
+    /// Implementation cost contributed by pass-through re-export statements on a hybrid module.
+    #[serde(default)]
+    pub reexport_impl_cost: u64,
 }
 
 /// Language-agnostic IR mirroring `CodeGraph` and `ArchGraph` in `formal/CodeComplexity/`.
@@ -204,6 +220,7 @@ pub enum FindingKind {
     DeadModule,
     DeadSymbol,
     ShallowPort,
+    PassThroughReexport,
     RetiredFeatureFlag,
     CyclicCoupling,
     HighCognitive,
@@ -215,6 +232,8 @@ pub enum FindingKind {
     MixedResponsibilityModule,
     MixedResponsibilityDirectory,
     MixedResponsibilityRequirement,
+    OverFragmentedModule,
+    MisplacedModule,
 }
 
 impl FindingKind {

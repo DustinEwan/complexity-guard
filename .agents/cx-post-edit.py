@@ -20,6 +20,9 @@ LOCAL_KINDS = {
     "mixed_responsibility_module",
     "dead_symbol",
     "shallow_port",
+    "pass_through_reexport",
+    "over_fragmented_module",
+    "misplaced_module",
     "retired_flag",
 }
 

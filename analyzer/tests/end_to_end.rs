@@ -718,6 +718,11 @@ fn cyclic_leaky_schemas_do_not_blow_up_volatility_and_flag_scc() {
                 top_level_external_refs: vec![],
                 is_reexport_barrel: false,
                 declared_idents: vec![],
+                local_declared_idents: vec![],
+                reexport_targets: vec![],
+                direct_import_deps: vec![],
+                reexport_surface: 0,
+                reexport_impl_cost: 0,
             },
             IrNode {
                 id: "b.ts".to_string(),
@@ -738,6 +743,11 @@ fn cyclic_leaky_schemas_do_not_blow_up_volatility_and_flag_scc() {
                 top_level_external_refs: vec![],
                 is_reexport_barrel: false,
                 declared_idents: vec![],
+                local_declared_idents: vec![],
+                reexport_targets: vec![],
+                direct_import_deps: vec![],
+                reexport_surface: 0,
+                reexport_impl_cost: 0,
             },
         ],
     };
@@ -1477,6 +1487,11 @@ fn type_only_import_cycle_is_not_flagged_as_runtime_cyclic_coupling() {
                 top_level_external_refs: vec![],
                 is_reexport_barrel: false,
                 declared_idents: vec![],
+                local_declared_idents: vec![],
+                reexport_targets: vec![],
+                direct_import_deps: vec![],
+                reexport_surface: 0,
+                reexport_impl_cost: 0,
             },
             IrNode {
                 id: "types.ts".to_string(),
@@ -1497,6 +1512,11 @@ fn type_only_import_cycle_is_not_flagged_as_runtime_cyclic_coupling() {
                 top_level_external_refs: vec![],
                 is_reexport_barrel: false,
                 declared_idents: vec![],
+                local_declared_idents: vec![],
+                reexport_targets: vec![],
+                direct_import_deps: vec![],
+                reexport_surface: 0,
+                reexport_impl_cost: 0,
             },
         ],
     };
@@ -3535,6 +3555,342 @@ fn explain_cohesion_returns_full_cluster_members_and_skills_guides_are_bundled()
         .expect("expected cohesive module explanation");
     assert!(!cohesive.is_mixed);
     assert_eq!(cohesive.clusters.len(), 1);
+}
+
+#[test]
+fn hybrid_half_barrel_reexport_bypass_catches_passthrough_and_clears_when_direct() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("src/checkout.ts"),
+        r#"
+export function reserveCheckout(a: string, b: number, c: boolean): number {
+    return a.length + b + (c ? 1 : 0);
+}
+export function releaseCheckout(a: string, b: number): number {
+    return a.length + b;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/ordering.ts"),
+        r#"
+export function compareEvents(x: number, y: number, z: number): number {
+    if (x > y) { return z; }
+    return x - y;
+}
+"#,
+    )
+    .unwrap();
+    // Hybrid "half-barrel": defines 1 local concrete function AND pass-through re-exports 2 siblings.
+    fs::write(
+        root.join("src/stateMachine.ts"),
+        r#"
+export { reserveCheckout, releaseCheckout } from "./checkout";
+export { compareEvents } from "./ordering";
+export function evaluateEvent(x: number): number {
+    if (x > 0) { return x * 2; }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    // Consumer A uses only checkout re-exports; Consumer B uses only ordering; Consumer C uses local evaluateEvent.
+    fs::write(
+        root.join("src/gateway.ts"),
+        "import { reserveCheckout, releaseCheckout } from \"./stateMachine\";\nexport function runGateway() { return reserveCheckout(\"a\", 1, true) + releaseCheckout(\"b\", 2); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/webhook.ts"),
+        "import { compareEvents } from \"./stateMachine\";\nexport function runWebhook() { return compareEvents(1, 2, 3); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        "import { runGateway } from \"./gateway\";\nimport { runWebhook } from \"./webhook\";\nimport { evaluateEvent } from \"./stateMachine\";\nexport function main() { return runGateway() + runWebhook() + evaluateEvent(5); }\n",
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::PassThroughReexport && f.node_id == "src/stateMachine.ts"
+        }),
+        "expected PassThroughReexport finding for hybrid half-barrel, got: {report:#?}"
+    );
+
+    // Fix: remove pass-through re-exports and import directly from defining modules.
+    fs::write(
+        root.join("src/stateMachine.ts"),
+        "export function evaluateEvent(x: number): number {\n    if (x > 0) { return x * 2; }\n    return 0;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/gateway.ts"),
+        "import { reserveCheckout, releaseCheckout } from \"./checkout\";\nexport function runGateway() { return reserveCheckout(\"a\", 1, true) + releaseCheckout(\"b\", 2); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/webhook.ts"),
+        "import { compareEvents } from \"./ordering\";\nexport function runWebhook() { return compareEvents(1, 2, 3); }\n",
+    )
+    .unwrap();
+
+    let fixed_ir = extract_repo(root, &spec, &map).unwrap();
+    let fixed_report = engine::analyze(&fixed_ir, &spec, &map, &policy);
+    assert!(
+        !fixed_report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::PassThroughReexport),
+        "PassThroughReexport must clear once direct imports are used: {fixed_report:#?}"
+    );
+    assert!(
+        fixed_report.total_arch_cost < report.total_arch_cost,
+        "direct imports should strictly lower Arch Cost ({} -> {})",
+        report.total_arch_cost,
+        fixed_report.total_arch_cost
+    );
+}
+
+#[test]
+fn over_fragmented_private_sibling_duplicating_shared_deps_is_flagged_and_clears_when_merged() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/billing")).unwrap();
+    fs::create_dir_all(root.join("src/ports")).unwrap();
+
+    // Shared domain port with non-trivial surface imported by both caller and private fragment.
+    fs::write(
+        root.join("src/ports/billing.ts"),
+        r#"
+export interface BillingPort {
+    a: string; b: string; c: string; d: string; e: string;
+    f: number; g: number; h: number; i: number; j: number;
+}
+export function normalizeAmount(a: number, b: number, c: number, d: number): number {
+    if (a > b) { return c + d; }
+    return a + b;
+}
+"#,
+    )
+    .unwrap();
+
+    // Private micro-fragment imported ONLY by sibling evaluator.ts while duplicating ports/billing.ts.
+    fs::write(
+        root.join("src/billing/price.ts"),
+        r#"
+import { BillingPort, normalizeAmount } from "../ports/billing";
+export function computePrice(p: BillingPort, x: number): number {
+    if (x > 0) { return normalizeAmount(x, p.f, p.g, p.h); }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/billing/evaluator.ts"),
+        r#"
+import { BillingPort, normalizeAmount } from "../ports/billing";
+import { computePrice } from "./price";
+export function evaluateBilling(p: BillingPort, x: number): number {
+    const base = normalizeAmount(x, p.f, p.g, p.h);
+    return base + computePrice(p, x);
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        "import { evaluateBilling } from \"./billing/evaluator\";\nexport function main(p: any) { return evaluateBilling(p, 10); }\n",
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::OverFragmentedModule && f.node_id == "src/billing/price.ts"
+        }),
+        "expected OverFragmentedModule finding for private duplicate-dep fragment, got: {report:#?}"
+    );
+
+    // Fix: consolidate private price.ts into evaluator.ts.
+    fs::remove_file(root.join("src/billing/price.ts")).unwrap();
+    fs::write(
+        root.join("src/billing/evaluator.ts"),
+        r#"
+import { BillingPort, normalizeAmount } from "../ports/billing";
+function computePrice(p: BillingPort, x: number): number {
+    if (x > 0) { return normalizeAmount(x, p.f, p.g, p.h); }
+    return 0;
+}
+export function evaluateBilling(p: BillingPort, x: number): number {
+    const base = normalizeAmount(x, p.f, p.g, p.h);
+    return base + computePrice(p, x);
+}
+"#,
+    )
+    .unwrap();
+
+    let fixed_ir = extract_repo(root, &spec, &map).unwrap();
+    let fixed_report = engine::analyze(&fixed_ir, &spec, &map, &policy);
+    assert!(
+        !fixed_report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::OverFragmentedModule),
+        "OverFragmentedModule must clear once merged: {fixed_report:#?}"
+    );
+    assert!(fixed_report.total_arch_cost < report.total_arch_cost);
+}
+
+#[test]
+fn misplaced_module_with_zero_sibling_edges_is_flagged_and_clears_when_relocated() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/billing")).unwrap();
+    fs::create_dir_all(root.join("src/automation")).unwrap();
+
+    fs::write(
+        root.join("src/billing/repo.ts"),
+        "export function saveInvoice(id: string): string { return id; }\n",
+    )
+    .unwrap();
+    // Misplaced: lives in src/billing/, has 0 links inside src/billing/, 100% called by src/automation/.
+    fs::write(
+        root.join("src/billing/webhookSignature.ts"),
+        "export function verifySignature(sig: string, body: string): boolean { return sig.length > 0 && body.length > 0; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/automation/webhookApi.ts"),
+        "import { verifySignature } from \"../billing/webhookSignature\";\nexport function handleWebhook(s: string, b: string) { return verifySignature(s, b); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        "import { saveInvoice } from \"./billing/repo\";\nimport { handleWebhook } from \"./automation/webhookApi\";\nexport function main() { return saveInvoice(\"1\") + String(handleWebhook(\"s\", \"b\")); }\n",
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::MisplacedModule
+                && f.node_id == "src/billing/webhookSignature.ts"
+                && f.reason.contains("src/automation/")
+        }),
+        "expected MisplacedModule targeting src/automation/, got: {report:#?}"
+    );
+
+    // Fix: relocate into src/automation/.
+    fs::rename(
+        root.join("src/billing/webhookSignature.ts"),
+        root.join("src/automation/webhookSignature.ts"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/automation/webhookApi.ts"),
+        "import { verifySignature } from \"./webhookSignature\";\nexport function handleWebhook(s: string, b: string) { return verifySignature(s, b); }\n",
+    )
+    .unwrap();
+
+    let fixed_ir = extract_repo(root, &spec, &map).unwrap();
+    let fixed_report = engine::analyze(&fixed_ir, &spec, &map, &policy);
+    assert!(
+        !fixed_report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::MisplacedModule),
+        "MisplacedModule must clear after relocating: {fixed_report:#?}"
+    );
+}
+
+#[test]
+fn git_ref_diff_compares_branch_commit_against_working_tree() {
+    use code_complexity_analyzer::extract::extract_repo_at_ref;
+    use code_complexity_analyzer::extract::git::resolve_diff_pair;
+    use std::process::Command;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("src/index.ts"),
+        "import { helper } from \"./helper\";\nexport function main() { return helper(1); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/helper.ts"),
+        "export function helper(x: number): number { if (x > 0) { return x + 1; } return 0; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/dead.ts"),
+        "export function neverCalled(x: number): number { if (x > 0) { return x * 2; } return 1; }\n",
+    )
+    .unwrap();
+
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .status()
+            .expect("git must be installed");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+
+    // Working tree deletes dead.ts (strict Pareto improvement over `main`!).
+    fs::remove_file(root.join("src/dead.ts")).unwrap();
+
+    let (base_snap, head_snap) = resolve_diff_pair("main", None, root).unwrap();
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let base_ir = extract_repo_at_ref(
+        &base_snap.path,
+        &base_snap.git_repo_root,
+        base_snap.git_ref.as_deref(),
+        &spec,
+        &map,
+    )
+    .unwrap();
+    let head_ir = extract_repo_at_ref(
+        &head_snap.path,
+        &head_snap.git_repo_root,
+        head_snap.git_ref.as_deref(),
+        &spec,
+        &map,
+    )
+    .unwrap();
+    let diff = engine::diff_irs(&base_ir, &head_ir, &spec, &spec, &map, &map, &policy);
+    assert_eq!(diff.pareto_verdict, ParetoDiffVerdict::ParetoImprovement);
+    assert!(diff.arch_cost_delta < 0);
+    assert!(diff.resolved_finding_ids.contains(&"dead:src/dead.ts".to_string()));
+    assert!(diff.head_passes_policy);
 }
 
 
