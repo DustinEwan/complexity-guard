@@ -1,6 +1,6 @@
 # ComplexityGuard (`cx`) — Overview & Interface Reference
 
-ComplexityGuard maps a codebase's symbol and dependency graph to an explicit spec of active requirements in `.complexity/{spec,map,policy}.yaml`. Supports **TypeScript/TSX**, **Rust**, **Python**, and **Go** with incremental caching in `.complexity/cache.cx`.
+ComplexityGuard maps a codebase's symbol and dependency graph to an explicit spec of active requirements in `.complexity/{spec,map,policy}.yaml`. Supports **TypeScript/TSX**, **Rust**, **Python**, and **Go** with incremental caching in `.complexity/cache.cx` (BLAKE3 content-addressed over every file's path, bytes, manifests, `git HEAD`, and `.complexity/` config — safe across edits, moves, renames, and deletes, so avoid passing `--no-cache` during normal refactoring).
 
 ## Core Mental Model
 

@@ -80,13 +80,13 @@ pub fn save_cache(repo_root: &Path, cache: &RepoCache) -> Result<()> {
     out.extend_from_slice(CACHE_MAGIC);
     out.extend_from_slice(&compressed);
 
-    let tmp_path = path.with_extension("cx.tmp");
+    let tmp_path = path.with_extension(format!("cx.{}.tmp", std::process::id()));
     fs::write(&tmp_path, out)?;
     fs::rename(&tmp_path, &path)?;
     Ok(())
 }
 
-/// Compute a deterministic BLAKE3 digest over resolved spec, map, policy, and git HEAD.
+/// Compute a deterministic BLAKE3 digest over `cx` version, resolved spec, map, policy, and git HEAD.
 pub fn config_digest(
     spec: &ResolvedSpec,
     map: &ComplexityMap,
@@ -94,6 +94,8 @@ pub fn config_digest(
     git_head: Option<&str>,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
+    hasher.update(CACHE_MAGIC);
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(if spec.is_defined { b"1" } else { b"0" });
     if let Ok(b) = serde_json::to_vec(&spec.boundary_mode) {
         hasher.update(&b);

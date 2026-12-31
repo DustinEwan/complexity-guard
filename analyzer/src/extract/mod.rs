@@ -86,8 +86,22 @@ fn resolve_imports(
     resolved.into_iter().collect()
 }
 
-fn scan_repo_files(canonical_root: &Path) -> (BTreeMap<String, ScannedFile>, u64) {
+fn is_manifest_file(rel: &str) -> bool {
+    let file_name = Path::new(rel)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    matches!(
+        file_name,
+        "tsconfig.json" | "package.json" | "Cargo.toml" | "pyproject.toml" | "go.mod" | "go.work"
+    )
+}
+
+fn scan_repo_files(
+    canonical_root: &Path,
+) -> (BTreeMap<String, ScannedFile>, BTreeMap<String, String>, u64) {
     let mut files: BTreeMap<String, ScannedFile> = BTreeMap::new();
+    let mut manifests: BTreeMap<String, String> = BTreeMap::new();
     let mut ops_cost: u64 = 0;
 
     let mut walker = WalkBuilder::new(canonical_root);
@@ -110,6 +124,12 @@ fn scan_repo_files(canonical_root: &Path) -> (BTreeMap<String, ScannedFile>, u64
         let rel_str = normalize_rel(rel);
         ops_cost += ops_weight_for_path(&rel_str);
 
+        if is_manifest_file(&rel_str) && !is_test_file(&rel_str) {
+            if let Ok(bytes) = fs::read(&abs_path) {
+                manifests.insert(rel_str.clone(), blake3::hash(&bytes).to_hex().to_string());
+            }
+        }
+
         if is_test_file(&rel_str) || detect_language(&rel_str).is_none() {
             continue;
         }
@@ -124,30 +144,24 @@ fn scan_repo_files(canonical_root: &Path) -> (BTreeMap<String, ScannedFile>, u64
             );
         }
     }
-    (files, ops_cost)
+    (files, manifests, ops_cost)
 }
 
 fn compute_composite_hash(
-    canonical_root: &Path,
     scanned: &BTreeMap<String, ScannedFile>,
+    manifests: &BTreeMap<String, String>,
     ops_cost: u64,
     cfg_hash: &str,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(cfg_hash.as_bytes());
     hasher.update(&ops_cost.to_le_bytes());
-    for manifest in [
-        "tsconfig.json",
-        "package.json",
-        "Cargo.toml",
-        "pyproject.toml",
-        "go.mod",
-        "go.work",
-    ] {
-        if let Ok(bytes) = fs::read(canonical_root.join(manifest)) {
-            hasher.update(manifest.as_bytes());
-            hasher.update(&bytes);
-        }
+    for (rel, hex) in manifests {
+        hasher.update(b"M:");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(hex.as_bytes());
+        hasher.update(b"\n");
     }
     for (rel, sf) in scanned {
         hasher.update(rel.as_bytes());
@@ -231,9 +245,9 @@ pub fn extract_repo_incremental(
     let canonical_root = repo_root
         .canonicalize()
         .unwrap_or_else(|_| repo_root.to_path_buf());
-    let (scanned, ops_cost) = scan_repo_files(&canonical_root);
+    let (scanned, manifests, ops_cost) = scan_repo_files(&canonical_root);
     let total_files = scanned.len();
-    let composite_hash = compute_composite_hash(&canonical_root, &scanned, ops_cost, cfg_hash);
+    let composite_hash = compute_composite_hash(&scanned, &manifests, ops_cost, cfg_hash);
 
     if cache.composite_hash.as_deref() == Some(composite_hash.as_str()) {
         if let Some(ir) = cache.ir.clone() {
