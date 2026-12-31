@@ -321,8 +321,10 @@ fn print_analysis_report(report: &AnalysisReport) {
         report.node_count, report.reachable_count
     );
     println!(
-        "Arch Cost:   {} (axes: code={}, ops={}, cognitive={}, scalar={})",
+        "Structural:  {} (arch={}, co-location={} | axes: code={}, ops={}, cognitive={}, scalar={})",
+        report.total_structural_cost,
         report.total_arch_cost,
+        report.intra_colocation,
         report.axes.code,
         report.axes.ops,
         report.axes.cognitive,
@@ -718,12 +720,22 @@ fn cmd_diff(base: &str, head: Option<&str>, repo: &Path, json: bool) -> Result<E
         println!("{}", serde_json::to_string_pretty(&diff)?);
     } else {
         println!(
-            "Arch Cost: {} -> {} (delta {:+})",
+            "Structural: {} -> {} (delta {:+})",
+            diff.base_structural_cost, diff.head_structural_cost, diff.structural_cost_delta
+        );
+        println!(
+            "  Arch Cost:   {} -> {} (delta {:+})",
             diff.base_arch_cost, diff.head_arch_cost, diff.arch_cost_delta
         );
-        println!("Pareto:    {:?}", diff.pareto_verdict);
         println!(
-            "Scalar:    {} -> {} (delta {:+})",
+            "  Co-Location: {} -> {} (delta {:+})",
+            diff.base_colocation,
+            diff.head_colocation,
+            diff.head_colocation as i64 - diff.base_colocation as i64
+        );
+        println!("Pareto:     {:?}", diff.pareto_verdict);
+        println!(
+            "Scalar:     {} -> {} (delta {:+})",
             diff.base_scalar_cost, diff.head_scalar_cost, diff.scalar_delta
         );
         println!("New unwaived findings: {}", diff.new_unwaived_finding_ids.len());

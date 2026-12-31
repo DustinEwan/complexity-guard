@@ -1,3 +1,4 @@
+pub mod ast_util;
 pub mod git;
 pub mod go;
 pub mod metrics;
@@ -440,6 +441,7 @@ fn build_ir(
             protected_aspects: protected.into_iter().collect(),
             flag_refs: m.flag_refs.clone(),
             symbols: m.symbols.clone(),
+            type_decls: m.type_decls.clone(),
             top_level_refs,
             top_level_external_refs: m.top_level_external_refs.clone(),
             is_reexport_barrel: m.is_reexport_barrel,

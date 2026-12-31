@@ -1,145 +1,12 @@
 use crate::config::{ComplexityMap, ResolvedSpec};
 use crate::engine::graph::propagated_volatility;
 use crate::engine::partition::{PartitionCluster, PartitionGraph};
-use crate::engine::trace::{short_ident, trace_target};
-use crate::ir::{
-    CertifiedFinding, CohesionClusterDetail, CohesionExplanation, CohesionMember, CohesionScope,
-    ComplexityIr, Confidence, FindingKind, IrNode, NodeRole,
-};
+use crate::engine::trace::trace_target;
+use crate::ir::{CertifiedFinding, ComplexityIr, Confidence, FindingKind, IrNode};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-/// Structural boundary ceremony (`PartitionGraph.boundaryCeremony` in `Cohesion.lean`)
-/// in linear `[consumers × (cognitive + volatility)]` units matching `ArchGraph`.
-const MODULE_BOUNDARY_CEREMONY: u64 = 1_000;
-const DIRECTORY_BOUNDARY_CEREMONY: u64 = 2_000;
-const REQUIREMENT_BOUNDARY_CEREMONY: u64 = 2_000;
-
-/// Detect "kitchen-sink" modules via the exact `PartitionGraph` cost functional
-/// (`repartitionReduction` in `formal/CodeComplexity/Models/Cohesion.lean`).
-pub(crate) fn detect_mixed_responsibility_modules(
-    working: &ComplexityIr,
-    spec: &ResolvedSpec,
-    map: &ComplexityMap,
-    accepted_ids: &HashSet<&str>,
-    findings: &mut Vec<CertifiedFinding>,
-) {
-    let ext_sym_callers = count_external_symbol_callers(working);
-    for node in &working.nodes {
-        if node.role != NodeRole::Concrete || !node.protected_aspects.is_empty() {
-            continue;
-        }
-        let pg = build_symbol_partition_graph(node, &ext_sym_callers);
-        let Some(outcome) = pg.find_improving_partition() else {
-            continue;
-        };
-        let cluster_desc =
-            format_symbol_clusters(&pg, &outcome.clusters, node, working, spec, map);
-        let savings = (outcome.clusters.len() as u64 - 1) * 5;
-        let fid = format!("mixed-module:{}", node.id);
-        findings.push(CertifiedFinding {
-            accepted: accepted_ids.contains(fid.as_str()),
-            id: fid,
-            kind: FindingKind::MixedResponsibilityModule,
-            node_id: node.id.clone(),
-            savings,
-            confidence: Confidence::HeuristicSyntax,
-            reason: format!(
-                "Module '{}' admits a lower-cost {}-cluster partition (partitionCost {} -> {}): {}; splitting by responsibility reduces coupled surface and unrelated change propagation.",
-                node.id,
-                outcome.clusters.len(),
-                outcome.trivial_cost,
-                outcome.best_cost,
-                cluster_desc
-            ),
-        });
-    }
-}
-
-fn count_external_symbol_callers(ir: &ComplexityIr) -> HashMap<(&str, &str), u64> {
-    let mut counts: HashMap<(&str, &str), u64> = HashMap::new();
-    let node_map: HashMap<&str, &IrNode> = ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    for caller in &ir.nodes {
-        let mut refs: HashSet<&str> = caller
-            .top_level_external_refs
-            .iter()
-            .map(String::as_str)
-            .collect();
-        for s in &caller.symbols {
-            refs.extend(s.external_refs.iter().map(String::as_str));
-        }
-        for dep_id in &caller.deps {
-            if let Some(target) = node_map.get(dep_id.as_str()) {
-                for sym in &target.symbols {
-                    let short = short_ident(&sym.name);
-                    if refs.contains(sym.name.as_str()) || refs.contains(short) {
-                        *counts.entry((target.id.as_str(), sym.name.as_str())).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-    }
-    counts
-}
-
-fn build_symbol_partition_graph(
-    node: &IrNode,
-    ext_sym_callers: &HashMap<(&str, &str), u64>,
-) -> PartitionGraph {
-    let idx_by_name: HashMap<&str, usize> = node
-        .symbols
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.name.as_str(), i))
-        .collect();
-    let ids: Vec<String> = node.symbols.iter().map(|s| s.name.clone()).collect();
-    let demand: Vec<u64> = node
-        .symbols
-        .iter()
-        .map(|s| {
-            let ext = ext_sym_callers
-                .get(&(node.id.as_str(), s.name.as_str()))
-                .copied()
-                .unwrap_or(0);
-            if s.cognitive > 0 { 1 + ext } else { ext }
-        })
-        .collect();
-    let exposure: Vec<u64> = node.symbols.iter().map(|s| s.cognitive).collect();
-
-    let mut edges = Vec::new();
-    for (u, sym) in node.symbols.iter().enumerate() {
-        for r in &sym.local_refs {
-            if let Some(&v) = idx_by_name.get(r.as_str()) {
-                if u != v {
-                    let w = demand[u].saturating_mul(exposure[v]);
-                    edges.push((u, v, w));
-                }
-            }
-        }
-        // Bind class constructors to their owning class symbol (`Foo.constructor` / `Foo.__init__` <-> `Foo`)
-        // with non-zero structural weight so a class and its own constructor can never split into separate clusters.
-        if let Some(owner) = sym
-            .name
-            .strip_suffix(".constructor")
-            .or_else(|| sym.name.strip_suffix(".__init__"))
-        {
-            if let Some(&owner_idx) = idx_by_name.get(owner) {
-                if u != owner_idx {
-                    let bind_w = MODULE_BOUNDARY_CEREMONY.saturating_add(1);
-                    edges.push((u, owner_idx, bind_w));
-                    edges.push((owner_idx, u, bind_w));
-                }
-            }
-        }
-    }
-
-    PartitionGraph {
-        ids,
-        demand,
-        exposure,
-        edges,
-        boundary_ceremony: MODULE_BOUNDARY_CEREMONY,
-    }
-}
+pub(crate) const DIRECTORY_BOUNDARY_CEREMONY: u64 = 2_000;
+pub(crate) const REQUIREMENT_BOUNDARY_CEREMONY: u64 = 2_000;
 
 /// Detect "kitchen-sink" flat directories via the exact `PartitionGraph` cost functional.
 pub(crate) fn detect_mixed_responsibility_directories(
@@ -247,7 +114,7 @@ pub(crate) fn detect_mixed_responsibility_requirements(
     }
 }
 
-fn count_external_importers<'a>(
+pub(crate) fn count_external_importers<'a>(
     ir: &'a ComplexityIr,
     subset: &[&'a IrNode],
 ) -> HashMap<&'a str, u64> {
@@ -266,7 +133,7 @@ fn count_external_importers<'a>(
     counts
 }
 
-fn build_module_partition_graph(
+pub(crate) fn build_module_partition_graph(
     nodes: &[&IrNode],
     ext_importers: &HashMap<&str, u64>,
     eff_vol: &HashMap<String, u64>,
@@ -315,7 +182,7 @@ fn build_module_partition_graph(
     }
 }
 
-fn node_cognitive(node: &IrNode) -> u64 {
+pub(crate) fn node_cognitive(node: &IrNode) -> u64 {
     node.symbols.iter().map(|s| s.cognitive).sum()
 }
 
@@ -324,7 +191,7 @@ fn node_cognitive(node: &IrNode) -> u64 {
 /// a file directly mapped to another requirement) ensures an outer caller requirement
 /// (`cli.main` -> `extract.all` -> `ts_parse.ts`) does not steal exclusive ownership of
 /// `extract.all`'s internal modules.
-fn build_exclusive_req_owners(
+pub(crate) fn build_exclusive_req_owners(
     working: &ComplexityIr,
     spec: &ResolvedSpec,
     map: &ComplexityMap,
@@ -390,64 +257,10 @@ fn walk_req_owned_files<'a>(
     }
 }
 
-fn parent_dir(path: &str) -> String {
+pub(crate) fn parent_dir(path: &str) -> String {
     match path.rsplit_once('/') {
         Some((dir, _)) => dir.to_string(),
         None => ".".to_string(),
-    }
-}
-
-fn format_symbol_clusters(
-    pg: &PartitionGraph,
-    clusters: &[PartitionCluster],
-    node: &IrNode,
-    working: &ComplexityIr,
-    spec: &ResolvedSpec,
-    map: &ComplexityMap,
-) -> String {
-    clusters
-        .iter()
-        .take(4)
-        .map(|c| {
-            let names: Vec<&str> = c.indices.iter().map(|&i| pg.ids[i].as_str()).collect();
-            let preview: Vec<&str> = names.iter().take(3).copied().collect();
-            let cog: u64 = c.indices.iter().map(|&i| node.symbols[i].cognitive).sum();
-            let req_tag = format_symbol_req_tag(&names, working, spec, map, &node.id);
-            format!(
-                "[{} syms, cog={cog}: {}]{req_tag}",
-                c.indices.len(),
-                preview.join(", ")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
-fn format_symbol_req_tag(
-    names: &[&str],
-    working: &ComplexityIr,
-    spec: &ResolvedSpec,
-    map: &ComplexityMap,
-    file_id: &str,
-) -> String {
-    if !spec.is_defined || map.mappings.is_empty() {
-        return String::new();
-    }
-    let mut domains = BTreeSet::new();
-    for &s in names.iter().take(4) {
-        let tr = trace_target(working, spec, map, &format!("{file_id}::{s}"));
-        for r in tr.requirements {
-            let dom = r.requirement_id.split('.').next().unwrap_or(&r.requirement_id);
-            domains.insert(dom.to_string());
-        }
-    }
-    if domains.is_empty() {
-        String::new()
-    } else {
-        format!(
-            " [reqs: {}]",
-            domains.into_iter().take(2).collect::<Vec<_>>().join(", ")
-        )
     }
 }
 
@@ -506,176 +319,6 @@ fn format_file_req_tag(
             " [reqs: {}]",
             domains.into_iter().take(2).collect::<Vec<_>>().join(", ")
         )
-    }
-}
-
-/// Inspect the full `PartitionGraph` cohesion breakdown for a module, directory, or requirement.
-/// Returns every cluster with ALL its members (sorted by cognitive complexity) so engineers
-/// and coding agents never have to guess from truncated 3-item summaries.
-pub fn explain_cohesion(
-    ir: &ComplexityIr,
-    spec: &ResolvedSpec,
-    map: &ComplexityMap,
-    target: &str,
-) -> Option<CohesionExplanation> {
-    let trimmed = target.trim().trim_end_matches('/');
-    if let Some(node) = ir.nodes.iter().find(|n| n.id == trimmed) {
-        return Some(explain_module_cohesion(ir, node));
-    }
-    let dir_nodes: Vec<&IrNode> = ir
-        .nodes
-        .iter()
-        .filter(|n| parent_dir(&n.id) == trimmed)
-        .collect();
-    if !dir_nodes.is_empty() {
-        return Some(explain_node_set_cohesion(
-            ir,
-            trimmed,
-            CohesionScope::Directory,
-            &dir_nodes,
-            DIRECTORY_BOUNDARY_CEREMONY,
-        ));
-    }
-    if spec.requirements.contains_key(trimmed) {
-        let node_map: HashMap<&str, &IrNode> =
-            ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-        let owner_by_file = build_exclusive_req_owners(ir, spec, map);
-        let owned: Vec<&IrNode> = owner_by_file
-            .iter()
-            .filter(|(_, owner)| owner.as_str() == trimmed)
-            .filter_map(|(f, _)| node_map.get(f.as_str()).copied())
-            .collect();
-        return Some(explain_node_set_cohesion(
-            ir,
-            trimmed,
-            CohesionScope::Requirement,
-            &owned,
-            REQUIREMENT_BOUNDARY_CEREMONY,
-        ));
-    }
-    None
-}
-
-fn explain_module_cohesion(ir: &ComplexityIr, node: &IrNode) -> CohesionExplanation {
-    let ext_sym_callers = count_external_symbol_callers(ir);
-    let pg = build_symbol_partition_graph(node, &ext_sym_callers);
-    let cog_by_idx: Vec<u64> = node.symbols.iter().map(|s| s.cognitive).collect();
-    build_cohesion_explanation(
-        &node.id,
-        CohesionScope::Module,
-        &pg,
-        &cog_by_idx,
-        MODULE_BOUNDARY_CEREMONY,
-    )
-}
-
-fn explain_node_set_cohesion(
-    ir: &ComplexityIr,
-    target: &str,
-    scope: CohesionScope,
-    nodes: &[&IrNode],
-    ceremony: u64,
-) -> CohesionExplanation {
-    let eff_vol = propagated_volatility(ir);
-    let ext_importers = count_external_importers(ir, nodes);
-    let pg = build_module_partition_graph(nodes, &ext_importers, &eff_vol, ceremony);
-    let cog_by_idx: Vec<u64> = nodes.iter().map(|n| node_cognitive(n)).collect();
-    build_cohesion_explanation(target, scope, &pg, &cog_by_idx, ceremony)
-}
-
-fn build_cohesion_explanation(
-    target: &str,
-    scope: CohesionScope,
-    pg: &PartitionGraph,
-    cog_by_idx: &[u64],
-    ceremony: u64,
-) -> CohesionExplanation {
-    let member_count = pg.ids.len();
-    let outcome = pg.find_improving_partition();
-    match outcome {
-        Some(out) => {
-            let clusters = out
-                .clusters
-                .iter()
-                .enumerate()
-                .map(|(idx, c)| build_cluster_detail(idx + 1, c, pg, cog_by_idx))
-                .collect::<Vec<_>>();
-            let summary = format!(
-                "Mixed responsibility: {}-cluster partition lowers partitionCost from {} to {} (ceremony={ceremony}).",
-                clusters.len(),
-                out.trivial_cost,
-                out.best_cost
-            );
-            CohesionExplanation {
-                target: target.to_string(),
-                scope,
-                is_mixed: true,
-                trivial_cost: out.trivial_cost,
-                best_cost: out.best_cost,
-                boundary_ceremony: ceremony,
-                member_count,
-                clusters,
-                summary,
-            }
-        }
-        None => {
-            let trivial_cost = pg.trivial_cost();
-            let all_indices: Vec<usize> = (0..member_count).collect();
-            let single = PartitionCluster {
-                total_exposure: all_indices.iter().map(|&i| pg.exposure[i]).sum(),
-                indices: all_indices,
-            };
-            let clusters = if member_count > 0 {
-                vec![build_cluster_detail(1, &single, pg, cog_by_idx)]
-            } else {
-                Vec::new()
-            };
-            let summary = format!(
-                "Cohesive: no partition improves on trivial single-cluster partitionCost={trivial_cost} (ceremony={ceremony})."
-            );
-            CohesionExplanation {
-                target: target.to_string(),
-                scope,
-                is_mixed: false,
-                trivial_cost,
-                best_cost: trivial_cost,
-                boundary_ceremony: ceremony,
-                member_count,
-                clusters,
-                summary,
-            }
-        }
-    }
-}
-
-fn build_cluster_detail(
-    index: usize,
-    c: &PartitionCluster,
-    pg: &PartitionGraph,
-    cog_by_idx: &[u64],
-) -> CohesionClusterDetail {
-    let mut members: Vec<CohesionMember> = c
-        .indices
-        .iter()
-        .map(|&i| CohesionMember {
-            id: pg.ids[i].clone(),
-            cognitive: cog_by_idx.get(i).copied().unwrap_or(0),
-            demand: pg.demand[i],
-            exposure: pg.exposure[i],
-        })
-        .collect();
-    members.sort_by(|a, b| {
-        b.cognitive
-            .cmp(&a.cognitive)
-            .then_with(|| b.exposure.cmp(&a.exposure))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    let total_cognitive = members.iter().map(|m| m.cognitive).sum();
-    CohesionClusterDetail {
-        index,
-        total_cognitive,
-        total_exposure: c.total_exposure,
-        members,
     }
 }
 

@@ -2,8 +2,8 @@ pub mod project;
 pub mod resolve;
 
 use crate::extract::metrics::{
-    ExtractedModule, WalkStats, add_param_surface, detect_flag_call, finalize_module, node_text,
-    record_common_ast_node, strip_quotes,
+    ExtractedModule, RawTypeDecl, WalkStats, add_param_surface, collect_type_refs,
+    detect_flag_call, finalize_module, node_text, record_common_ast_node, strip_quotes,
 };
 use crate::extract::symbols::{
     RawSymbol, collect_identifiers, count_cognitive, count_decisions, finalize_symbols,
@@ -138,17 +138,25 @@ fn visit_go_type(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
     }
     let exported = is_go_exported(name);
     let type_node = node.child_by_field_name("type");
-    if type_node.is_some_and(|t| t.kind() == "interface_type") {
+    let surface = if type_node.is_some_and(|t| t.kind() == "interface_type") {
         stats.port_decls += 1;
-        if exported {
-            let methods = type_node.map_or(0, |t| t.named_child_count() as u64);
-            stats.exported_surface += 1 + methods;
-        }
+        1 + type_node.map_or(0, |t| t.named_child_count() as u64)
     } else {
         stats.schema_decls += 1;
-        if exported {
-            stats.exported_surface += 1;
-        }
+        1 + type_node
+            .and_then(|t| t.child_by_field_name("fields"))
+            .map_or(0, |f| f.named_child_count() as u64)
+    };
+    if exported {
+        stats.exported_surface += surface;
+        let mut refs = BTreeSet::new();
+        collect_type_refs(node, src, &mut refs);
+        refs.remove(name);
+        stats.raw_type_decls.push(RawTypeDecl {
+            name: name.to_string(),
+            surface,
+            refs,
+        });
     }
 }
 

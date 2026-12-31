@@ -90,8 +90,17 @@ pub fn arch_cost(ir: &ComplexityIr) -> u64 {
         .fold(0u64, |a, b| a.saturating_add(b))
 }
 
-/// Compute multi-axis complexity vector (`MultiAxisSystem`: Code × Ops × Cognitive).
+/// Compute multi-axis complexity vector (`MultiAxisSystem`: Code × Ops × Cognitive)
+/// over inter-module architectural coupling only (`intra_colocation = 0`).
 pub fn multi_axis_cost(ir: &ComplexityIr) -> MultiAxisCost {
+    unified_multi_axis_cost(ir, 0)
+}
+
+/// Compute unified multi-axis complexity vector (`UnifiedArchGraph` in `Unified.lean`):
+/// * `code = ∑ impl_cost`
+/// * `ops = ops_cost`
+/// * `cognitive = inter_module_coupling + intra_colocation`
+pub fn unified_multi_axis_cost(ir: &ComplexityIr, intra_colocation: u64) -> MultiAxisCost {
     let eff_vol = propagated_volatility(ir);
     let node_map: HashMap<&str, &IrNode> =
         ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
@@ -102,7 +111,7 @@ pub fn multi_axis_cost(ir: &ComplexityIr) -> MultiAxisCost {
         .map(|n| n.impl_cost)
         .fold(0u64, |a, b| a.saturating_add(b));
 
-    let cognitive: u64 = ir
+    let inter_coupling: u64 = ir
         .nodes
         .iter()
         .map(|u| {
@@ -120,7 +129,7 @@ pub fn multi_axis_cost(ir: &ComplexityIr) -> MultiAxisCost {
     MultiAxisCost {
         code,
         ops: ir.ops_cost,
-        cognitive,
+        cognitive: inter_coupling.saturating_add(intra_colocation),
     }
 }
 

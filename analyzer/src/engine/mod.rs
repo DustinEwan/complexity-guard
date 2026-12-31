@@ -1,18 +1,21 @@
 pub mod cohesion;
 pub mod detect;
+pub mod explain;
 pub mod graph;
 pub mod layout;
 pub mod partition;
 pub mod query;
 pub mod relocate;
+pub mod symbol_cohesion;
 pub mod trace;
 pub mod traceability;
 pub mod transform;
 
-pub use cohesion::explain_cohesion;
+pub use explain::explain_cohesion;
+pub use symbol_cohesion::total_intra_module_colocation;
 pub use graph::{
     arch_cost, multi_axis_cost, propagated_volatility, reachable_nodes,
-    strongly_connected_components,
+    strongly_connected_components, unified_multi_axis_cost,
 };
 pub use transform::{
     bypass_reexports, inline_port, is_bypassable_reexporter, is_inlineable_port,
@@ -24,9 +27,9 @@ use crate::config::{
     ComplexityMap, ComplexityPolicy, ComplexitySpec, Requirement, ResolvedSpec, TraceMapping,
 };
 use crate::engine::cohesion::{
-    detect_mixed_responsibility_directories, detect_mixed_responsibility_modules,
-    detect_mixed_responsibility_requirements,
+    detect_mixed_responsibility_directories, detect_mixed_responsibility_requirements,
 };
+use crate::engine::symbol_cohesion::detect_mixed_responsibility_modules;
 use crate::engine::detect::{
     detect_complex_symbols, detect_cyclic_sccs, detect_dead_modules, detect_dead_symbols,
     detect_hybrid_reexports, detect_shallow_ports,
@@ -55,7 +58,9 @@ pub fn analyze(
     policy: &ComplexityPolicy,
 ) -> AnalysisReport {
     let initial_arch_cost = arch_cost(ir);
-    let initial_axes = multi_axis_cost(ir);
+    let initial_colocation = total_intra_module_colocation(ir);
+    let initial_structural_cost = initial_arch_cost.saturating_add(initial_colocation);
+    let initial_axes = unified_multi_axis_cost(ir, initial_colocation);
     let initial_scalar = initial_axes.scalarize(&policy.axis_weights);
     let initial_reachable = reachable_nodes(ir);
     let accepted_ids = policy.accepted_ids();
@@ -161,6 +166,8 @@ pub fn analyze(
         node_count: ir.nodes.len(),
         reachable_count: initial_reachable.len(),
         total_arch_cost: initial_arch_cost,
+        intra_colocation: initial_colocation,
+        total_structural_cost: initial_structural_cost,
         axes: initial_axes,
         scalar_cost: initial_scalar,
         total_certified_savings,
@@ -377,6 +384,12 @@ pub fn diff_irs(
         base_arch_cost: base_report.total_arch_cost,
         head_arch_cost: head_report.total_arch_cost,
         arch_cost_delta: head_report.total_arch_cost as i64 - base_report.total_arch_cost as i64,
+        base_colocation: base_report.intra_colocation,
+        head_colocation: head_report.intra_colocation,
+        base_structural_cost: base_report.total_structural_cost,
+        head_structural_cost: head_report.total_structural_cost,
+        structural_cost_delta: head_report.total_structural_cost as i64
+            - base_report.total_structural_cost as i64,
         base_axes: base_report.axes,
         head_axes: head_report.axes,
         pareto_verdict,

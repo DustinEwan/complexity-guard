@@ -1,4 +1,5 @@
-use crate::config::{CONFIG_DIR, ComplexityMap, ComplexityPolicy, ResolvedSpec};
+use crate::config::policy::ComplexityPolicy;
+use crate::config::{CONFIG_DIR, ComplexityMap, ResolvedSpec};
 use crate::engine;
 use crate::extract::extract_repo_incremental;
 use crate::extract::git::{GitSignals, git_head_sha};
@@ -15,7 +16,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const CACHE_FILE: &str = "cache.cx";
-const CACHE_MAGIC: &[u8; 5] = b"CXGH\x04";
+const CACHE_MAGIC: &[u8; 5] = b"CXGH\x05";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedFile {

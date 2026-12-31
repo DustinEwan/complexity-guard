@@ -1,4 +1,4 @@
-use crate::config::ComplexityPolicy;
+use crate::config::policy::ComplexityPolicy;
 use crate::engine::graph::{arch_cost, propagated_volatility, strongly_connected_components};
 use crate::engine::transform::{
     bypass_reexports, inline_port, is_bypassable_reexporter, is_inlineable_port, remove_node,

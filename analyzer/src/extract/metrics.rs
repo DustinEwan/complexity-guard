@@ -1,8 +1,11 @@
-use crate::ir::{FlagRef, IrSymbol, Language, NodeRole, ProtectedAspect};
+pub(crate) use crate::extract::ast_util::{
+    add_param_surface, clean_join, collect_type_refs, detect_flag_call,
+    extract_first_quoted_literal, is_decision_node, is_tiny_forwarder, node_text,
+    record_common_ast_node, strip_quotes,
+};
+use crate::ir::{FlagRef, IrSymbol, IrTypeDecl, Language, NodeRole, ProtectedAspect};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
-use std::path::{Component, Path, PathBuf};
-use tree_sitter::Node;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedModule {
@@ -19,6 +22,8 @@ pub struct ExtractedModule {
     pub protected_aspects: Vec<ProtectedAspect>,
     pub is_entrypoint_hint: bool,
     pub symbols: Vec<IrSymbol>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_decls: Vec<IrTypeDecl>,
     pub top_level_refs: Vec<String>,
     pub top_level_external_refs: Vec<String>,
     /// Optional package identifier for directory-scoped package languages (e.g. Go `package foo`).
@@ -47,6 +52,12 @@ pub struct ExtractedModule {
     pub reexport_counts: Vec<(String, u64)>,
 }
 
+pub(crate) struct RawTypeDecl {
+    pub name: String,
+    pub surface: u64,
+    pub refs: BTreeSet<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct WalkStats {
     pub concrete_bodies: u64,
@@ -69,7 +80,8 @@ pub(crate) struct WalkStats {
     pub local_declared_idents: BTreeSet<String>,
     pub has_init_fn: bool,
     pub exported_decl_count: u64,
-    pub reexport_counts: std::collections::BTreeMap<String, u64>,
+    pub reexport_counts: BTreeMap<String, u64>,
+    pub raw_type_decls: Vec<RawTypeDecl>,
 }
 
 pub fn detect_language(path: &str) -> Option<Language> {
@@ -85,139 +97,6 @@ pub fn detect_language(path: &str) -> Option<Language> {
     } else {
         None
     }
-}
-
-pub(crate) fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
-    node.utf8_text(src).unwrap_or("")
-}
-
-pub(crate) fn strip_quotes(s: &str) -> String {
-    s.trim()
-        .trim_matches('"')
-        .trim_matches('\'')
-        .trim_matches('`')
-        .to_string()
-}
-
-pub(crate) fn extract_first_quoted_literal(s: &str) -> Option<String> {
-    for quote in ['"', '\''] {
-        if let Some(start) = s.find(quote) {
-            let rest = &s[start + 1..];
-            if let Some(end) = rest.find(quote) {
-                return Some(rest[..end].to_string());
-            }
-        }
-    }
-    None
-}
-
-pub(crate) fn record_common_ast_node(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
-    let kind = node.kind();
-    if matches!(kind, "comment" | "line_comment" | "block_comment") {
-        check_comment_protection(node_text(node, src), &mut stats.protected_aspects);
-    }
-    if is_decision_node(kind) {
-        stats.branch_points += 1;
-    }
-}
-
-fn check_comment_protection(comment_text: &str, out: &mut BTreeSet<ProtectedAspect>) {
-    let lower = comment_text.to_ascii_lowercase();
-    if lower.contains("@cx-protect:") || lower.contains("cx-protect:") {
-        if lower.contains("perf") {
-            out.insert(ProtectedAspect::Perf);
-        }
-        if lower.contains("fault_tolerance") || lower.contains("fault-tolerance") {
-            out.insert(ProtectedAspect::FaultTolerance);
-        }
-        if lower.contains("crypto") {
-            out.insert(ProtectedAspect::Crypto);
-        }
-        if lower.contains("concurrency") {
-            out.insert(ProtectedAspect::Concurrency);
-        }
-    }
-}
-
-pub(crate) fn add_param_surface(node: Node<'_>, stats: &mut WalkStats) {
-    if let Some(params) = node.child_by_field_name("parameters") {
-        stats.exported_surface += params.named_child_count() as u64;
-    }
-}
-
-pub(crate) fn is_tiny_forwarder(text: &str) -> bool {
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with('#'))
-        .collect();
-    if lines.len() > 5 {
-        return false;
-    }
-    let joined = lines.join(" ");
-    !joined.contains("if ")
-        && !joined.contains("for ")
-        && !joined.contains("while ")
-        && !joined.contains("match ")
-        && (joined.contains("self.")
-            || joined.contains("this.")
-            || joined.contains("inner.")
-            || joined.contains("return new "))
-}
-
-pub(crate) fn detect_flag_call(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
-    let Some(func_node) = node.child_by_field_name("function") else {
-        return;
-    };
-    let func_text = node_text(func_node, src);
-    let callee = func_text
-        .rsplit(['.', ':'])
-        .next()
-        .unwrap_or(func_text)
-        .trim()
-        .to_ascii_lowercase();
-    let is_flag_fn = matches!(
-        callee.as_str(),
-        "is_enabled" | "isenabled" | "feature_flag" | "featureflag" | "flag_enabled" | "get_flag"
-    );
-    if !is_flag_fn {
-        return;
-    }
-    let Some(args_node) = node.child_by_field_name("arguments") else {
-        return;
-    };
-    if let Some(flag_name) = extract_first_quoted_literal(node_text(args_node, src)) {
-        if !flag_name.is_empty() {
-            stats.flag_refs.push(FlagRef {
-                name: flag_name,
-                branch_cost: 3,
-            });
-        }
-    }
-}
-
-pub(crate) fn is_decision_node(kind: &str) -> bool {
-    matches!(
-        kind,
-        "if_statement"
-            | "if_expression"
-            | "for_statement"
-            | "for_in_statement"
-            | "for_expression"
-            | "while_statement"
-            | "while_expression"
-            | "loop_expression"
-            | "switch_case"
-            | "match_arm"
-            | "case_clause"
-            | "expression_case"
-            | "type_case"
-            | "communication_case"
-            | "catch_clause"
-            | "except_clause"
-            | "ternary_expression"
-            | "conditional_expression"
-    )
 }
 
 pub(crate) fn finalize_module(
@@ -258,6 +137,7 @@ pub(crate) fn finalize_module(
         + stats.branch_points)
         .max(1);
     let surface = stats.exported_surface.max(1);
+    let type_decls = finalize_type_decls(stats.raw_type_decls, &symbols);
 
     ExtractedModule {
         language: lang,
@@ -272,6 +152,7 @@ pub(crate) fn finalize_module(
         protected_aspects: stats.protected_aspects.into_iter().collect(),
         is_entrypoint_hint: stats.has_main_fn,
         symbols,
+        type_decls,
         top_level_refs,
         top_level_external_refs,
         package_name: stats.package_name,
@@ -285,22 +166,37 @@ pub(crate) fn finalize_module(
     }
 }
 
-pub(crate) fn clean_join(base: &Path, rel: &str) -> String {
-    let joined = if base.as_os_str().is_empty() {
-        PathBuf::from(rel)
-    } else {
-        base.join(rel)
-    };
-    let mut parts: Vec<String> = Vec::new();
-    for comp in joined.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                parts.pop();
-            }
-            Component::Normal(os) => parts.push(os.to_string_lossy().into_owned()),
-            Component::RootDir | Component::Prefix(_) => {}
-        }
+fn finalize_type_decls(raw: Vec<RawTypeDecl>, symbols: &[IrSymbol]) -> Vec<IrTypeDecl> {
+    if raw.is_empty() {
+        return Vec::new();
     }
-    parts.join("/")
+    let mut by_name: BTreeMap<String, RawTypeDecl> = BTreeMap::new();
+    for td in raw {
+        by_name
+            .entry(td.name.clone())
+            .and_modify(|existing| {
+                existing.surface = existing.surface.saturating_add(td.surface);
+                existing.refs.extend(td.refs.iter().cloned());
+            })
+            .or_insert(td);
+    }
+    let mut local_names: BTreeSet<String> = by_name.keys().cloned().collect();
+    for s in symbols {
+        local_names.insert(s.name.clone());
+    }
+    by_name
+        .into_values()
+        .map(|td| {
+            let local_refs = td
+                .refs
+                .into_iter()
+                .filter(|r| r != &td.name && local_names.contains(r))
+                .collect();
+            IrTypeDecl {
+                name: td.name,
+                surface: td.surface.max(1),
+                local_refs,
+            }
+        })
+        .collect()
 }

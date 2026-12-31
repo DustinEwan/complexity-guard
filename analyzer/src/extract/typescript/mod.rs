@@ -2,8 +2,8 @@ pub mod jsonc;
 pub mod project;
 
 use crate::extract::metrics::{
-    ExtractedModule, WalkStats, add_param_surface, clean_join, detect_flag_call,
-    extract_first_quoted_literal, finalize_module, is_tiny_forwarder, node_text,
+    ExtractedModule, RawTypeDecl, WalkStats, add_param_surface, clean_join, collect_type_refs,
+    detect_flag_call, extract_first_quoted_literal, finalize_module, is_tiny_forwarder, node_text,
     record_common_ast_node, strip_quotes,
 };
 use crate::extract::symbols::{
@@ -53,8 +53,8 @@ fn walk_ts(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
     record_common_ast_node(node, src, stats);
     match node.kind() {
         "import_statement" | "export_statement" => visit_ts_import_export(node, src, stats),
-        "interface_declaration" => visit_ts_interface(node, stats),
-        "type_alias_declaration" => visit_ts_type_alias(node, stats),
+        "interface_declaration" => visit_ts_interface(node, src, stats),
+        "type_alias_declaration" => visit_ts_type_alias(node, src, stats),
         "function_declaration" | "method_definition" => visit_ts_fn_or_method(node, src, stats),
         "arrow_function" | "function_expression" => {
             stats.concrete_bodies += 1;
@@ -225,20 +225,23 @@ fn count_ts_export_items(node: Node<'_>) -> u64 {
     1
 }
 
-fn visit_ts_interface(node: Node<'_>, stats: &mut WalkStats) {
+fn visit_ts_interface(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
     let mut has_methods = false;
+    let mut members = 0u64;
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         if matches!(child.kind(), "interface_body" | "object_type") {
-            stats.exported_surface += child.named_child_count() as u64;
+            members += child.named_child_count() as u64;
             has_methods |= has_child_kind(child, "method_signature");
         }
     }
+    stats.exported_surface += members;
     if has_methods {
         stats.port_decls += 1;
     } else {
         stats.schema_decls += 1;
     }
+    record_ts_exported_type_decl(node, src, members.max(1), stats);
 }
 
 fn has_child_kind(node: Node<'_>, target: &str) -> bool {
@@ -246,14 +249,43 @@ fn has_child_kind(node: Node<'_>, target: &str) -> bool {
     node.children(&mut cursor).any(|c| c.kind() == target)
 }
 
-fn visit_ts_type_alias(node: Node<'_>, stats: &mut WalkStats) {
+fn visit_ts_type_alias(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
     stats.schema_decls += 1;
+    let mut members = 0u64;
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         if child.kind() == "object_type" {
-            stats.exported_surface += child.named_child_count() as u64;
+            members += child.named_child_count() as u64;
         }
     }
+    stats.exported_surface += members;
+    record_ts_exported_type_decl(node, src, members.max(1), stats);
+}
+
+fn record_ts_exported_type_decl(
+    node: Node<'_>,
+    src: &[u8],
+    surface: u64,
+    stats: &mut WalkStats,
+) {
+    if !node.parent().is_some_and(|p| p.kind() == "export_statement") {
+        return;
+    }
+    let Some(name_node) = node.child_by_field_name("name") else {
+        return;
+    };
+    let name = node_text(name_node, src).trim();
+    if name.is_empty() {
+        return;
+    }
+    let mut refs = BTreeSet::new();
+    collect_type_refs(node, src, &mut refs);
+    refs.remove(name);
+    stats.raw_type_decls.push(RawTypeDecl {
+        name: name.to_string(),
+        surface,
+        refs,
+    });
 }
 
 fn visit_ts_fn_or_method(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {

@@ -24,7 +24,9 @@ requirements:
   - id: cx.certified-engine.traceability
     summary: "Enforce requirement coverage, delegated boundaries, orphan detection, and retired flags"
   - id: cx.certified-engine.cohesion
-    summary: "Detect mixed-responsibility modules, directories, and coarse requirements without size caps"
+    summary: "Detect mixed-responsibility modules, schemas, directories, and coarse requirements without size caps"
+  - id: cx.certified-engine.layout
+    summary: "Detect over-fragmented private modules and misplaced files across directories"
   - id: cx.certified-engine.query-trace
     summary: "Execute exact/fuzzy graph queries, hierarchical requirement rollups, and reverse traces"
   - id: cx.certified-engine.lean-verify

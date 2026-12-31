@@ -1,12 +1,13 @@
 pub mod resolve;
 
 use crate::extract::metrics::{
-    ExtractedModule, WalkStats, add_param_surface, detect_flag_call, finalize_module,
-    is_tiny_forwarder, node_text, record_common_ast_node,
+    ExtractedModule, RawTypeDecl, WalkStats, add_param_surface, collect_type_refs,
+    detect_flag_call, finalize_module, is_tiny_forwarder, node_text, record_common_ast_node,
 };
 use crate::extract::symbols::{RawSymbol, finalize_symbols, push_named_symbol};
 use crate::ir::{Language, ProtectedAspect, SymbolKind};
 use anyhow::{Context, Result};
+use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser};
 
 pub(crate) fn parse_rust(path: &str, source: &str) -> Result<ExtractedModule> {
@@ -100,9 +101,23 @@ fn visit_rust_mod(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
 
 fn add_rust_pub_body_surface(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
     if has_rust_pub(node, src) {
-        stats.exported_surface += 1;
-        if let Some(body) = node.child_by_field_name("body") {
-            stats.exported_surface += body.named_child_count() as u64;
+        let body_members = node
+            .child_by_field_name("body")
+            .map_or(0, |b| b.named_child_count() as u64);
+        let surface = 1 + body_members;
+        stats.exported_surface += surface;
+        if let Some(name_node) = node.child_by_field_name("name") {
+            let name = node_text(name_node, src).trim();
+            if !name.is_empty() {
+                let mut refs = BTreeSet::new();
+                collect_type_refs(node, src, &mut refs);
+                refs.remove(name);
+                stats.raw_type_decls.push(RawTypeDecl {
+                    name: name.to_string(),
+                    surface,
+                    refs,
+                });
+            }
         }
     }
 }

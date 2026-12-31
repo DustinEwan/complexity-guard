@@ -2,6 +2,7 @@ module
 
 public import CodeComplexity.Decomposition
 public import CodeComplexity.Models.Cohesion
+public import CodeComplexity.Models.Unified
 
 /-!
 # Example: Responsibility Cohesion, Hierarchical Rollups, and Cross-Layer Delegation
@@ -552,5 +553,68 @@ theorem shared_util_retire_rust_protects_shared :
   refine ⟨hmarg, ?_⟩
   rw [hmarg, hI_rust]
   norm_num
+
+/-! ### 10. Unified Structural Cost: God-File Split vs. 1-File Monolith vs. Micro-Shredding -/
+
+/-- A 1-file monolith (`code = 300`, `inter = 0`, `intraCoLoc = 4000`) has lower raw
+`archCost` (`300`) than a 3-module vertical slice (`code = 300`, `inter = 500`, `intraCoLoc = 200`),
+yet the vertical slice strictly wins on `totalStructuralCost` (`1000 < 4300`). -/
+def monolithUnified : UnifiedArchGraph where
+  arch := {
+    nodes := {0}
+    deps := fun _ => ∅
+    role := fun _ => .concrete
+    implCost := fun _ => 300
+    surface := fun _ => 100
+    volatility := fun _ => 0
+    roots := {0}
+  }
+  intraCoLocation := fun _ => 4000
+
+def modularUnified : UnifiedArchGraph where
+  arch := {
+    nodes := {0, 1, 2}
+    deps
+      | 0 => {1, 2}
+      | _ => ∅
+    role := fun _ => .concrete
+    implCost := fun _ => 100
+    surface := fun _ => 250
+    volatility := fun _ => 0
+    roots := {0}
+  }
+  intraCoLocation
+    | 0 => 0
+    | 1 => 100
+    | 2 => 100
+    | _ => 0
+
+theorem modular_beats_monolith_despite_higher_archCost :
+    monolithUnified.arch.archCost < modularUnified.arch.archCost ∧
+    modularUnified.totalStructuralCost < monolithUnified.totalStructuralCost := by
+  constructor
+  · decide
+  · rw [UnifiedArchGraph.modular_beats_monolith_iff monolithUnified modularUnified (m := 0)
+      rfl (by decide) (by decide)]
+    decide
+
+/-- **Surface-Bearing Schema / Contract Cohesion:**
+Even when all declarations in a God-Contract file have `cognitive = 0` (pure interfaces/types),
+instantiating `PartitionGraph.exposure` with exported member surface (`30` per domain cluster)
+yields a strictly cheaper 2-cluster split (`60 + 20 < 1200`), proving schema cohesion obeys
+the exact same `PartitionGraph` theorem as executable code! -/
+def godContractPartition : PartitionGraph where
+  nodes := {0, 1}
+  demand := fun _ => 20
+  exposure := fun _ => 30
+  unrelated := fun u v => u != v
+  edgeWeight := fun _ _ => 0
+  boundaryCeremony := 100
+
+theorem godContract_schema_split_wins :
+    godContractPartition.partitionCost id <
+      godContractPartition.partitionCost PartitionGraph.trivialPart := by
+  rw [godContractPartition.partitionCost_lt_trivial_iff]
+  decide
 
 end CodeComplexity.Examples

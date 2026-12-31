@@ -714,6 +714,7 @@ fn cyclic_leaky_schemas_do_not_blow_up_volatility_and_flag_scc() {
                 protected_aspects: vec![],
                 flag_refs: vec![],
                 symbols: vec![],
+                type_decls: vec![],
                 top_level_refs: vec![],
                 top_level_external_refs: vec![],
                 is_reexport_barrel: false,
@@ -739,6 +740,7 @@ fn cyclic_leaky_schemas_do_not_blow_up_volatility_and_flag_scc() {
                 protected_aspects: vec![],
                 flag_refs: vec![],
                 symbols: vec![],
+                type_decls: vec![],
                 top_level_refs: vec![],
                 top_level_external_refs: vec![],
                 is_reexport_barrel: false,
@@ -1483,6 +1485,7 @@ fn type_only_import_cycle_is_not_flagged_as_runtime_cyclic_coupling() {
                 protected_aspects: vec![],
                 flag_refs: vec![],
                 symbols: vec![],
+                type_decls: vec![],
                 top_level_refs: vec![],
                 top_level_external_refs: vec![],
                 is_reexport_barrel: false,
@@ -1508,6 +1511,7 @@ fn type_only_import_cycle_is_not_flagged_as_runtime_cyclic_coupling() {
                 protected_aspects: vec![],
                 flag_refs: vec![],
                 symbols: vec![],
+                type_decls: vec![],
                 top_level_refs: vec![],
                 top_level_external_refs: vec![],
                 is_reexport_barrel: false,
@@ -4046,6 +4050,157 @@ export function route(path: string) {
             .any(|f| f.kind == FindingKind::MisplacedModule && f.node_id == "src/web/staticAssets.ts"),
         "composition-root router must not pull feature handlers out of their feature folder: {report:#?}"
     );
+}
+
+#[test]
+fn unified_structural_cost_rewards_god_file_split_and_tracks_colocation() {
+    let base = TempDir::new().unwrap();
+    let head = TempDir::new().unwrap();
+    fs::create_dir_all(base.path().join("src")).unwrap();
+    fs::create_dir_all(head.path().join("src")).unwrap();
+
+    // Base: 1 kitchen-sink God file bundling 3 unrelated responsibilities.
+    let mut god = String::new();
+    let mut split_files = Vec::new();
+    for (prefix, tag) in [("auth", "Auth"), ("billing", "Billing"), ("search", "Search")] {
+        let mut part = String::new();
+        for i in 1..=4 {
+            part.push_str(&format!(
+                "function {prefix}Step{i}(a: boolean, b: boolean, c: boolean) {{\n  let n = 0;\n  if (a) {{ if (b) {{ if (c) {{ n += {i}; }} }} }}\n  return n;\n}}\n"
+            ));
+        }
+        part.push_str(&format!(
+            "export function run{tag}(a: boolean, b: boolean, c: boolean) {{\n  return {prefix}Step1(a,b,c) + {prefix}Step2(a,b,c) + {prefix}Step3(a,b,c) + {prefix}Step4(a,b,c);\n}}\n"
+        ));
+        god.push_str(&part);
+        split_files.push((prefix, part));
+    }
+    fs::write(base.path().join("src/god.ts"), &god).unwrap();
+    fs::write(
+        base.path().join("src/index.ts"),
+        "import { runAuth, runBilling, runSearch } from \"./god\";\nexport function main() { return runAuth(true,true,true) + runBilling(true,true,true) + runSearch(true,true,true); }\n",
+    )
+    .unwrap();
+
+    // Head: cleanly split into 3 cohesive domain modules.
+    for (prefix, part) in split_files {
+        fs::write(head.path().join(format!("src/{prefix}.ts")), part).unwrap();
+    }
+    fs::write(
+        head.path().join("src/index.ts"),
+        "import { runAuth } from \"./auth\";\nimport { runBilling } from \"./billing\";\nimport { runSearch } from \"./search\";\nexport function main() { return runAuth(true,true,true) + runBilling(true,true,true) + runSearch(true,true,true); }\n",
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let base_ir = extract_repo(base.path(), &spec, &map).unwrap();
+    let head_ir = extract_repo(head.path(), &spec, &map).unwrap();
+    let diff = engine::diff_irs(&base_ir, &head_ir, &spec, &spec, &map, &map, &policy);
+
+    assert!(
+        diff.head_colocation < diff.base_colocation,
+        "splitting God file must reduce intra-module co-location ({} -> {})",
+        diff.base_colocation,
+        diff.head_colocation
+    );
+    assert!(
+        diff.structural_cost_delta < 0,
+        "unified structural cost must decrease when splitting a real God file (delta={})",
+        diff.structural_cost_delta
+    );
+}
+
+#[test]
+fn surface_aware_schema_cohesion_catches_mixed_god_contract_and_clears_when_split() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    // Pure schema/contract module (zero functions, cognitive = 0) mixing two wide, disjoint
+    // interface clusters imported by disjoint consumer groups.
+    let billing_types = r#"
+export interface BillingBase { id: string; orgId: string; currency: string; amount: number; createdAt: string; updatedAt: string; status: string; version: number; }
+export interface BillingInvoice { base: BillingBase; line1: string; line2: string; tax: number; discount: number; total: number; dueDate: string; paid: boolean; }
+export interface BillingCheckout { base: BillingBase; invoice: BillingInvoice; sessionId: string; returnUrl: string; cancelUrl: string; attempt: number; active: boolean; mode: string; }
+export interface BillingReceipt { base: BillingBase; invoice: BillingInvoice; receiptId: string; issuedAt: string; providerRef: string; verified: boolean; amountPaid: number; note: string; }
+"#;
+    let auth_types = r#"
+export interface AuthUser { id: string; email: string; name: string; role: string; active: boolean; mfaEnabled: boolean; createdAt: string; locale: string; }
+export interface AuthSession { user: AuthUser; token: string; refreshToken: string; expiresAt: string; ip: string; userAgent: string; revoked: boolean; scope: string; }
+export interface AuthPolicy { user: AuthUser; session: AuthSession; orgId: string; canRead: boolean; canWrite: boolean; canAdmin: boolean; tier: string; region: string; }
+export interface AuthAudit { user: AuthUser; session: AuthSession; eventId: string; action: string; resource: string; timestamp: string; ok: boolean; reason: string; }
+"#;
+    fs::write(
+        root.join("src/contracts.ts"),
+        format!("{billing_types}\n{auth_types}"),
+    )
+    .unwrap();
+
+    let mut index_imports = String::new();
+    let mut index_calls = Vec::new();
+    for i in 1..=4 {
+        fs::write(
+            root.join(format!("src/billingConsumer{i}.ts")),
+            "import type { BillingBase, BillingInvoice, BillingCheckout, BillingReceipt } from \"./contracts\";\nexport function useBilling(a: BillingBase, b: BillingInvoice, c: BillingCheckout, d: BillingReceipt) { return a.id + b.line1 + c.sessionId + d.receiptId; }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!("src/authConsumer{i}.ts")),
+            "import type { AuthUser, AuthSession, AuthPolicy, AuthAudit } from \"./contracts\";\nexport function useAuth(a: AuthUser, b: AuthSession, c: AuthPolicy, d: AuthAudit) { return a.id + b.token + c.orgId + d.eventId; }\n",
+        )
+        .unwrap();
+        index_imports.push_str(&format!(
+            "import {{ useBilling as ub{i} }} from \"./billingConsumer{i}\";\nimport {{ useAuth as ua{i} }} from \"./authConsumer{i}\";\n"
+        ));
+        index_calls.push(format!("ub{i} && ua{i}"));
+    }
+    fs::write(
+        root.join("src/index.ts"),
+        format!("{index_imports}export function main() {{ return Boolean({}); }}\n", index_calls.join(" && ")),
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::MixedResponsibilityModule && f.node_id == "src/contracts.ts"
+        }),
+        "expected MixedResponsibilityModule for wide God-Contract schema, got: {report:#?}"
+    );
+
+    // Fix: split into billingContracts.ts and authContracts.ts and update consumers.
+    fs::remove_file(root.join("src/contracts.ts")).unwrap();
+    fs::write(root.join("src/billingContracts.ts"), billing_types).unwrap();
+    fs::write(root.join("src/authContracts.ts"), auth_types).unwrap();
+    for i in 1..=4 {
+        fs::write(
+            root.join(format!("src/billingConsumer{i}.ts")),
+            "import type { BillingBase, BillingInvoice, BillingCheckout, BillingReceipt } from \"./billingContracts\";\nexport function useBilling(a: BillingBase, b: BillingInvoice, c: BillingCheckout, d: BillingReceipt) { return a.id + b.line1 + c.sessionId + d.receiptId; }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!("src/authConsumer{i}.ts")),
+            "import type { AuthUser, AuthSession, AuthPolicy, AuthAudit } from \"./authContracts\";\nexport function useAuth(a: AuthUser, b: AuthSession, c: AuthPolicy, d: AuthAudit) { return a.id + b.token + c.orgId + d.eventId; }\n",
+        )
+        .unwrap();
+    }
+
+    let fixed_ir = extract_repo(root, &spec, &map).unwrap();
+    let fixed_report = engine::analyze(&fixed_ir, &spec, &map, &policy);
+    assert!(
+        !fixed_report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::MixedResponsibilityModule),
+        "God-Contract finding must clear once split by domain: {fixed_report:#?}"
+    );
+    assert!(fixed_report.total_structural_cost < report.total_structural_cost);
 }
 
 
