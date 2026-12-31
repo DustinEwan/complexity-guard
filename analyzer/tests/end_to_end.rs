@@ -617,7 +617,7 @@ fn mcp_server_handles_initialize_list_and_analyze() {
 
     let list = mcp::handle_request(json!(2), "tools/list", &json!({}));
     let tools = list.result.unwrap()["tools"].as_array().unwrap().len();
-    assert_eq!(tools, 9);
+    assert_eq!(tools, 10);
 
     let call = mcp::handle_request(
         json!(3),
@@ -3474,6 +3474,69 @@ export { startCheckout } from "./checkout.ts";
         "entry-point package root barrel must NOT be flagged as ShallowPort: {open_report:#?}"
     );
 }
+
+#[test]
+fn explain_cohesion_returns_full_cluster_members_and_skills_guides_are_bundled() {
+    use code_complexity_analyzer::ir::CohesionScope;
+    use code_complexity_analyzer::skills;
+
+    // 1. Verify bundled skills catalog & evergreen stub
+    assert!(skills::SKILL_STUB_MD.contains("name: cx"));
+    assert!(skills::SKILL_STUB_MD.contains("cx skills brownfield"));
+    for name in ["overview", "specs", "findings", "brownfield"] {
+        let g = skills::find_guide(name).expect("expected bundled guide");
+        assert!(!g.content.trim().is_empty());
+    }
+    assert!(skills::find_guide("nonexistent").is_none());
+
+    let install_dir = TempDir::new().unwrap();
+    let installed = skills::install_skill_stub(install_dir.path(), false).unwrap();
+    assert_eq!(
+        fs::read_to_string(&installed).unwrap(),
+        skills::SKILL_STUB_MD
+    );
+
+    // 2. Verify explain_cohesion returns complete cluster members (no 3-item truncation)
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    let mut src = String::new();
+    for (prefix, tag) in [("auth", "Auth"), ("billing", "Billing"), ("search", "Search")] {
+        for i in 1..=5 {
+            src.push_str(&format!(
+                "function {prefix}Step{i}(a: boolean, b: boolean, c: boolean) {{\n  let n = 0;\n  if (a) {{ if (b) {{ if (c) {{ n += {i}; }} }} }}\n  if (b) {{ if (c) {{ n += 2; }} }}\n  return n;\n}}\n"
+            ));
+        }
+        src.push_str(&format!(
+            "export function run{tag}(a: boolean, b: boolean, c: boolean) {{\n  let r = {prefix}Step1(a,b,c) + {prefix}Step2(a,b,c) + {prefix}Step3(a,b,c) + {prefix}Step4(a,b,c) + {prefix}Step5(a,b,c);\n  if (a) {{ if (b) {{ r += 1; }} }}\n  return r;\n}}\n"
+        ));
+    }
+    fs::write(root.join("src/mixed.ts"), src).unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        "import { runAuth, runBilling, runSearch } from \"./mixed.ts\";\nexport function main() { return runAuth(true,true,true) + runBilling(true,true,true) + runSearch(true,true,true); }\n",
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+
+    let exp = engine::explain_cohesion(&ir, &spec, &map, "src/mixed.ts")
+        .expect("expected module cohesion explanation");
+    assert_eq!(exp.scope, CohesionScope::Module);
+    assert!(exp.is_mixed);
+    assert!(exp.clusters.len() >= 2);
+    let total_listed: usize = exp.clusters.iter().map(|c| c.members.len()).sum();
+    assert_eq!(total_listed, 18, "all 18 symbols must be listed without truncation");
+
+    let cohesive = engine::explain_cohesion(&ir, &spec, &map, "src/index.ts")
+        .expect("expected cohesive module explanation");
+    assert!(!cohesive.is_mixed);
+    assert_eq!(cohesive.clusters.len(), 1);
+}
+
 
 
 

@@ -86,6 +86,13 @@ cargo run -- analyze /path/to/repo --check
 # Explain whether an abstraction module is pulling its weight or is a shallow wrapper
 cargo run -- explain-boundary src/bookPort.ts /path/to/repo
 
+# Show the full cluster breakdown for a mixed-responsibility module, directory, or requirement
+cargo run -- explain-cohesion adapters/ /path/to/repo
+
+# Read bundled agent guides (overview, specs, findings, brownfield) or install the evergreen SKILL.md
+cargo run -- skills
+cargo run -- skills brownfield
+
 # Query symbols (--target), requirements (--req), or their intersection
 cargo run -- query --target verifyTotp /path/to/repo
 cargo run -- query --req auth.identity-and-2fa /path/to/repo

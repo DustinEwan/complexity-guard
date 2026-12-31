@@ -164,6 +164,19 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "explain_cohesion",
+            "description": "Inspect the full responsibility-cohesion cluster breakdown for a module, directory, or requirement, listing every symbol or file in each cluster with its cognitive complexity and coupling demand.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target"],
+                "properties": {
+                    "path": { "type": "string", "description": "Repository path (defaults to '.')" },
+                    "target": { "type": "string", "description": "Relative module path, directory path, or requirement ID" },
+                    "no_cache": { "type": "boolean", "description": "Bypass .complexity/cache.cx" }
+                }
+            }
+        },
+        {
             "name": "extract_spec_context",
             "description": "Scan a repository without a spec to discover entry points, feature flags, abstraction boundaries, and high-churn dependencies, and draft an initial .complexity/spec.yaml.",
             "inputSchema": {
@@ -281,6 +294,20 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let ir = extract_repo(repo_root, &spec, &map)?;
             let exp = engine::explain_boundary(&ir, node_id)
                 .ok_or_else(|| anyhow::anyhow!("node not found in IR: {node_id}"))?;
+            Ok(serde_json::to_value(exp)?)
+        }
+        "explain_cohesion" => {
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("missing required argument: target"))?;
+            let spec = resolve_spec(repo_root, &load_spec(repo_root)?)?;
+            let map = load_map(repo_root)?;
+            let policy = load_policy(repo_root)?;
+            let use_cache = !args.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
+            let cached = cache::run_cached_analysis(repo_root, &spec, &map, &policy, use_cache)?;
+            let exp = engine::explain_cohesion(&cached.ir, &spec, &map, target)
+                .ok_or_else(|| anyhow::anyhow!("target not found as module, directory, or requirement: {target}"))?;
             Ok(serde_json::to_value(exp)?)
         }
         "extract_spec_context" => {

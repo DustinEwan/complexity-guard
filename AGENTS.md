@@ -27,6 +27,7 @@ Newline-delimited JSON-RPC 2.0 over stdio (`serverInfo.name = "complexity-guard"
 | `query_graph` | Query code symbols, requirements (`own`/`subtree`/`total` rollups), or intersection | `path`, `target`, `req`, `limit`, `top`, `all`, `fuzzy`, `no_cache` |
 | `trace_target` | Trace a module or `file::symbol` upward to active requirements | `path`, `target`, `req`, `top`, `all`, `no_cache` |
 | `explain_boundary` | Explain whether an abstraction module pulls its weight or is a pass-through wrapper | `path`, `node_id` |
+| `explain_cohesion` | Show full responsibility-cohesion cluster breakdown for a module, directory, or requirement | `path`, `target`, `no_cache` |
 | `extract_spec_context` | Scan a repo without a spec and draft an initial `.complexity/spec.yaml` | `path` |
 | `diff_paths` | Compare base vs. head snapshots for complexity improvements, regressions, or tradeoffs | `base_path`, `head_path` |
 | `policy_waive` | Record an explicitly approved waiver in `.complexity/policy.yaml` | `path`, `finding_id`, `reason`, `adr` |
@@ -41,6 +42,7 @@ cx query --req <pattern> [path] [--all] [--json]
 cx query --target <pattern> [path] [--req <pattern>] [--fuzzy] [--json]
 cx trace <file[::symbol]> [path] [--req <pattern>] [--all]
 cx explain-boundary <node_id> [path]
+cx explain-cohesion <target> [path] [--json]
 cx extract-spec [path] [--write]
 cx diff <base_path> <head_path> [--json]
 cx policy waive <finding_id> --reason "..." [--adr "..."] [path]
@@ -48,6 +50,7 @@ cx policy ratchet [path]
 cx policy retire-requirement <req_id> [path]
 cx verify-lean [path] [--verifier-bin <path>]
 cx hooks install [path] [--subdir <dir>]
+cx skills [name | --all | --install [--global]]
 cx mcp
 ```
 

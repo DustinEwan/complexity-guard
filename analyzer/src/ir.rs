@@ -266,6 +266,43 @@ pub struct BoundaryExplanation {
     pub explanation: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CohesionScope {
+    Module,
+    Directory,
+    Requirement,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CohesionMember {
+    pub id: String,
+    pub cognitive: u64,
+    pub demand: u64,
+    pub exposure: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CohesionClusterDetail {
+    pub index: usize,
+    pub total_cognitive: u64,
+    pub total_exposure: u64,
+    pub members: Vec<CohesionMember>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CohesionExplanation {
+    pub target: String,
+    pub scope: CohesionScope,
+    pub is_mixed: bool,
+    pub trivial_cost: u64,
+    pub best_cost: u64,
+    pub boundary_ceremony: u64,
+    pub member_count: usize,
+    pub clusters: Vec<CohesionClusterDetail>,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalysisReport {
     pub root: String,

@@ -9,6 +9,7 @@ use code_complexity_analyzer::extract::extract_repo;
 use code_complexity_analyzer::ir::AnalysisReport;
 use code_complexity_analyzer::lean_verify;
 use code_complexity_analyzer::mcp;
+use code_complexity_analyzer::skills;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -45,6 +46,16 @@ enum Commands {
         path: PathBuf,
         #[arg(long)]
         json: bool,
+    },
+    /// Show the full responsibility-cohesion cluster breakdown for a module, directory, or requirement.
+    ExplainCohesion {
+        target: String,
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        no_cache: bool,
     },
     /// Trace which active requirement(s) in spec.yaml a module or symbol is in service of.
     Trace {
@@ -127,6 +138,23 @@ enum Commands {
         #[command(subcommand)]
         action: HooksAction,
     },
+    /// List, print, or install built-in ComplexityGuard agent guides (`cx skills [name]`).
+    Skills {
+        /// Optional guide name to print (e.g. `overview`, `specs`, `findings`, `brownfield`).
+        name: Option<String>,
+        /// Print all bundled guides.
+        #[arg(long)]
+        all: bool,
+        /// Write the evergreen `SKILL.md` stub into `.agents/skills/cx/SKILL.md` (or `~/.agents/skills/cx/SKILL.md` with `--global`).
+        #[arg(long)]
+        install: bool,
+        /// Install the evergreen `SKILL.md` stub globally into `~/.agents/skills/cx/SKILL.md`.
+        #[arg(long)]
+        global: bool,
+        /// Target repository directory for local `--install` (defaults to `.`).
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
     /// Start the stdio JSON-RPC 2.0 MCP server for coding agents.
     Mcp,
 }
@@ -183,6 +211,12 @@ fn main() -> Result<ExitCode> {
             path,
             json,
         } => cmd_explain_boundary(&node_id, &path, json),
+        Commands::ExplainCohesion {
+            target,
+            path,
+            json,
+            no_cache,
+        } => cmd_explain_cohesion(&target, &path, json, !no_cache),
         Commands::Trace {
             target,
             path,
@@ -232,6 +266,13 @@ fn main() -> Result<ExitCode> {
             json,
         } => cmd_verify_lean(&path, verifier_bin.as_deref(), json),
         Commands::Hooks { action } => cmd_hooks(action),
+        Commands::Skills {
+            name,
+            all,
+            install,
+            global,
+            path,
+        } => cmd_skills(name.as_deref(), all, install, global, &path),
         Commands::Mcp => {
             mcp::serve_stdio()?;
             Ok(ExitCode::SUCCESS)
@@ -814,4 +855,77 @@ fn cmd_verify_lean(path: &Path, verifier_bin: Option<&Path>, json: bool) -> Resu
         println!("Protected Ports: {}", report.verified_protected_ports.len());
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_explain_cohesion(
+    target: &str,
+    path: &Path,
+    json: bool,
+    use_cache: bool,
+) -> Result<ExitCode> {
+    let spec = resolve_spec(path, &load_spec(path)?)?;
+    let map = load_map(path)?;
+    let policy = load_policy(path)?;
+    let cached = cache::run_cached_analysis(path, &spec, &map, &policy, use_cache)?;
+    let Some(exp) = engine::explain_cohesion(&cached.ir, &spec, &map, target) else {
+        anyhow::bail!("target not found as module, directory, or requirement: {target}");
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&exp)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!("Target:   {} ({:?})", exp.target, exp.scope);
+    println!(
+        "Verdict:  {}",
+        if exp.is_mixed { "MixedResponsibility" } else { "Cohesive" }
+    );
+    println!("Summary:  {}", exp.summary);
+    for c in &exp.clusters {
+        println!(
+            "\nCluster {} ({} members, cognitive={}, exposure={}):",
+            c.index,
+            c.members.len(),
+            c.total_cognitive,
+            c.total_exposure
+        );
+        for m in &c.members {
+            println!(
+                "  • {} [cog={}, demand={}, exposure={}]",
+                m.id, m.cognitive, m.demand, m.exposure
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_skills(
+    name: Option<&str>,
+    all: bool,
+    install: bool,
+    global: bool,
+    path: &Path,
+) -> Result<ExitCode> {
+    if install {
+        let written = skills::install_skill_stub(path, global)?;
+        println!("Installed evergreen ComplexityGuard skill at {}", written.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    if all {
+        println!("{}", skills::format_all_guides());
+        return Ok(ExitCode::SUCCESS);
+    }
+    match name {
+        None => {
+            println!("{}", skills::format_skill_list());
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(guide_name) => {
+            let Some(guide) = skills::find_guide(guide_name) else {
+                eprintln!("Unknown guide '{guide_name}'.\n\n{}", skills::format_skill_list());
+                return Ok(ExitCode::FAILURE);
+            };
+            print!("{}", guide.content);
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }

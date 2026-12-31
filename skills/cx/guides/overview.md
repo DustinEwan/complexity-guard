@@ -1,0 +1,40 @@
+# ComplexityGuard (`cx`) — Overview & Interface Reference
+
+ComplexityGuard maps a codebase's symbol and dependency graph to an explicit spec of active requirements in `.complexity/{spec,map,policy}.yaml`. Supports **TypeScript/TSX**, **Rust**, **Python**, and **Go** with incremental caching in `.complexity/cache.cx`.
+
+## Core Mental Model
+
+- **Correctness is out of scope.** A bug in code serving an active requirement is a correctness issue, not unnecessary complexity. `.complexity/map.yaml` declares *why* code exists, not proof it is bug-free.
+- **Two questions `cx` answers:**
+  1. **Justification:** Does this file, symbol, or feature flag serve an active requirement in `.complexity/spec.yaml`?
+  2. **Structure:** Can dead weight, pass-through wrappers/barrels, circular dependencies, or unrelated lumped concerns be removed or separated without changing behavior?
+- **Two separate report buckets:**
+  - **Certified Debt (`certified`):** Unjustified or removable structural complexity (dead code, retired flags, pass-through wrappers/barrels, dependency cycles, unmapped/orphaned specs, mixed-responsibility files/folders/requirements).
+  - **Readability Policy Checks (`policy_checks`):** Local per-function caps (`max_cognitive`, `max_cyclomatic`). They gate `Policy Gate: PASS/FAIL` without inflating certified debt.
+
+## MCP Tools (Preferred) vs. CLI
+
+Prefer MCP tools when connected to `cx mcp`; fall back to CLI commands in a shell.
+
+| Task | MCP tool (`cx mcp`) | CLI equivalent |
+|---|---|---|
+| Full analysis & policy gate | `analyze_repo` (`path`, `no_cache`) | `cx analyze [path] --check [--json] [--no-cache]` |
+| Query symbols / reqs / intersection | `query_graph` (`path`, `target`, `req`, `limit`, `top`, `all`, `fuzzy`, `no_cache`) | `cx query --target <pat> / --req <pat> [path]` |
+| Trace file/symbol → requirements | `trace_target` (`path`, `target`, `req`, `top`, `all`, `no_cache`) | `cx trace <file[::sym]> [path] [--req <pat>]` |
+| Check if a boundary pays for itself | `explain_boundary` (`path`, `node_id`) | `cx explain-boundary <node_id> [path]` |
+| Full cluster breakdown for cohesion | `explain_cohesion` (`path`, `target`, `no_cache`) | `cx explain-cohesion <target> [path] [--json]` |
+| Draft initial spec/map for a repo | `extract_spec_context` (`path`) | `cx extract-spec [path] [--write]` |
+| Compare two snapshots | `diff_paths` (`base_path`, `head_path`) | `cx diff <base> <head>` |
+| Record an approved waiver | `policy_waive` (`path`, `finding_id`, `reason`, `adr`) | `cx policy waive <id> --reason "..." [--adr "..."]` |
+| Ratchet baseline (`allowance: 0`) | `policy_ratchet` (`path`) | `cx policy ratchet [path]` |
+| Retire a requirement from spec | *(edit `spec.yaml` or CLI)* | `cx policy retire-requirement <req_id> [path]` |
+| Run optional Lean verifier | `verify_with_lean` (`path`, `verifier_bin`) | `cx verify-lean [path]` |
+| Install pre-commit Git hook | *(CLI)* | `cx hooks install [path] [--subdir <dir>]` |
+| Read bundled skill guides | *(CLI)* | `cx skills [name \| --all \| --install]` |
+
+## Day-to-Day Workflow
+
+1. **Before editing:** Call `query_graph` (`--req` or `--target`) or `trace_target` to see which requirement(s) own the code you plan to touch and inspect `own` / `subtree` / `total` complexity rollups.
+2. **When adding a feature:** Add or refine the requirement in `.complexity/spec.yaml` first, implement the code cleanly, and map its entry symbol(s) or module(s) in `.complexity/map.yaml`.
+3. **When retiring a feature or experiment flag:** Remove the requirement from `spec.yaml` (or run `cx policy retire-requirement <id>`), then run `analyze_repo` to find every newly unused module, symbol, and flag branch to delete.
+4. **Before committing:** Run `analyze_repo` (or `cx analyze . --check`) and verify `Policy Gate: PASS` with no unintended `certified` debt or `policy_checks` violations.

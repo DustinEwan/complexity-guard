@@ -6,6 +6,7 @@ pub mod query;
 pub mod trace;
 pub mod traceability;
 
+pub use cohesion::explain_cohesion;
 pub use graph::{
     arch_cost, inline_port, is_inlineable_port, multi_axis_cost, propagated_volatility,
     reachable_nodes, strongly_connected_components,

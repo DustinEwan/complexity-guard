@@ -65,6 +65,8 @@ mappings:
   # CLI, MCP, and Cache
   - target: src/main.rs
     satisfies: [cx.cli-mcp-surface.cli]
+  - target: src/skills.rs
+    satisfies: [cx.cli-mcp-surface.cli]
   - target: src/mcp.rs
     satisfies: [cx.cli-mcp-surface.mcp]
   - target: src/cache.rs

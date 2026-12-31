@@ -112,7 +112,7 @@ If `$HOME/.local/bin` is not on the user's `PATH`, tell them (and ask before mod
 
 ## Step 4 — Wire up the MCP server (`cx mcp`)
 
-`cx mcp` speaks **newline-delimited JSON-RPC 2.0 over stdio** and exposes 9 tools. Use the snippet matching the user's chosen client(s) (substitute the absolute path to `cx` if `~/.local/bin` is not in GUI/non-interactive `PATH`):
+`cx mcp` speaks **newline-delimited JSON-RPC 2.0 over stdio** and exposes 10 tools. Use the snippet matching the user's chosen client(s) (substitute the absolute path to `cx` if `~/.local/bin` is not in GUI/non-interactive `PATH`):
 
 - **Claude Code:**
   ```bash
@@ -136,7 +136,7 @@ If `$HOME/.local/bin` is not on the user's `PATH`, tell them (and ask before mod
   args = ["mcp"]
   ```
 
-**Check:** Run a live stdio JSON-RPC probe against `cx mcp` and verify `initialize` returns `complexity-guard` and `tools/list` returns all 9 tools:
+**Check:** Run a live stdio JSON-RPC probe against `cx mcp` and verify `initialize` returns `complexity-guard` and `tools/list` returns all 10 tools:
 
 ```bash
 printf '%s\n%s\n' \
@@ -145,34 +145,31 @@ printf '%s\n%s\n' \
   | "$CX_BIN" mcp
 ```
 
-Confirm both JSON responses have `"error": null` (no `error` key), response `id: 1` reports `"name":"complexity-guard"`, and response `id: 2` lists all 9 tools:
-`analyze_repo`, `explain_boundary`, `extract_spec_context`, `diff_paths`, `policy_waive`, `policy_ratchet`, `verify_with_lean`, `query_graph`, `trace_target`.
+Confirm both JSON responses have `"error": null` (no `error` key), response `id: 1` reports `"name":"complexity-guard"`, and response `id: 2` lists all 10 tools:
+`analyze_repo`, `explain_boundary`, `explain_cohesion`, `extract_spec_context`, `diff_paths`, `policy_waive`, `policy_ratchet`, `verify_with_lean`, `query_graph`, `trace_target`.
 
 ---
 
-## Step 5 — Install the Agent Skill (`skills/cx/SKILL.md`)
+## Step 5 — Install the Agent Skill (`cx skills --install`)
 
-If the user chose project or global skill installation in Step 1:
-
-- **Project scope:** `.agents/skills/cx/SKILL.md`
-- **Global scope:** `~/.agents/skills/cx/SKILL.md`
+If the user chose project or global skill installation in Step 1, write the evergreen `SKILL.md` stub directly from the installed `cx` binary (the detailed guides stay bundled inside `cx` and are read on demand via `cx skills <name>` so they never drift out of sync):
 
 ```bash
-SKILL_DIR=".agents/skills/cx" # or "$HOME/.agents/skills/cx" for global scope
-mkdir -p "$SKILL_DIR"
-curl -fsSL "https://raw.githubusercontent.com/DustinEwan/complexity-guard/main/skills/cx/SKILL.md" \
-  -o "$SKILL_DIR/SKILL.md"
+# Project scope (.agents/skills/cx/SKILL.md):
+"$CX_BIN" skills --install
+
+# Or global scope (~/.agents/skills/cx/SKILL.md):
+"$CX_BIN" skills --install --global
 ```
 
-(If setting up from a local clone of `complexity-guard`, copy `skills/cx/SKILL.md` directly instead of curling.)
-
-**Check:** Verify the skill file is present and has valid frontmatter:
+**Check:** Verify the skill file has valid frontmatter and bundled guides load:
 
 ```bash
-head -n 5 "$SKILL_DIR/SKILL.md"
+head -n 5 "$SKILL_DIR/SKILL.md"   # where SKILL_DIR is .agents/skills/cx or ~/.agents/skills/cx
+"$CX_BIN" skills
 ```
 
-Expected output begins with `---` and `name: cx`.
+Expected output begins with `---` and `name: cx`, and `cx skills` lists `overview`, `specs`, `findings`, and `brownfield`.
 
 ---
 

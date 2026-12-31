@@ -103,6 +103,17 @@ impl PartitionGraph {
             .saturating_add(self.ceremony_cost(part))
     }
 
+    /// Exact trivial single-cluster `partitionCost` (all nodes in cluster 0).
+    pub(crate) fn trivial_cost(&self) -> u64 {
+        let n = self.ids.len();
+        if n < 2 {
+            return 0;
+        }
+        let reaches = self.compute_reachability();
+        let trivial = vec![0usize; n];
+        self.partition_cost(&trivial, &reaches)
+    }
+
     /// Constructive witness search for `repartitionReduction`:
     /// finds a non-trivial partition `part` with `partitionCost(G, part) < partitionCost(G, trivialPart)`
     /// via exact-delta agglomerative merging + 1-node local refinement.
