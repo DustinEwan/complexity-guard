@@ -55,6 +55,8 @@ mappings:
     satisfies: [cx.certified-engine.cohesion]
   - target: src/engine/layout.rs
     satisfies: [cx.certified-engine.cohesion]
+  - target: src/engine/relocate.rs
+    satisfies: [cx.certified-engine.cohesion]
   - target: src/engine/partition.rs
     satisfies: [cx.certified-engine.cohesion]
   - target: src/engine/trace.rs

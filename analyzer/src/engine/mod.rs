@@ -4,6 +4,7 @@ pub mod graph;
 pub mod layout;
 pub mod partition;
 pub mod query;
+pub mod relocate;
 pub mod trace;
 pub mod traceability;
 pub mod transform;
@@ -30,7 +31,8 @@ use crate::engine::detect::{
     detect_complex_symbols, detect_cyclic_sccs, detect_dead_modules, detect_dead_symbols,
     detect_hybrid_reexports, detect_shallow_ports,
 };
-use crate::engine::layout::{detect_misplaced_modules, detect_over_fragmented_modules};
+use crate::engine::layout::detect_over_fragmented_modules;
+use crate::engine::relocate::detect_misplaced_modules;
 use crate::engine::traceability::{
     detect_orphaned_mappings, detect_retired_flags, detect_unmapped_requirements,
     detect_unmapped_targets_and_symbols,

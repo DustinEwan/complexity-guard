@@ -3893,6 +3893,161 @@ fn git_ref_diff_compares_branch_commit_against_working_tree() {
     assert!(diff.head_passes_policy);
 }
 
+#[test]
+fn polymorphic_dispatcher_protects_mutually_unrelated_sibling_providers() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/ports")).unwrap();
+    fs::create_dir_all(root.join("src/providers")).unwrap();
+
+    fs::write(
+        root.join("src/ports/storage.ts"),
+        r#"
+export interface StorageObject { bucket: string; key: string; size: number; etag: string; }
+export interface StorageDriver { read(key: string): StorageObject; write(key: string, body: string): void; }
+export function normalizeKey(a: string, b: string): string { return `${a}/${b}`; }
+"#,
+    )
+    .unwrap();
+
+    for (file, cls, tag) in [
+        ("s3.ts", "S3Driver", "s3"),
+        ("gcs.ts", "GcsDriver", "gcs"),
+        ("local.ts", "LocalDriver", "local"),
+    ] {
+        fs::write(
+            root.join(format!("src/providers/{file}")),
+            format!(
+                r#"
+import {{ StorageDriver, StorageObject, normalizeKey }} from "../ports/storage";
+export function parse{cls}Meta(raw: string, strict: boolean): number {{
+    let n = 0;
+    if (raw.length > 0) {{
+        if (strict) {{ n += raw.length; }} else {{ n += 1; }}
+    }}
+    if (raw.includes("{tag}")) {{ n += 2; }}
+    return n;
+}}
+export function run{cls}(key: string, strict: boolean): StorageObject {{
+    const k = normalizeKey("{tag}", key);
+    const size = parse{cls}Meta(k, strict);
+    return {{ bucket: "{tag}", key: k, size, etag: k }};
+}}
+export function build{cls}(): StorageDriver {{
+    return {{
+        read: (key: string) => run{cls}(key, true),
+        write: (key: string, body: string) => {{ if (body.length > 0) {{ run{cls}(key, false); }} }},
+    }};
+}}
+"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fs::write(
+        root.join("src/providers/resolver.ts"),
+        r#"
+import { StorageDriver, normalizeKey } from "../ports/storage";
+import { buildS3Driver } from "./s3";
+import { buildGcsDriver } from "./gcs";
+import { buildLocalDriver } from "./local";
+export function resolveDriver(kind: string): StorageDriver {
+    const k = normalizeKey("driver", kind);
+    if (k.endsWith("s3")) { return buildS3Driver(); }
+    if (k.endsWith("gcs")) { return buildGcsDriver(); }
+    return buildLocalDriver();
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        "import { resolveDriver } from \"./providers/resolver\";\nexport function main(k: string) { return resolveDriver(k).read(\"a\"); }\n",
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::OverFragmentedModule),
+        "1-to-N polymorphic dispatcher must protect mutually unrelated sibling providers: {report:#?}"
+    );
+}
+
+#[test]
+fn misplaced_module_does_not_pull_feature_handler_into_composition_router() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/router")).unwrap();
+    fs::create_dir_all(root.join("src/auth")).unwrap();
+    fs::create_dir_all(root.join("src/billing")).unwrap();
+    fs::create_dir_all(root.join("src/web")).unwrap();
+
+    fs::write(
+        root.join("src/auth/authApi.ts"),
+        "export function handleAuth(u: string) { return u.length > 0; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/billing/billingApi.ts"),
+        "export function handleBilling(id: string) { return id.length; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/web/pages.ts"),
+        "export function renderPage(name: string) { return `<h1>${name}</h1>`; }\n",
+    )
+    .unwrap();
+    // Leaf handler in src/web/ called only by the top-level router in src/router/.
+    fs::write(
+        root.join("src/web/staticAssets.ts"),
+        "export function serveAsset(path: string) { return path.endsWith(\".css\"); }\n",
+    )
+    .unwrap();
+    // Top-level router one hop below src/index.ts wiring 3 external feature directories.
+    fs::write(
+        root.join("src/router/httpRouter.ts"),
+        r#"
+import { handleAuth } from "../auth/authApi";
+import { handleBilling } from "../billing/billingApi";
+import { renderPage } from "../web/pages";
+import { serveAsset } from "../web/staticAssets";
+export function route(path: string) {
+    if (path.startsWith("/auth")) { return handleAuth(path); }
+    if (path.startsWith("/billing")) { return handleBilling(path); }
+    if (path.startsWith("/static")) { return serveAsset(path); }
+    return renderPage(path);
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        "import { route } from \"./router/httpRouter\";\nexport function main(p: string) { return route(p); }\n",
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::MisplacedModule && f.node_id == "src/web/staticAssets.ts"),
+        "composition-root router must not pull feature handlers out of their feature folder: {report:#?}"
+    );
+}
+
 
 
 
