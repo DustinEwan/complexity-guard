@@ -23,6 +23,7 @@ pub(crate) fn detect_retired_flags(
                     id: fid,
                     kind: FindingKind::RetiredFeatureFlag,
                     node_id: node.id.clone(),
+                    line: None,
                     savings: flag.branch_cost,
                     confidence,
                     reason: format!(
@@ -57,6 +58,7 @@ fn detect_orphaned_delegations(
             id: fid,
             kind: FindingKind::OrphanedRequirement,
             node_id: d.requirement.clone(),
+            line: None,
             savings: 1,
             confidence,
             reason: format!(
@@ -92,6 +94,7 @@ pub(crate) fn detect_orphaned_mappings(
                 id: fid,
                 kind: FindingKind::OrphanedRequirement,
                 node_id: mapping.target.clone(),
+                line: None,
                 savings: 1,
                 confidence,
                 reason: format!(
@@ -116,6 +119,7 @@ pub(crate) fn detect_orphaned_mappings(
                 id: fid,
                 kind: FindingKind::OrphanedRequirement,
                 node_id: mapping.target.clone(),
+                line: None,
                 savings,
                 confidence,
                 reason: format!(
@@ -134,6 +138,7 @@ pub(crate) fn detect_orphaned_mappings(
                     id: fid,
                     kind: FindingKind::OrphanedRequirement,
                     node_id: mapping.target.clone(),
+                    line: None,
                     savings: 1,
                     confidence,
                     reason: format!(
@@ -184,6 +189,7 @@ fn detect_orphaned_project_scopes(
                 id: fid,
                 kind: FindingKind::OrphanedRequirement,
                 node_id: scope.path.clone(),
+                line: None,
                 savings: 1,
                 confidence,
                 reason: format!(
@@ -201,6 +207,7 @@ fn detect_orphaned_project_scopes(
                     id: fid,
                     kind: FindingKind::OrphanedRequirement,
                     node_id: scope.path.clone(),
+                    line: None,
                     savings: 1,
                     confidence,
                     reason: format!(
@@ -215,6 +222,7 @@ fn detect_orphaned_project_scopes(
                     id: fid,
                     kind: FindingKind::OrphanedRequirement,
                     node_id: scope.path.clone(),
+                    line: None,
                     savings: 1,
                     confidence,
                     reason: format!(
@@ -293,6 +301,7 @@ pub(crate) fn detect_unmapped_requirements(
             id: fid,
             kind: FindingKind::UnmappedRequirement,
             node_id: req_id.clone(),
+            line: None,
             savings: 1,
             confidence,
             reason: format!(
@@ -382,6 +391,7 @@ pub(crate) fn detect_unmapped_targets_and_symbols(
             id: fid,
             kind: FindingKind::UnmappedTarget,
             node_id: node.id.clone(),
+            line: None,
             savings: node.impl_cost,
             confidence,
             reason: format!(
@@ -447,6 +457,7 @@ fn detect_unmapped_symbols_in_mapped_files(
                     id: fid,
                     kind: FindingKind::UnmappedSymbol,
                     node_id: s.id.clone(),
+                    line: None,
                     savings: s.cyclomatic,
                     confidence,
                     reason: format!(

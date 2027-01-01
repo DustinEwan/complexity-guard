@@ -4,6 +4,7 @@
   "title": "ComplexityPolicy",
   "description": "Repo-local governance policy (.complexity/policy.yaml) mirroring formal/CodeComplexity/Policy.lean and MultiAxis.lean.",
   "type": "object",
+  "additionalProperties": false,
   "properties": {
     "allowance": {
       "type": "integer",
@@ -22,6 +23,16 @@
       "minimum": 1,
       "default": 35,
       "description": "Per-symbol McCabe cyclomatic complexity ceiling (prevents flat-match gaming while allowing clean dispatch tables)."
+    },
+    "max_test_cognitive": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Optional separate cognitive complexity cap for test files and co-located test symbols; inherits max_cognitive when omitted."
+    },
+    "max_test_cyclomatic": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Optional separate cyclomatic complexity cap for test files and co-located test symbols; inherits max_cyclomatic when omitted."
     },
     "axis_weights": {
       "type": "object",

@@ -13,6 +13,12 @@ jobs:
       - uses: leanprover/lean-action@v1
         with:
           lake-package-directory: formal
+      - name: Upload compiled Lean verifier (cx-verify)
+        uses: actions/upload-artifact@v4
+        with:
+          name: cx-verify-linux
+          path: formal/.lake/build/bin/cx-verify
+          if-no-files-found: error
 
   analyzer:
     runs-on: ubuntu-latest
@@ -24,3 +30,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test
       - run: cargo run -- analyze . --check --no-cache
+
+  lean-conformance:
+    name: Lean ↔ Rust Conformance
+    needs: formal
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: analyzer
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Download compiled Lean verifier (cx-verify)
+        uses: actions/download-artifact@v4
+        with:
+          name: cx-verify-linux
+          path: formal/.lake/build/bin
+      - name: Make cx-verify executable
+        working-directory: .
+        run: chmod +x formal/.lake/build/bin/cx-verify
+      - name: Enforce Lean ↔ Rust differential conformance
+        env:
+          CX_REQUIRE_LEAN_VERIFY: "1"
+        run: cargo test --test lean_conformance
+      - name: Verify analyzer dogfooding graph with Lean oracle
+        run: cargo run -- verify-lean . --verifier-bin ../formal/.lake/build/bin/cx-verify

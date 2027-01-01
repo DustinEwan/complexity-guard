@@ -12,6 +12,7 @@ pub struct MultiAxisCost {
 
 /// Strictly positive axis weights mirroring `MultiAxisSystem.PosWeights`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AxisWeights {
     #[serde(default = "default_code_weight")]
     pub code: u64,
@@ -101,6 +102,9 @@ pub struct CertifiedFinding {
     pub id: String,
     pub kind: FindingKind,
     pub node_id: String,
+    /// Optional 1-indexed start line for symbol-level findings (used by CLI, GitHub annotations, and SARIF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
     pub savings: u64,
     pub confidence: Confidence,
     pub accepted: bool,

@@ -123,7 +123,7 @@ fn verify_one_stamp(
 
 pub(crate) fn detect_language(path: &str) -> Option<Language> {
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".ts") || lower.ends_with(".tsx") {
+    if is_ts_or_js_ext(&lower) {
         Some(Language::Typescript)
     } else if lower.ends_with(".rs") {
         Some(Language::Rust)
@@ -138,6 +138,12 @@ pub(crate) fn detect_language(path: &str) -> Option<Language> {
     } else {
         None
     }
+}
+
+fn is_ts_or_js_ext(lower: &str) -> bool {
+    [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
 }
 
 fn is_cpp_ext(lower: &str) -> bool {
@@ -540,6 +546,7 @@ pub(crate) fn is_non_code_excluded(rel: &str) -> bool {
         .iter()
         .any(|p| lower.starts_with(p) || lower.contains(&format!("/{p}")))
         || file.ends_with(".d.ts")
+        || file.ends_with(".min.js")
 }
 
 pub(crate) fn is_test_code_file(rel: &str) -> bool {
@@ -553,10 +560,7 @@ pub(crate) fn is_test_code_file(rel: &str) -> bool {
         .iter()
         .any(|p| lower.starts_with(p) || lower.contains(&format!("/{p}")))
         || lower.contains("/__tests__/")
-        || file.ends_with(".test.ts")
-        || file.ends_with(".test.tsx")
-        || file.ends_with(".spec.ts")
-        || file.ends_with(".spec.tsx")
+        || is_ts_js_test_filename(file)
         || (file.starts_with("test_") && file.ends_with(".py"))
         || file.ends_with("_test.py")
         || file == "conftest.py"
@@ -566,6 +570,12 @@ pub(crate) fn is_test_code_file(rel: &str) -> bool {
         || file == "tests.rs"
         || file == "test.rs"
         || is_cpp_test_filename(file)
+}
+
+fn is_ts_js_test_filename(file: &str) -> bool {
+    [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]
+        .iter()
+        .any(|ext| file.ends_with(&format!(".test{ext}")) || file.ends_with(&format!(".spec{ext}")))
 }
 
 fn is_cpp_test_filename(file: &str) -> bool {
@@ -586,12 +596,7 @@ pub(crate) fn is_test_root_file(rel: &str, m: &ExtractedModule) -> bool {
     match m.language {
         Language::Rust => m.symbols.iter().any(|s| s.is_test),
         Language::Go => file.ends_with("_test.go"),
-        Language::Typescript => {
-            file.ends_with(".test.ts")
-                || file.ends_with(".test.tsx")
-                || file.ends_with(".spec.ts")
-                || file.ends_with(".spec.tsx")
-        }
+        Language::Typescript => is_ts_js_test_filename(file),
         Language::Python => {
             file.starts_with("test_") || file.ends_with("_test.py") || file == "conftest.py"
         }

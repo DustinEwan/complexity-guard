@@ -67,6 +67,7 @@ const STD_HIGH_AVAILABILITY_YAML: &str = include_str!("../../../packs/high-avail
 /// A uniform intrinsic requirement in `.complexity/spec.yaml` or an imported pack.
 /// Completely implementation-agnostic (contains zero file paths).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Requirement {
     pub id: String,
     pub summary: String,
@@ -82,6 +83,7 @@ pub struct Requirement {
 
 /// Reusable pack file format (`packs/*.yaml`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RequirementPack {
     #[serde(default)]
     pub requirements: Vec<Requirement>,
@@ -89,6 +91,7 @@ pub struct RequirementPack {
 
 /// Repo-local implementation-agnostic specification (`.complexity/spec.yaml`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComplexitySpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary_mode: Option<BoundaryMode>,

@@ -236,7 +236,7 @@ pub(crate) fn finalize_symbols(
 
     let symbols: Vec<IrSymbol> = by_name
         .into_values()
-        .map(|s| build_ir_symbol(path, s, &ident_to_syms))
+        .map(|s| build_ir_symbol(path, s, src, &ident_to_syms))
         .collect();
 
     (
@@ -250,11 +250,20 @@ fn has_qualified_symbol(matched: &[String]) -> bool {
     matched.iter().any(|t| short_symbol_name(t) != t)
 }
 
+fn line_number_at_byte(src: &[u8], byte_offset: usize) -> usize {
+    let clamped = byte_offset.min(src.len());
+    1 + src[..clamped].iter().filter(|&&b| b == b'\n').count()
+}
+
 fn build_ir_symbol(
     path: &str,
     s: RawSymbol,
+    src: &[u8],
     ident_to_syms: &BTreeMap<String, Vec<String>>,
 ) -> IrSymbol {
+    let line = s
+        .byte_range
+        .map_or(0, |(start, _)| line_number_at_byte(src, start));
     let mut local_refs: BTreeSet<String> = BTreeSet::new();
     let mut external_refs: Vec<String> = Vec::new();
     for id in s.identifiers {
@@ -280,6 +289,7 @@ fn build_ir_symbol(
         kind: s.kind,
         exported: s.exported,
         is_test: s.is_test,
+        line,
         cyclomatic: s.cyclomatic,
         cognitive: s.cognitive,
         local_refs: local_refs.into_iter().collect(),

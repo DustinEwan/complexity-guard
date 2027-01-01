@@ -8,7 +8,7 @@ For the full workflow, `.complexity/` schema details, and finding fix recipes, r
 
 ```text
 complexity-guard/
-├── analyzer/        # Rust CLI (`cx`) + stdio MCP server (`cx mcp`) for TypeScript, Rust, Python, Go, and C/C++
+├── analyzer/        # Rust CLI (`cx`) + stdio MCP server (`cx mcp`) for TypeScript/JavaScript, Rust, Python, Go, and C/C++
 ├── formal/          # Lean 4 + Mathlib formal theory (`CodeComplexity/`) & exercises (`Examples/`)
 ├── packs/           # Built-in requirement packs (hipaa, multi-tenant, high-availability)
 ├── schema/          # Shared JSON schemas for ComplexityIR and .complexity/{spec,map,policy}.yaml
@@ -40,7 +40,7 @@ Newline-delimited JSON-RPC 2.0 over stdio (`serverInfo.name = "complexity-guard"
 ## CLI Quick Reference
 
 ```bash
-cx analyze [path] --check [--focus <bundle>] [--as-of YYYY-MM-DD] [--json] [--no-cache]
+cx analyze [path] --check [--focus <bundle>] [--as-of YYYY-MM-DD] [--format text|json|github|sarif] [--json] [--no-cache]
 cx triage [path] [--focus <bundle>] [--all] [--top N] [--as-of YYYY-MM-DD] [--json] [--no-cache]
 cx query --req <pattern> [path] [--all] [--json]
 cx query --target <pattern> [path] [--req <pattern>] [--fuzzy] [--json]
@@ -48,7 +48,7 @@ cx trace <file[::symbol]> [path] [--req <pattern>] [--all]
 cx explain-boundary <node_id> [path]
 cx explain-cohesion <target> [path] [--json]
 cx extract-spec [path] [--write]
-cx diff <base_ref|path> [head] [--repo <dir>] [--as-of YYYY-MM-DD] [--json]
+cx diff <base_ref|path> [head] [--repo <dir>] [--as-of YYYY-MM-DD] [--markdown] [--json]
 cx policy waive <finding_id> --reason "..." [--adr "..."] [path]
 cx policy defer <bundle_id> --match <glob> [--priority p1] [--expires YYYY-MM-DD] --reason "..." [path]
 cx policy prune [path]

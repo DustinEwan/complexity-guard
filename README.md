@@ -1,14 +1,22 @@
-# ComplexityGuard
+# ComplexityGuard (`cx`)
+
+[![CI](https://github.com/DustinEwan/complexity-guard/actions/workflows/lean_action_ci.yml/badge.svg)](https://github.com/DustinEwan/complexity-guard/actions/workflows/lean_action_ci.yml)
+[![Release](https://img.shields.io/github/v/release/DustinEwan/complexity-guard)](https://github.com/DustinEwan/complexity-guard/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![Lean 4](https://img.shields.io/badge/Lean%204-zero%20sorry-brightgreen.svg)](#formal-foundation-formal)
+[![Languages](https://img.shields.io/badge/languages-TS%2FJS%20%C2%B7%20Rust%20%C2%B7%20Python%20%C2%B7%20Go%20%C2%B7%20C%2FC%2B%2B-informational.svg)](#what-it-catches-and-what-it-protects)
 
 **Detect and prevent unnecessary complexity in real codebases—catching dead code, retired feature flags, hollow wrappers, dependency cycles, and mixed-responsibility "kitchen sinks" without penalizing hard problems or sound architecture.**
 
 Every system carries **intrinsic complexity** demanded by the problem it solves (features, scale, compliance, multi-tenancy, active experiments) and **extrinsic complexity** introduced by the implementation itself. ComplexityGuard ties your codebase's call graph to an explicit spec of active requirements so teams and coding agents can ratchet avoidable weight down to zero while keeping the complexity that genuinely belongs.
 
-Supports **TypeScript, Rust, Python, Go, and C/C++** via a fast CLI (`cx`) and stdio MCP server (`cx mcp`), backed by a formal specification in **Lean 4**.
+Supports **TypeScript/JavaScript (JSX, ESM, CommonJS), Rust, Python, Go, and C/C++ (HIP/CUDA)** via a fast CLI (`cx`) and stdio MCP server (`cx mcp`), backed by a machine-checked specification in **Lean 4**.
 
-## Connect your AI agent
+---
 
-### Let your agent do the setup for you
+## Install & Connect Your AI Agent
+
+### Let your coding agent set it up
 
 Paste this into Claude Code, Cursor, Antigravity, Codex, Windsurf, or any coding agent with shell access:
 
@@ -17,6 +25,22 @@ Run `curl -fsSL https://raw.githubusercontent.com/DustinEwan/complexity-guard/ma
 ```
 
 The [agent setup runbook](docs/agent-setup.md) asks 4 quick questions up front, installs `cx` (prebuilt release binary or Cargo source build), configures your MCP client with a live probe, installs the Agent Skill, and runs an isolated smoke test in `/tmp/cx-setup-check`.
+
+### Install or update `cx` directly
+
+Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`) are published on [GitHub Releases](https://github.com/DustinEwan/complexity-guard/releases):
+
+```bash
+# Via cargo-binstall (downloads prebuilt binary)
+cargo binstall code-complexity-analyzer
+
+# Or build from source
+cargo install --git https://github.com/DustinEwan/complexity-guard code-complexity-analyzer --bin cx
+
+# Keep your binary and bundled agent skills up to date
+cx update --check
+cx update
+```
 
 ### Manual MCP configuration
 
@@ -33,22 +57,26 @@ Add `cx mcp` to any MCP-compatible client:
 }
 ```
 
-- **Agent Skill:** [skills/cx/SKILL.md](skills/cx/SKILL.md) — teaches coding agents how to maintain `.complexity/` specs, query the codebase graph, fix findings, and avoid gaming checks.
+- **Agent Skill:** [skills/cx/SKILL.md](skills/cx/SKILL.md) (or run `cx skills` / `cx skills --install --global`) — teaches coding agents how to maintain `.complexity/` specs, query the codebase graph, fix findings, and avoid gaming checks.
 - **Repo Agent Guide:** [AGENTS.md](AGENTS.md) — quick reference for MCP tools, CLI commands, and repo conventions.
+
+---
 
 ## What It Catches (and What It Protects)
 
 - **Catches:**
   - Dead or unattributed modules and symbols (code that serves no active requirement)
   - Retired feature flags left behind after an experiment or rollout ends
-  - Unnecessary pass-through wrappers that add indirection without reducing coupling
+  - Unnecessary pass-through wrappers and re-export barrels that add indirection without reducing coupling
   - Circular runtime dependencies between modules
   - Mixed-responsibility "kitchen sink" files, folders, and overly broad requirements (detected from dependency structure, not arbitrary line or file-count caps)
-  - Unmapped requirements, orphaned mappings, and overly complex functions (`max_cognitive` / `max_cyclomatic`)
+  - Over-fragmented single-caller helpers and misplaced modules whose dependencies live elsewhere
+  - Unmapped requirements, orphaned mappings, and overly complex functions (`max_cognitive` / `max_cyclomatic`, with optional separate test caps)
 - **Protects:**
   - Hard domain logic that actually serves an active requirement
   - Useful abstraction boundaries (interfaces/adapters that reduce fan-in, hide internals, or insulate callers from high-churn dependencies)
   - Cross-layer requirements explicitly delegated to infrastructure outside this repo
+  - Stratified test suites evaluated in their own layer without falsely rescuing dead production code
 
 ## Real-World Case Study
 
@@ -92,6 +120,18 @@ adapters/                                      adapters/
 
 Read the full anonymized breakdown in [docs/case-study-brownfield-typescript.md](docs/case-study-brownfield-typescript.md) for the complete before/after exhibits—including splitting a 1,212-line port "God-Contract", untangling a 190-line state machine, merging an over-fragmented single-caller file, and breaking up a 1,185-line test monolith.
 
+### Provably Optimal Brownfield Triage (`cx triage`)
+
+When adopting `cx` on an existing codebase, cleaning up high-level callers or tests before splitting low-level foundations causes downstream spillover churn. `cx triage` computes the exact directory dependency DAG and prints a **topological bottom-up burn-down plan** (`L0` leaf foundations → `L1+` callers → `test` suites last), proved spillover-minimal in [`formal/CodeComplexity/Scheduling.lean`](formal/CodeComplexity/Scheduling.lean):
+
+```text
+Bottom-Up Burn-Down Order (clean lower layers first to avoid downstream spillover):
+  1. [L0] ports    (in=3, total=10, struct=9, read=1)
+  2. [L1] core     (in=2, total=8,  struct=5, read=3)
+  3. [L2] adapters (in=1, total=16, struct=4, read=12)
+  4. [test] tests  (in=0, total=15, struct=8, read=7)  <- clear after production stabilizes
+```
+
 ## Scope Boundary: Complexity vs. Correctness
 
 **Correctness** and **unnecessary complexity** are independent questions:
@@ -112,9 +152,11 @@ ComplexityGuard focuses strictly on two questions and leaves correctness to test
 
 ## How It Works: The 3-File `.complexity/` Contract
 
+All three YAML files are strictly validated (`deny_unknown_fields` and `YYYY-MM-DD` expiry checks), so typos fail loudly on load:
+
 - **`.complexity/spec.yaml`** — What the software must do (zero file paths). Supports composable requirement packs (`imports: [std/hipaa, std/multi-tenant]`) and dot-delimited requirement hierarchies (`auth`, `auth.totp`). Removing a requirement automatically retires it, flagging any code or feature flag that only existed for it.
-- **`.complexity/map.yaml`** — Connects each requirement to either explicit code targets in `mappings` (`src/service.ts::searchBooks` or a module path—no wildcards) or another system layer in `delegated` (justifying zero local code). Unmapped requirements, orphaned mappings, and code unreachable from any mapped target all fail the check.
-- **`.complexity/policy.yaml`** — Sets the debt allowance (`0` for a strict ratchet), per-function readability caps (`max_cognitive`, `max_cyclomatic`), permanent waivers (`accepted`), and scheduled cleanup bundles (`deferred`).
+- **`.complexity/map.yaml`** — Connects each requirement to either explicit code targets in `mappings` (`src/service.ts::searchBooks` or a module path—no wildcards) or another system layer in `delegated` (justifying zero local code). Also supports arbitrarily nested `projects:` scopes (e.g., an `open_world` published SDK nested inside a `closed_world` app, or vice versa) and `test_paths:` for custom test-helper packages.
+- **`.complexity/policy.yaml`** — Sets the debt allowance (`0` for a strict ratchet), per-function readability caps (`max_cognitive`, `max_cyclomatic`, plus optional `max_test_cognitive` / `max_test_cyclomatic`), permanent waivers (`accepted`), and scheduled cleanup bundles (`deferred`).
 
 ## Managing Adoption & Deferment
 
@@ -144,64 +186,87 @@ cx analyze --focus legacy-billing --check
 cx policy prune
 ```
 
-## CLI & MCP Usage (`analyzer/`)
+## CLI, CI & MCP Usage
 
 ```bash
-cd analyzer
-cargo test
-
 # Analyze a repository (cached in .complexity/cache.cx; pass --no-cache for a cold run)
-cargo run -- analyze /path/to/repo --check
+cx analyze --check
+
+# CI-native outputs: GitHub PR annotations, SARIF 2.1.0, or Markdown PR diff summary
+cx analyze --check --format github
+cx analyze --format sarif > complexity.sarif
+cx diff origin/main --markdown
+
+# Triage findings into histograms, config anomalies, and bottom-up burn-down order
+cx triage
 
 # Explain whether an abstraction module is pulling its weight or is a shallow wrapper
-cargo run -- explain-boundary src/bookPort.ts /path/to/repo
+cx explain-boundary src/bookPort.ts
 
 # Show the full cluster breakdown for a mixed-responsibility module, directory, or requirement
-cargo run -- explain-cohesion adapters/ /path/to/repo
-
-# Read bundled agent guides (overview, specs, findings, brownfield) or install the evergreen SKILL.md
-cargo run -- skills
-cargo run -- skills brownfield
+cx explain-cohesion adapters/
 
 # Query symbols (--target), requirements (--req), or their intersection
-cargo run -- query --target verifyTotp /path/to/repo
-cargo run -- query --req auth.identity-and-2fa /path/to/repo
-cargo run -- query --target getFilter --req websites /path/to/repo
+cx query --target verifyTotp
+cx query --req auth.identity-and-2fa
+cx query --target getFilter --req websites
 
-# Trace which active requirement(s) a file, function, class, or method serves
-cargo run -- trace src/lib/two-factor/totp.ts::generateTotpSecret /path/to/repo
+# Trace which active requirement(s) and AST test callers a file, function, class, or method serves
+cx trace src/lib/two-factor/totp.ts::generateTotpSecret
 
 # Draft an initial .complexity/spec.yaml + map.yaml for an existing repo
-cargo run -- extract-spec /path/to/repo --write
+cx extract-spec --write
 
-# Install the pre-commit Git hook (.githooks/pre-commit)
-cargo run -- hooks install /path/to/repo
+# Install the pre-commit Git hook (.githooks/pre-commit) or bundled agent skills
+cx hooks install
+cx skills --install --global
 
 # Start the stdio MCP server for coding agents
-cargo run -- mcp
+cx mcp
+```
+
+### GitHub Actions snippet
+
+```yaml
+- name: ComplexityGuard check
+  run: |
+    cx analyze --check --format github
+    cx diff origin/${{ github.base_ref }} --markdown >> "$GITHUB_STEP_SUMMARY"
 ```
 
 ## Repository Layout
 
 ```text
 complexity-guard/
-├── analyzer/        # Rust CLI (`cx`) + stdio MCP server (`cx mcp`) for TypeScript, Rust, Python, and Go
+├── analyzer/        # Rust CLI (`cx`) + stdio MCP server (`cx mcp`) for TS/JS, Rust, Python, Go, and C/C++
 ├── formal/          # Lean 4 + Mathlib formal theory (`CodeComplexity/`) & concrete exercises (`Examples/`)
 ├── packs/           # Reusable requirement packs (hipaa, multi-tenant, high-availability)
 ├── schema/          # Shared JSON schemas for ComplexityIR and .complexity/{spec,map,policy}.yaml
-├── skills/cx/       # Agent Skill (`SKILL.md`) teaching coding agents how to use `cx`
+├── skills/cx/       # Agent Skill (`SKILL.md` + version-matched guides bundled inside `cx`)
 ├── docs/            # Interactive agent setup runbook (`agent-setup.md`) & brownfield case study
 ├── AGENTS.md        # Concise agent quick reference
+├── CHANGELOG.md     # Release history
+├── LICENSE-MIT      # MIT license
+├── LICENSE-APACHE   # Apache 2.0 license
 └── README.md
 ```
 
 ## Formal Foundation (`formal/`)
 
-The analyzer's rules are derived from a machine-checked **Lean 4 + Mathlib** specification (zero `sorry`) rather than ad-hoc heuristics:
+The analyzer's rules are derived from a machine-checked **Lean 4 + Mathlib** specification (zero `sorry`) rather than ad-hoc heuristics, and continuously cross-checked against the Rust engine via the compiled native Lean verifier (`cx-verify`) in CI:
 
-- **`CodeComplexity/`** — general theory: `Core` (intrinsic/extrinsic definitions, requirement retirement), `Boundary` (observation boundaries, 3-way decomposition), `Refinement` (SLAs and non-determinism), `Witness` (sound zero-false-positive reductions), `Delta` (diff accounting), `Decomposition` (hierarchical `own` + child rollups, cross-layer delegation, shared reuse), `MultiAxis` (Pareto tradeoffs across code/ops/cognitive axes), `Policy` (composable reduction chains, waivers, scheduled deferment bundles, three-way debt conservation, separation of certified debt vs. readability checks), and reusable models in `Models/{CallGraph,StateMachine,Architecture,Cohesion,Unified,Verification}.lean`.
-- **`Examples/`** — concrete exercises validating the general theorems (`Coupling`, `BoundaryBlindness`, `LibraryCatalog`, `RedundantStates`, `HexagonalPort`, `FeatureFlagLifecycle`, `ResponsibilityCohesion`).
+- **`CodeComplexity/`** — general theory: `Core` (intrinsic/extrinsic definitions, requirement retirement), `Boundary` (observation boundaries, 3-way decomposition), `Refinement` (SLAs and non-determinism), `Witness` (sound zero-false-positive reductions), `Delta` (diff accounting), `Decomposition` (hierarchical `own` + child rollups, cross-layer delegation, shared reuse), `MultiAxis` (Pareto tradeoffs across code/ops/cognitive axes), `Policy` (composable reduction chains, waivers, scheduled deferment bundles, three-way debt conservation, separation of certified debt vs. readability checks), `Scheduling` (bottom-up topological burn-down optimality with zero spillover churn), and reusable models in `Models/{CallGraph,StateMachine,Architecture,Cohesion,Unified,Verification}.lean`.
+- **`Examples/`** — concrete exercises validating the general theorems (`Coupling`, `BoundaryBlindness`, `LibraryCatalog`, `RedundantStates`, `HexagonalPort`, `FeatureFlagLifecycle`, `ResponsibilityCohesion`, `BottomUpOptimality`).
 
 ```bash
-cd formal && lake build          # builds all proofs and the optional native verifier cx-verify
+cd formal && lake build          # builds all proofs and the native Lean verifier cx-verify
 ```
+
+## License
+
+Dual-licensed under either of:
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option.

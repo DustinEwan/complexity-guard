@@ -80,14 +80,16 @@ pub fn print_analysis_report(report: &AnalysisReport) {
         println!("\nCertified Findings (ReductionChain):");
         for f in certified {
             let tag = finding_tag(f, &tag_map);
-            println!("  {tag} {} (savings={}) — {}", f.id, f.savings, f.reason);
+            let loc = f.line.map_or(String::new(), |l| format!(" [line {l}]"));
+            println!("  {tag} {}{loc} (savings={}) — {}", f.id, f.savings, f.reason);
         }
     }
     if !policy_checks.is_empty() {
         println!("\nStructural Policy Checks (Readability Invariants):");
         for f in policy_checks {
             let tag = finding_tag(f, &tag_map);
-            println!("  {tag} {} — {}", f.id, f.reason);
+            let loc = f.line.map_or(String::new(), |l| format!(" [line {l}]"));
+            println!("  {tag} {}{loc} — {}", f.id, f.reason);
         }
     }
 }

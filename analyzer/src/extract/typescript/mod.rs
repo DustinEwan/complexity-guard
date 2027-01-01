@@ -23,7 +23,8 @@ thread_local! {
 }
 
 fn parse_ts_tree(path: &str, source: &str) -> Result<tree_sitter::Tree> {
-    let is_tsx = path.ends_with(".tsx");
+    let lower = path.to_ascii_lowercase();
+    let is_tsx = lower.ends_with(".tsx") || lower.ends_with(".jsx") || lower.ends_with(".js");
     let slot = if is_tsx { &TSX_PARSER } else { &TS_PARSER };
     slot.with(|cell| {
         let mut opt = cell.borrow_mut();
@@ -103,7 +104,9 @@ fn detect_dynamic_ts_import(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
     let Some(func) = node.child_by_field_name("function") else {
         return;
     };
-    if func.kind() != "import" {
+    let is_dynamic_or_require =
+        func.kind() == "import" || (func.kind() == "identifier" && node_text(func, src) == "require");
+    if !is_dynamic_or_require {
         return;
     }
     let Some(args) = node.child_by_field_name("arguments") else {
@@ -354,23 +357,34 @@ fn try_insert_ts_base(
     all_ids: &BTreeSet<String>,
     resolved: &mut BTreeSet<String>,
 ) -> bool {
+    if all_ids.contains(base) && base != from_id {
+        resolved.insert(base.to_string());
+        return true;
+    }
     let stripped = base
         .strip_suffix(".js")
         .or_else(|| base.strip_suffix(".jsx"))
         .or_else(|| base.strip_suffix(".mjs"))
         .or_else(|| base.strip_suffix(".cjs"))
         .unwrap_or(base);
-    for candidate in [
-        format!("{stripped}.ts"),
-        format!("{stripped}.tsx"),
-        format!("{stripped}/index.ts"),
-        format!("{stripped}/index.tsx"),
-        stripped.to_string(),
-    ] {
+    let exts = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"];
+    for ext in exts {
+        let candidate = format!("{stripped}{ext}");
         if all_ids.contains(&candidate) && candidate != from_id {
             resolved.insert(candidate);
             return true;
         }
+    }
+    for ext in exts {
+        let candidate = format!("{stripped}/index{ext}");
+        if all_ids.contains(&candidate) && candidate != from_id {
+            resolved.insert(candidate);
+            return true;
+        }
+    }
+    if all_ids.contains(stripped) && stripped != from_id {
+        resolved.insert(stripped.to_string());
+        return true;
     }
     false
 }

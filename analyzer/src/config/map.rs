@@ -11,6 +11,7 @@ pub const MAP_FILE: &str = "map.yaml";
 
 /// Implementation-to-spec mapping entry in `.complexity/map.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TraceMapping {
     /// Symbol (`src/service.ts::searchBooks`), module (`src/audit.ts`), or infra path (`k8s/deploy.yaml`).
     pub target: String,
@@ -23,6 +24,7 @@ pub struct TraceMapping {
 /// another layer outside this repository (e.g., managed cloud infra, API gateway, IdP).
 /// Mutually exclusive with local `mappings`: delegated requirements justify zero local code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DelegatedRequirement {
     pub requirement: String,
     pub layer: String,
@@ -32,6 +34,7 @@ pub struct DelegatedRequirement {
 /// Supports nesting an `open_world` library/SDK inside a `closed_world` app, a `closed_world`
 /// binary inside an `open_world` library, or arbitrary nesting (innermost matching `path` wins).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectScope {
     /// Directory prefix (repo-relative, or relative to its parent project's `path`).
     pub path: String,
@@ -73,6 +76,7 @@ pub struct ResolvedProjectScope {
 
 /// Repo-local traceability map (`.complexity/map.yaml`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComplexityMap {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entry_points: Vec<String>,

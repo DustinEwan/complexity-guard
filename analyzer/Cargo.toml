@@ -1,8 +1,34 @@
 [package]
 name = "code-complexity-analyzer"
-version = "0.1.9"
+version = "1.0.0-rc.1"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 description = "Tree-sitter + Git complexity analyzer and MCP server backed by the Lean 4 CodeComplexity formalization."
+repository = "https://github.com/DustinEwan/complexity-guard"
+readme = "../README.md"
+keywords = ["complexity", "static-analysis", "architecture", "mcp", "lean4"]
+categories = ["development-tools", "command-line-utilities"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/cx-{ target-family }-{ target-arch }.{ archive-format }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/cx-linux-x86_64.tar.gz"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/cx-linux-aarch64.tar.gz"
+
+[package.metadata.binstall.overrides.aarch64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/cx-darwin-aarch64.tar.gz"
+
+[package.metadata.binstall.overrides.x86_64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/cx-darwin-x86_64.tar.gz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/cx-windows-x86_64.zip"
+pkg-fmt = "zip"
 
 [[bin]]
 name = "cx"

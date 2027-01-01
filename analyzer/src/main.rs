@@ -2,6 +2,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use code_complexity_analyzer::cache;
 use code_complexity_analyzer::cli as skills;
+use code_complexity_analyzer::cli::ci_format::{
+    format_diff_markdown, format_github_annotations, format_sarif_report,
+};
 use code_complexity_analyzer::cli::format::{
     print_analysis_report, print_query_match, print_requirement_attributions,
     print_requirement_query_match,
@@ -43,6 +46,9 @@ enum Commands {
         path: PathBuf,
         #[arg(long)]
         json: bool,
+        /// Output format (`text`, `json`, `github`, or `sarif`).
+        #[arg(long, default_value = "text")]
+        format: String,
         #[arg(long)]
         emit_ir: bool,
         #[arg(long)]
@@ -168,6 +174,9 @@ enum Commands {
         as_of: Option<String>,
         #[arg(long)]
         json: bool,
+        /// Emit a GitHub Pull Request Markdown summary table.
+        #[arg(long)]
+        markdown: bool,
     },
     /// Manage .complexity/policy.yaml waivers, ratchets, and requirement retirements.
     Policy {
@@ -318,20 +327,24 @@ fn main() -> Result<ExitCode> {
         Commands::Analyze {
             path,
             json,
+            format,
             emit_ir,
             check,
             no_cache,
             focus,
             as_of,
-        } => cmd_analyze(
-            &path,
-            json,
-            emit_ir,
-            check,
-            !no_cache,
-            focus.as_deref(),
-            as_of.as_deref(),
-        ),
+        } => {
+            let eff_format = if json { "json" } else { format.as_str() };
+            cmd_analyze(
+                &path,
+                eff_format,
+                emit_ir,
+                check,
+                !no_cache,
+                focus.as_deref(),
+                as_of.as_deref(),
+            )
+        }
         Commands::Triage {
             path,
             focus,
@@ -405,7 +418,8 @@ fn main() -> Result<ExitCode> {
             repo,
             as_of,
             json,
-        } => cmd_diff(&base, head.as_deref(), &repo, as_of.as_deref(), json),
+            markdown,
+        } => cmd_diff(&base, head.as_deref(), &repo, as_of.as_deref(), json, markdown),
         Commands::Policy { action } => cmd_policy(action),
         Commands::VerifyLean {
             path,
@@ -437,13 +451,16 @@ fn main() -> Result<ExitCode> {
 
 fn cmd_analyze(
     path: &Path,
-    json: bool,
+    format: &str,
     emit_ir: bool,
     check: bool,
     use_cache: bool,
     focus: Option<&str>,
     as_of: Option<&str>,
 ) -> Result<ExitCode> {
+    if !matches!(format, "text" | "json" | "github" | "sarif") {
+        anyhow::bail!("invalid --format '{format}' (expected text, json, github, or sarif)");
+    }
     if let Some(d) = as_of {
         if parse_iso_date(d).is_none() {
             anyhow::bail!("invalid --as-of date '{d}' (expected ISO YYYY-MM-DD)");
@@ -471,10 +488,14 @@ fn cmd_analyze(
     }
     let cached =
         cache::run_cached_report_with_options(path, &spec, &map, &policy, use_cache, opts)?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&cached.report)?);
-    } else {
-        print_analysis_report(&cached.report);
+    match format {
+        "json" => println!("{}", serde_json::to_string_pretty(&cached.report)?),
+        "github" => println!("{}", format_github_annotations(&cached.report)),
+        "sarif" => println!(
+            "{}",
+            serde_json::to_string_pretty(&format_sarif_report(&cached.report))?
+        ),
+        _ => print_analysis_report(&cached.report),
     }
     if check && !cached.report.passes_policy {
         return Ok(ExitCode::FAILURE);
@@ -693,6 +714,7 @@ fn cmd_diff(
     repo: &Path,
     as_of: Option<&str>,
     json: bool,
+    markdown: bool,
 ) -> Result<ExitCode> {
     if let Some(d) = as_of {
         if parse_iso_date(d).is_none() {
@@ -734,6 +756,8 @@ fn cmd_diff(
     );
     if json {
         println!("{}", serde_json::to_string_pretty(&diff)?);
+    } else if markdown {
+        print!("{}", format_diff_markdown(&diff));
     } else {
         println!(
             "Structural: {} -> {} (delta {:+})",

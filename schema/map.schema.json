@@ -4,9 +4,11 @@
   "title": "ComplexityMap",
   "description": "Implementation-to-Spec traceability map (.complexity/map.yaml). Maps symbols (file::symbol), modules, nested subprojects, or infra files upward to requirement IDs in spec.yaml.",
   "type": "object",
+  "additionalProperties": false,
   "definitions": {
     "TraceMapping": {
       "type": "object",
+      "additionalProperties": false,
       "required": ["target", "satisfies"],
       "properties": {
         "target": {
@@ -22,6 +24,7 @@
     },
     "ProjectScope": {
       "type": "object",
+      "additionalProperties": false,
       "required": ["path"],
       "description": "Recursive subproject scope (e.g. an open_world exported SDK inside a closed_world app, or a closed_world CLI inside an open_world library). Innermost matching path wins.",
       "properties": {
@@ -97,6 +100,7 @@
       "description": "Requirements from .complexity/spec.yaml (or imported packs) whose intrinsic complexity is real for the overall system, but borne by another layer outside this repository (e.g., managed cloud infra, API gateway, IdP). Mutually exclusive with local mappings.",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["requirement", "layer"],
         "properties": {
           "requirement": {

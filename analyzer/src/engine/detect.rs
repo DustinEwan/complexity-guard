@@ -71,6 +71,7 @@ pub(crate) fn detect_dead_modules(
                 id: fid,
                 kind: FindingKind::DeadModule,
                 node_id: dead_id.clone(),
+                line: None,
                 savings,
                 confidence,
                 reason: format!(
@@ -185,6 +186,7 @@ pub(crate) fn detect_shallow_ports(
                 id: fid,
                 kind: FindingKind::ShallowPort,
                 node_id: port_id,
+                line: None,
                 savings,
                 confidence,
                 reason: format!(
@@ -228,6 +230,7 @@ pub(crate) fn detect_hybrid_reexports(
                 id: fid,
                 kind: FindingKind::PassThroughReexport,
                 node_id: node_id.clone(),
+                line: None,
                 savings,
                 confidence,
                 reason: format!(
@@ -267,6 +270,7 @@ pub(crate) fn detect_cyclic_sccs(
                 id: fid,
                 kind: FindingKind::CyclicCoupling,
                 node_id: lead,
+                line: None,
                 savings: internal_cyclic_cost,
                 confidence,
                 reason: format!(
@@ -369,6 +373,7 @@ pub(crate) fn detect_dead_symbols(
                     id: fid,
                     kind: FindingKind::DeadSymbol,
                     node_id: s.id.clone(),
+                    line: None,
                     savings: s.cyclomatic,
                     confidence,
                     reason: format!(
@@ -392,35 +397,47 @@ pub(crate) fn detect_complex_symbols(
             continue;
         }
         for s in &node.symbols {
-            if s.cognitive > policy.max_cognitive {
-                let excess = s.cognitive - policy.max_cognitive;
+            let max_cog = if s.is_test {
+                policy.effective_test_max_cognitive()
+            } else {
+                policy.max_cognitive
+            };
+            let max_cyc = if s.is_test {
+                policy.effective_test_max_cyclomatic()
+            } else {
+                policy.max_cyclomatic
+            };
+            if s.cognitive > max_cog {
+                let excess = s.cognitive - max_cog;
                 let fid = format!("cognitive:{}", s.id);
                 findings.push(CertifiedFinding {
                     accepted: accepted_ids.contains(fid.as_str()),
                     id: fid,
                     kind: FindingKind::HighCognitive,
                     node_id: s.id.clone(),
+                    line: None,
                     savings: excess,
                     confidence: Confidence::HeuristicSyntax,
                     reason: format!(
-                        "Symbol '{}' has cognitive complexity {} (exceeds policy max_cognitive={}); deeply nested logic candidate for decomposition.",
-                        s.id, s.cognitive, policy.max_cognitive
+                        "Symbol '{}' has cognitive complexity {} (exceeds policy cap={}); deeply nested logic candidate for decomposition.",
+                        s.id, s.cognitive, max_cog
                     ),
                 });
             }
-            if s.cyclomatic > policy.max_cyclomatic {
-                let excess = s.cyclomatic - policy.max_cyclomatic;
+            if s.cyclomatic > max_cyc {
+                let excess = s.cyclomatic - max_cyc;
                 let fid = format!("cyclomatic:{}", s.id);
                 findings.push(CertifiedFinding {
                     accepted: accepted_ids.contains(fid.as_str()),
                     id: fid,
                     kind: FindingKind::HighCyclomatic,
                     node_id: s.id.clone(),
+                    line: None,
                     savings: excess,
                     confidence: Confidence::HeuristicSyntax,
                     reason: format!(
-                        "Symbol '{}' has cyclomatic complexity {} (exceeds policy max_cyclomatic={}); flat-branch ceiling exceeded.",
-                        s.id, s.cyclomatic, policy.max_cyclomatic
+                        "Symbol '{}' has cyclomatic complexity {} (exceeds policy cap={}); flat-branch ceiling exceeded.",
+                        s.id, s.cyclomatic, max_cyc
                     ),
                 });
             }

@@ -96,6 +96,7 @@ fn detect_dead_and_orphaned_tests<'a>(
                 id: fid,
                 kind: FindingKind::OrphanedTest,
                 node_id: root_node.id.clone(),
+                line: None,
                 savings,
                 confidence: ir.confidence,
                 reason: format!(
@@ -122,6 +123,7 @@ fn detect_dead_and_orphaned_tests<'a>(
             id: fid,
             kind: FindingKind::DeadTestModule,
             node_id: tn.id.clone(),
+            line: None,
             savings,
             confidence: ir.confidence,
             reason: format!(
@@ -249,36 +251,40 @@ fn detect_test_node_readability(
     accepted_ids: &HashSet<&str>,
     findings: &mut Vec<CertifiedFinding>,
 ) {
+    let max_cog = policy.effective_test_max_cognitive();
+    let max_cyc = policy.effective_test_max_cyclomatic();
     for s in &tn.symbols {
-        if s.cognitive > policy.max_cognitive {
-            let excess = s.cognitive - policy.max_cognitive;
+        if s.cognitive > max_cog {
+            let excess = s.cognitive - max_cog;
             let fid = format!("cognitive:{}", s.id);
             findings.push(CertifiedFinding {
                 accepted: accepted_ids.contains(fid.as_str()),
                 id: fid,
                 kind: FindingKind::HighCognitive,
                 node_id: s.id.clone(),
+                line: None,
                 savings: excess,
                 confidence: Confidence::HeuristicSyntax,
                 reason: format!(
-                    "Test symbol '{}' has cognitive complexity {} (exceeds policy max_cognitive={}); extract setup/assertion helpers.",
-                    s.id, s.cognitive, policy.max_cognitive
+                    "Test symbol '{}' has cognitive complexity {} (exceeds policy max_test_cognitive={}); extract setup/assertion helpers.",
+                    s.id, s.cognitive, max_cog
                 ),
             });
         }
-        if s.cyclomatic > policy.max_cyclomatic {
-            let excess = s.cyclomatic - policy.max_cyclomatic;
+        if s.cyclomatic > max_cyc {
+            let excess = s.cyclomatic - max_cyc;
             let fid = format!("cyclomatic:{}", s.id);
             findings.push(CertifiedFinding {
                 accepted: accepted_ids.contains(fid.as_str()),
                 id: fid,
                 kind: FindingKind::HighCyclomatic,
                 node_id: s.id.clone(),
+                line: None,
                 savings: excess,
                 confidence: Confidence::HeuristicSyntax,
                 reason: format!(
-                    "Test symbol '{}' has cyclomatic complexity {} (exceeds policy max_cyclomatic={}); split test cases.",
-                    s.id, s.cyclomatic, policy.max_cyclomatic
+                    "Test symbol '{}' has cyclomatic complexity {} (exceeds policy max_test_cyclomatic={}); split test cases.",
+                    s.id, s.cyclomatic, max_cyc
                 ),
             });
         }

@@ -1818,3 +1818,98 @@ int Client::ping(int x) {
     assert_eq!(dead_mods, vec!["src/detail/unused.cpp"]);
 }
 
+#[test]
+fn javascript_jsx_esm_commonjs_and_test_files_extract_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("src/index.js"),
+        r#"
+import { Greeting } from "./Greeting.jsx";
+import { doubleVal } from "./math.mjs";
+const { formatTag } = require("./legacy.cjs");
+
+export function runApp(name, n) {
+    return formatTag(Greeting(name), doubleVal(n));
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/Greeting.jsx"),
+        r#"
+export function Greeting(name) {
+    return <span>Hello {name}</span>;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/math.mjs"),
+        "export function doubleVal(x) { return x * 2; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/legacy.cjs"),
+        "function formatTag(a, b) { return a + ':' + b; }\nmodule.exports = { formatTag };\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/dead_util.js"),
+        "export function unusedHelper(x) { if (x > 0) { return x + 1; } return 0; }\n",
+    )
+    .unwrap();
+    // Minified vendor bundle should be automatically skipped
+    fs::write(
+        root.join("src/vendor.min.js"),
+        "function minifiedDead(){return 1;}\n",
+    )
+    .unwrap();
+    // Plain JS test file should be stratified into test_nodes
+    fs::write(
+        root.join("src/math.test.js"),
+        r#"
+import { doubleVal } from "./math.mjs";
+export function testDouble() {
+    return doubleVal(3) === 6;
+}
+"#,
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &ComplexityPolicy::default());
+
+    assert!(
+        ir.roots.contains(&"src/index.js".to_string()),
+        "src/index.js should be inferred as entrypoint: {:?}",
+        ir.roots
+    );
+    assert!(
+        ir.test_nodes.iter().any(|t| t.id == "src/math.test.js"),
+        "src/math.test.js should be stratified into test_nodes: {:?}",
+        ir.test_nodes
+    );
+    assert!(
+        !ir.nodes.iter().any(|n| n.id == "src/vendor.min.js"),
+        "minified .min.js bundle should be skipped"
+    );
+
+    let dead_mods: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::DeadModule)
+        .map(|f| f.node_id.as_str())
+        .collect();
+    assert_eq!(
+        dead_mods,
+        vec!["src/dead_util.js"],
+        "only src/dead_util.js should be flagged dead (ESM/JSX/MJS/CJS require all resolved): {report:#?}"
+    );
+}
+
+

@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CACHE_FILE: &str = "cache.cx";
 /// Framed LZ4 cache: `[MAGIC][hdr_len][hdr][rep_len][rep][ir_len][ir][files_len][files]`.
-const CACHE_MAGIC: &[u8; 5] = b"CXGH\x0b";
+const CACHE_MAGIC: &[u8; 5] = b"CXGH\x0c";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileStamp {
@@ -342,6 +342,8 @@ fn analysis_config_digest(ir_composite_hash: &str, policy: &ComplexityPolicy) ->
     hasher.update(ir_composite_hash.as_bytes());
     hasher.update(&policy.max_cognitive.to_le_bytes());
     hasher.update(&policy.max_cyclomatic.to_le_bytes());
+    hasher.update(&policy.effective_test_max_cognitive().to_le_bytes());
+    hasher.update(&policy.effective_test_max_cyclomatic().to_le_bytes());
     if let Ok(b) = serde_json::to_vec(&policy.axis_weights) {
         hasher.update(&b);
     }

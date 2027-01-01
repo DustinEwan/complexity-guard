@@ -4,6 +4,7 @@
   "title": "ComplexitySpec",
   "description": "Implementation-agnostic problem specification (.complexity/spec.yaml). Contains zero file paths; composes reusable requirement packs via imports and uniform requirements.",
   "type": "object",
+  "additionalProperties": false,
   "properties": {
     "boundary_mode": {
       "type": "string",
@@ -19,6 +20,7 @@
       "description": "Uniform intrinsic requirements (functional, compliance, SLA, evolvability, active experiments).",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["id", "summary"],
         "properties": {
           "id": { "type": "string" },

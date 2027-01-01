@@ -45,6 +45,7 @@ pub(crate) fn detect_misplaced_modules(
                     id: fid,
                     kind: FindingKind::MisplacedModule,
                     node_id: node.id.clone(),
+                    line: None,
                     savings: cut_saved.max(1),
                     confidence: Confidence::HeuristicSyntax,
                     reason: format!(

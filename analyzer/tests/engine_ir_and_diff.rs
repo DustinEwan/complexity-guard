@@ -298,3 +298,100 @@ fn git_ref_diff_compares_branch_commit_against_working_tree() {
     assert!(diff.head_passes_policy);
 }
 
+#[test]
+fn line_numbers_and_github_sarif_markdown_ci_outputs_render_accurately() {
+    use code_complexity_analyzer::cli::ci_format::{
+        format_diff_markdown, format_github_annotations, format_sarif_report,
+    };
+
+    let base = TempDir::new().unwrap();
+    let head = TempDir::new().unwrap();
+    fs::create_dir_all(base.path().join("src")).unwrap();
+    fs::create_dir_all(head.path().join("src")).unwrap();
+
+    // Line 1: blank
+    // Line 2: okFn
+    // Line 3: blank
+    // Line 4: deepSpaghetti (exceeds max_cognitive=4)
+    let src_with_debt = "\nexport function okFn(x: number): number { return x + 1; }\n\nexport function deepSpaghetti(a: boolean, b: boolean, c: boolean, d: boolean): number {\n    if (a) {\n        if (b) {\n            if (c) {\n                if (d) {\n                    return 1;\n                }\n            }\n        }\n    }\n    return 0;\n}\n";
+    fs::write(base.path().join("src/index.ts"), src_with_debt).unwrap();
+    fs::write(
+        head.path().join("src/index.ts"),
+        "export function okFn(x: number): number { return x + 1; }\n",
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy {
+        max_cognitive: 4,
+        ..Default::default()
+    };
+
+    let base_ir = extract_repo(base.path(), &spec, &map).unwrap();
+    let head_ir = extract_repo(head.path(), &spec, &map).unwrap();
+
+    // Verify 1-indexed line numbers on IrSymbol
+    let node = base_ir.nodes.iter().find(|n| n.id == "src/index.ts").unwrap();
+    let ok_sym = node.symbols.iter().find(|s| s.name == "okFn").unwrap();
+    let deep_sym = node
+        .symbols
+        .iter()
+        .find(|s| s.name == "deepSpaghetti")
+        .unwrap();
+    assert_eq!(ok_sym.line, 2, "okFn starts on line 2");
+    assert_eq!(deep_sym.line, 4, "deepSpaghetti starts on line 4");
+
+    // Verify 1-indexed line number propagated onto CertifiedFinding
+    let report = engine::analyze(&base_ir, &spec, &map, &policy);
+    let cog = report
+        .findings
+        .iter()
+        .find(|f| f.kind == FindingKind::HighCognitive && f.node_id == "src/index.ts::deepSpaghetti")
+        .expect("expected HighCognitive finding for deepSpaghetti");
+    assert_eq!(cog.line, Some(4));
+
+    // Verify GitHub Actions annotation output
+    let gh = format_github_annotations(&report);
+    assert!(
+        gh.contains("::error file=src/index.ts,line=4,title=cx/high-cognitive::"),
+        "expected inline GitHub error annotation with line=4, got:\n{gh}"
+    );
+    assert!(
+        gh.contains("::notice title=ComplexityGuard::Policy Gate: FAIL"),
+        "expected GitHub summary notice, got:\n{gh}"
+    );
+
+    // Verify SARIF 2.1.0 output
+    let sarif = format_sarif_report(&report);
+    assert_eq!(sarif["version"], "2.1.0");
+    assert_eq!(sarif["runs"][0]["tool"]["driver"]["name"], "ComplexityGuard");
+    let res = sarif["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["ruleId"] == "cx/high-cognitive")
+        .expect("expected cx/high-cognitive SARIF result");
+    assert_eq!(
+        res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "src/index.ts"
+    );
+    assert_eq!(
+        res["locations"][0]["physicalLocation"]["region"]["startLine"],
+        4
+    );
+
+    // Verify `cx diff --markdown` output
+    let diff = engine::diff_irs(&base_ir, &head_ir, &spec, &spec, &map, &map, &policy);
+    let md = format_diff_markdown(&diff);
+    assert!(
+        md.contains("Pareto Improvement") && md.contains("Policy Gate: PASS"),
+        "expected Pareto Improvement PASS header in markdown diff, got:\n{md}"
+    );
+    assert!(
+        md.contains("| **Total Structural Cost** |"),
+        "expected markdown metric table, got:\n{md}"
+    );
+}
+
+

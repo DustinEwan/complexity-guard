@@ -52,6 +52,7 @@ pub(crate) fn detect_mixed_responsibility_test_directories(
             id: fid,
             kind: FindingKind::MixedResponsibilityDirectory,
             node_id: dir.clone(),
+            line: None,
             savings,
             confidence: Confidence::HeuristicSyntax,
             reason: format!(
@@ -97,6 +98,7 @@ pub(crate) fn detect_mixed_responsibility_test_node(
         id: fid,
         kind: FindingKind::MixedResponsibilityModule,
         node_id: tn.id.clone(),
+        line: None,
         savings,
         confidence: Confidence::HeuristicSyntax,
         reason: format!(

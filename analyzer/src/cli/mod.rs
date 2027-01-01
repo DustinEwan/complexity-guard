@@ -1,3 +1,4 @@
+pub mod ci_format;
 pub mod format;
 pub mod triage_format;
 pub mod update;

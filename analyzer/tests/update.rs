@@ -15,6 +15,9 @@ fn update_semver_tag_and_target_asset_resolution() {
 
     assert!(is_newer_version("0.1.8", "v0.1.9"));
     assert!(is_newer_version("v0.1.9", "v0.1.10"));
+    assert!(is_newer_version("v1.0.0-rc.1", "v1.0.0"));
+    assert!(is_newer_version("v1.0.0-rc.1", "v1.0.0-rc.2"));
+    assert!(!is_newer_version("v1.0.0", "v1.0.0-rc.1"));
     assert!(!is_newer_version("v0.1.8", "0.1.8"));
     assert!(!is_newer_version("v0.2.0", "v0.1.9"));
 

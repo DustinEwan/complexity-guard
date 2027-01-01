@@ -108,6 +108,7 @@ fn detect_dir_over_fragmentation(
                     id: fid,
                     kind: FindingKind::OverFragmentedModule,
                     node_id: child.id.clone(),
+                    line: None,
                     savings: net,
                     confidence: Confidence::HeuristicSyntax,
                     reason: format!(

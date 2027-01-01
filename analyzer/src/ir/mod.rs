@@ -26,6 +26,10 @@ use serde::{Deserialize, Serialize};
 
 pub const IR_SCHEMA_VERSION: &str = "1.0.0";
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlagRef {
     pub name: String,
@@ -42,6 +46,9 @@ pub struct IrSymbol {
     /// True when this symbol is a test entry function (e.g. `#[test]` / `Test*` / `test_*`).
     #[serde(default)]
     pub is_test: bool,
+    /// 1-indexed source start line of this symbol (0 when unavailable).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub line: usize,
     /// McCabe cyclomatic complexity (`1 + decision points`).
     pub cyclomatic: u64,
     /// Nesting-weighted cognitive complexity (`+(1 + nesting)` per nested control structure;

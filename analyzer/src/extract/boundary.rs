@@ -129,7 +129,10 @@ fn is_open_world_root(
     match n.language {
         Language::Python => is_top_level_python_pkg_init(rel) || !file.starts_with('_'),
         Language::Rust => matches!(file, "lib.rs" | "main.rs"),
-        Language::Typescript => matches!(file, "index.ts" | "index.tsx"),
+        Language::Typescript => matches!(
+            file,
+            "index.ts" | "index.tsx" | "index.js" | "index.jsx" | "index.mjs" | "index.cjs"
+        ),
         Language::Go => !is_internal_go_path(rel) && n.symbols.iter().any(|s| s.exported),
         Language::C | Language::Cpp => {
             is_public_cpp_header(rel, has_cpp_include_dir)
@@ -161,10 +164,19 @@ fn is_closed_world_entrypoint(
                 | "lib.rs"
                 | "index.ts"
                 | "index.tsx"
+                | "index.js"
+                | "index.jsx"
+                | "index.mjs"
+                | "index.cjs"
                 | "main.ts"
+                | "main.js"
+                | "main.mjs"
                 | "app.ts"
+                | "app.js"
                 | "server.ts"
+                | "server.js"
                 | "cli.ts"
+                | "cli.js"
                 | "main.py"
                 | "__main__.py"
                 | "app.py"

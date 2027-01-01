@@ -63,9 +63,32 @@ pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+fn prerelease_str(version: &str) -> Option<&str> {
+    let without_build = version.trim().trim_start_matches('v').split('+').next()?;
+    without_build.split_once('-').map(|(_, pre)| pre)
+}
+
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    for (pa, pb) in a.split('.').zip(b.split('.')) {
+        let ord = match (pa.parse::<u64>(), pb.parse::<u64>()) {
+            (Ok(na), Ok(nb)) => na.cmp(&nb),
+            _ => pa.cmp(pb),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.split('.').count().cmp(&b.split('.').count())
+}
+
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     match (parse_semver(current), parse_semver(candidate)) {
-        (Some(c), Some(t)) => t > c,
+        (Some(c), Some(t)) if c != t => t > c,
+        (Some(_), Some(_)) => match (prerelease_str(current), prerelease_str(candidate)) {
+            (Some(_), None) => true,
+            (None, _) => false,
+            (Some(cp), Some(tp)) => compare_prerelease(tp, cp) == std::cmp::Ordering::Greater,
+        },
         _ => normalize_tag(current) != normalize_tag(candidate),
     }
 }

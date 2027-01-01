@@ -44,6 +44,7 @@ impl DeferredPriority {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcceptedWaiver {
     pub id: String,
     pub reason: String,
@@ -58,6 +59,7 @@ pub struct AcceptedWaiver {
 /// A named, prioritized, optionally expiring brownfield cleanup bundle storing frozen finding IDs
 /// (`DeferredBundle` in `formal/CodeComplexity/Policy.lean`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeferredBundle {
     pub id: String,
     pub reason: String,
@@ -73,6 +75,7 @@ pub struct DeferredBundle {
 
 /// Repo-local governance policy (`.complexity/policy.yaml`) mirroring `ScheduledPolicy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComplexityPolicy {
     #[serde(default)]
     pub allowance: u64,
@@ -80,6 +83,14 @@ pub struct ComplexityPolicy {
     pub max_cognitive: u64,
     #[serde(default = "default_max_cyclomatic")]
     pub max_cyclomatic: u64,
+    /// Optional separate cognitive complexity cap for test files and co-located `#[cfg(test)]`
+    /// symbols; inherits `max_cognitive` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_test_cognitive: Option<u64>,
+    /// Optional separate cyclomatic complexity cap for test files and co-located `#[cfg(test)]`
+    /// symbols; inherits `max_cyclomatic` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_test_cyclomatic: Option<u64>,
     #[serde(default)]
     pub axis_weights: AxisWeights,
     #[serde(default)]
@@ -110,6 +121,8 @@ impl Default for ComplexityPolicy {
             allowance: 0,
             max_cognitive: default_max_cognitive(),
             max_cyclomatic: default_max_cyclomatic(),
+            max_test_cognitive: None,
+            max_test_cyclomatic: None,
             axis_weights: AxisWeights::default(),
             accepted: Vec::new(),
             deferred: Vec::new(),
@@ -118,6 +131,14 @@ impl Default for ComplexityPolicy {
 }
 
 impl ComplexityPolicy {
+    pub fn effective_test_max_cognitive(&self) -> u64 {
+        self.max_test_cognitive.unwrap_or(self.max_cognitive)
+    }
+
+    pub fn effective_test_max_cyclomatic(&self) -> u64 {
+        self.max_test_cyclomatic.unwrap_or(self.max_cyclomatic)
+    }
+
     pub fn accepted_ids(&self) -> HashSet<&str> {
         self.accepted.iter().map(|w| w.id.as_str()).collect()
     }
@@ -258,7 +279,40 @@ pub fn load_policy(repo_root: &Path) -> Result<ComplexityPolicy> {
     policy.axis_weights.cognitive = policy.axis_weights.cognitive.max(1);
     policy.max_cognitive = policy.max_cognitive.max(1);
     policy.max_cyclomatic = policy.max_cyclomatic.max(1);
+    if let Some(ref mut tc) = policy.max_test_cognitive {
+        *tc = (*tc).max(1);
+    }
+    if let Some(ref mut ty) = policy.max_test_cyclomatic {
+        *ty = (*ty).max(1);
+    }
+    validate_policy_dates(&policy, &path)?;
     Ok(policy)
+}
+
+fn validate_policy_dates(policy: &ComplexityPolicy, path: &Path) -> Result<()> {
+    for w in &policy.accepted {
+        if let Some(exp) = w.expires.as_deref() {
+            if parse_iso_date(exp).is_none() {
+                anyhow::bail!(
+                    "invalid expires date '{exp}' on accepted waiver '{}' in {} (expected YYYY-MM-DD)",
+                    w.id,
+                    path.display()
+                );
+            }
+        }
+    }
+    for b in &policy.deferred {
+        if let Some(exp) = b.expires.as_deref() {
+            if parse_iso_date(exp).is_none() {
+                anyhow::bail!(
+                    "invalid expires date '{exp}' on deferred bundle '{}' in {} (expected YYYY-MM-DD)",
+                    b.id,
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn save_policy(repo_root: &Path, policy: &ComplexityPolicy) -> Result<PathBuf> {

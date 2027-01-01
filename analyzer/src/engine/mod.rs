@@ -182,6 +182,7 @@ pub fn analyze_with_options(
     detect_misplaced_modules(&working, accepted_ids, &mut findings);
     let live_test_count =
         analyze_test_stratum(ir, &initial_reachable, policy, accepted_ids, &mut findings);
+    populate_finding_lines(ir, &mut findings);
 
     let dir_topology = compute_dir_topology(ir);
 
@@ -217,6 +218,24 @@ pub fn analyze_with_options(
     };
     reapply_policy(&mut report, policy, &as_of, opts.focus_bundle);
     report
+}
+
+fn populate_finding_lines(ir: &ComplexityIr, findings: &mut [CertifiedFinding]) {
+    let mut sym_line: HashMap<&str, usize> = HashMap::new();
+    for node in ir.nodes.iter().chain(ir.test_nodes.iter()) {
+        for sym in &node.symbols {
+            if sym.line > 0 {
+                sym_line.insert(sym.id.as_str(), sym.line);
+            }
+        }
+    }
+    for f in findings {
+        if f.line.is_none() {
+            if let Some(&line) = sym_line.get(f.node_id.as_str()) {
+                f.line = Some(line);
+            }
+        }
+    }
 }
 
 /// Re-apply policy waivers, deferred bundles, allowance, `as_of`, and `focus_bundle`

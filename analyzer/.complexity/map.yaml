@@ -123,6 +123,8 @@ mappings:
     satisfies: [cx.cli-mcp-surface.cli]
   - target: src/cli/mod.rs
     satisfies: [cx.cli-mcp-surface.cli]
+  - target: src/cli/ci_format.rs
+    satisfies: [cx.cli-mcp-surface.cli]
   - target: src/cli/format.rs
     satisfies: [cx.cli-mcp-surface.cli]
   - target: src/cli/triage_format.rs

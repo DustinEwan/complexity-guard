@@ -1,6 +1,6 @@
 # ComplexityGuard (`cx`) — `.complexity/` Spec, Map & Policy Guide
 
-ComplexityGuard uses an inverted 3-file contract inside `.complexity/`.
+ComplexityGuard uses an inverted 3-file contract inside `.complexity/`. All three YAML files enforce strict schema validation (`deny_unknown_fields` and `YYYY-MM-DD` date validation) so typos fail loudly on load.
 
 ## 1. `.complexity/spec.yaml` (What the software must do — zero file paths)
 
@@ -84,8 +84,10 @@ Keep each mechanism focused on its single responsibility:
 
 ```yaml
 allowance: 0                # max unwaived actionable certified debt (0 = strict ratchet)
-max_cognitive: 20           # per-function cognitive complexity cap
-max_cyclomatic: 35          # per-function cyclomatic complexity cap
+max_cognitive: 20           # per-function cognitive complexity cap (production default)
+max_cyclomatic: 35          # per-function cyclomatic complexity cap (production default)
+# max_test_cognitive: 30    # optional separate cognitive cap for test functions (defaults to max_cognitive)
+# max_test_cyclomatic: 50   # optional separate cyclomatic cap for test functions (defaults to max_cyclomatic)
 axis_weights:
   code: 1
   ops: 2

@@ -356,6 +356,170 @@ fn scheduled_deferment_bundles_enforce_expiry_focus_three_way_conservation_and_p
     assert!(after.expired_bundles.is_empty());
 }
 
+#[test]
+fn strict_yaml_rejects_unknown_fields_and_invalid_dates() {
+    use code_complexity_analyzer::config::{load_map, load_policy, load_spec};
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join(".complexity")).unwrap();
+
+    // 1. Unknown typo field in spec.yaml
+    fs::write(
+        root.join(".complexity/spec.yaml"),
+        "requirements:\n  - id: core.run\n    summary: Run app\n    volatilty: 5\n",
+    )
+    .unwrap();
+    let spec_err = format!("{:#}", load_spec(root).unwrap_err());
+    assert!(
+        spec_err.contains("volatilty") || spec_err.contains("unknown field"),
+        "expected unknown field error in spec.yaml, got: {spec_err}"
+    );
+
+    // 2. Unknown typo field in map.yaml
+    fs::write(
+        root.join(".complexity/map.yaml"),
+        "entry_point: [src/index.ts]\nmappings: []\n",
+    )
+    .unwrap();
+    let map_err = format!("{:#}", load_map(root).unwrap_err());
+    assert!(
+        map_err.contains("entry_point") || map_err.contains("unknown field"),
+        "expected unknown field error in map.yaml, got: {map_err}"
+    );
+
+    // 3. Unknown typo field in policy.yaml
+    fs::write(
+        root.join(".complexity/policy.yaml"),
+        "allowance: 0\nmax_cognative: 15\n",
+    )
+    .unwrap();
+    let pol_err = format!("{:#}", load_policy(root).unwrap_err());
+    assert!(
+        pol_err.contains("max_cognative") || pol_err.contains("unknown field"),
+        "expected unknown field error in policy.yaml, got: {pol_err}"
+    );
+
+    // 4. Malformed YYYY-MM-DD date on deferred bundle
+    fs::write(
+        root.join(".complexity/policy.yaml"),
+        "allowance: 0\ndeferred:\n  - id: bad-date\n    reason: test\n    priority: p2\n    expires: \"2026-13-99\"\n    findings: [dead:src/a.ts]\n",
+    )
+    .unwrap();
+    let date_err = format!("{:#}", load_policy(root).unwrap_err());
+    assert!(
+        date_err.contains("2026-13-99") && date_err.contains("YYYY-MM-DD"),
+        "expected invalid date error in policy.yaml, got: {date_err}"
+    );
+
+    // 5. Valid policy with max_test_cognitive / max_test_cyclomatic and valid expiry parses cleanly
+    fs::write(
+        root.join(".complexity/policy.yaml"),
+        "allowance: 0\nmax_cognitive: 20\nmax_test_cognitive: 30\nmax_test_cyclomatic: 25\ndeferred:\n  - id: good-date\n    reason: test\n    priority: p2\n    expires: \"2026-12-31\"\n    findings: [dead:src/a.ts]\n",
+    )
+    .unwrap();
+    let ok = load_policy(root).unwrap();
+    assert_eq!(ok.effective_test_max_cognitive(), 30);
+    assert_eq!(ok.effective_test_max_cyclomatic(), 25);
+}
+
+#[test]
+fn separate_test_readability_caps_allow_higher_test_threshold_without_relaxing_prod() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    // Production function with cognitive = 10 (exceeds max_cognitive = 6)
+    fs::write(
+        root.join("src/index.ts"),
+        r#"
+export function complexProd(a: boolean, b: boolean, c: boolean, d: boolean): number {
+    if (a) {
+        if (b) {
+            if (c) {
+                if (d) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    // Test file with cognitive = 10 (exceeds prod cap 6, but within test cap 20)
+    fs::write(
+        root.join("src/index.test.ts"),
+        r#"
+import { complexProd } from "./index";
+export function testComplexScenario(a: boolean, b: boolean, c: boolean, d: boolean): number {
+    if (a) {
+        if (b) {
+            if (c) {
+                if (d) {
+                    return complexProd(a, b, c, d);
+                }
+            }
+        }
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+
+    // 1. Default policy (no test override): both prod and test inherit max_cognitive=6 -> both flagged
+    let strict_both = ComplexityPolicy {
+        max_cognitive: 6,
+        ..Default::default()
+    };
+    let rep_both = engine::analyze(&ir, &spec, &map, &strict_both);
+    assert!(
+        rep_both
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::HighCognitive && f.node_id == "src/index.ts::complexProd"),
+        "prod fn must be flagged: {rep_both:#?}"
+    );
+    assert!(
+        rep_both
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::HighCognitive
+                && f.node_id == "src/index.test.ts::testComplexScenario"),
+        "test fn must be flagged when no test override is set: {rep_both:#?}"
+    );
+
+    // 2. With max_test_cognitive=20: prod is STILL flagged, test passes cleanly!
+    let split_caps = ComplexityPolicy {
+        max_cognitive: 6,
+        max_test_cognitive: Some(20),
+        ..Default::default()
+    };
+    let rep_split = engine::analyze(&ir, &spec, &map, &split_caps);
+    assert!(
+        rep_split
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::HighCognitive && f.node_id == "src/index.ts::complexProd"),
+        "prod fn must STILL be flagged with max_test_cognitive set: {rep_split:#?}"
+    );
+    assert!(
+        !rep_split
+            .findings
+            .iter()
+            .any(|f| f.node_id == "src/index.test.ts::testComplexScenario"),
+        "test fn must NOT be flagged under max_test_cognitive=20: {rep_split:#?}"
+    );
+}
+
+
 
 
 

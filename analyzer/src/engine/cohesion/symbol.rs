@@ -48,6 +48,7 @@ pub(crate) fn detect_mixed_responsibility_modules(
             id: fid,
             kind: FindingKind::MixedResponsibilityModule,
             node_id: node.id.clone(),
+            line: None,
             savings,
             confidence: Confidence::HeuristicSyntax,
             reason: format!(
