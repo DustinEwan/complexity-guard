@@ -5,29 +5,23 @@ All notable changes to ComplexityGuard (`cx`) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.0-rc.3] - 2027-01-01
+## [1.0.0] - 2027-01-01
 
-### Fixed
-- Consolidated both macOS release targets (`aarch64-apple-darwin` and `x86_64-apple-darwin`) onto a single `macos-latest` CI runner in `.github/workflows/release.yml` to avoid concurrent GitHub hosted macOS runner queue timeouts.
-
-## [1.0.0-rc.2] - 2027-01-01
+First stable release of ComplexityGuard (`cx`).
 
 ### Added
-- **Direct release install scripts:** Added POSIX `install.sh` (Linux/macOS) and PowerShell `install.ps1` (Windows) installers that download prebuilt archives from GitHub Releases and verify `SHA256SUMS.txt` checksums.
-
-### Changed
-- Updated `README.md` to lead with `install.sh` / `install.ps1` and moved `cx triage` burn-down planning into **Managing Adoption & Deferment** with an architecture-agnostic example.
-- Synced `docs/agent-setup.md` to reflect all 13 MCP tools and JS/JSX + C/C++/HIP/CUDA file extensions.
-
-## [1.0.0-rc.1] - 2027-01-01
-
-### Added
-- **Strict YAML validation:** `.complexity/{spec,map,policy}.yaml` now reject unknown fields (`deny_unknown_fields`) and validate `YYYY-MM-DD` expiry dates on load so typos fail loudly instead of silently.
+- **Direct release install scripts:** Added POSIX `install.sh` (Linux/macOS) and PowerShell `install.ps1` (Windows) installers that download prebuilt release archives from GitHub Releases and verify `SHA256SUMS.txt` checksums.
+- **Strict YAML validation:** `.complexity/{spec,map,policy}.yaml` reject unknown fields (`deny_unknown_fields`) and validate `YYYY-MM-DD` expiry dates on load so typos fail loudly instead of silently.
 - **Optional separate test readability caps:** Added `max_test_cognitive` and `max_test_cyclomatic` in `.complexity/policy.yaml` (defaulting to `max_cognitive` / `max_cyclomatic` when omitted).
 - **JavaScript & JSX support:** Added first-class extraction for `.js`, `.jsx`, `.mjs`, and `.cjs` files, CommonJS `require()` resolution, JS test stratification (`*.test.js`, `*.spec.jsx`, etc.), and automatic `.min.js` skipping.
-- **1-indexed line numbers & CI-native output formats:** Symbols and findings now carry exact 1-indexed `line` numbers across all languages; added `cx analyze --format github` (inline PR annotations), `cx analyze --format sarif` (SARIF 2.1.0 for GitHub Code Scanning / IDEs), and `cx diff --markdown` (PR summary tables).
-- **CI Lean↔Rust differential conformance:** GitHub CI now builds `cx-verify` in the `formal` job and enforces `CX_REQUIRE_LEAN_VERIFY=1 cargo test` plus `cx verify-lean` against the compiled Lean 4 oracle.
+- **1-indexed line numbers & CI-native output formats:** Symbols and findings carry exact 1-indexed `line` numbers across all languages; added `cx analyze --format github` (inline PR annotations), `cx analyze --format sarif` (SARIF 2.1.0 for GitHub Code Scanning / IDEs), and `cx diff --markdown` (PR summary tables).
+- **CI Lean↔Rust differential conformance:** GitHub CI builds `cx-verify` in the `formal` job and enforces `CX_REQUIRE_LEAN_VERIFY=1 cargo test` plus `cx verify-lean` against the compiled Lean 4 oracle.
 - **Dual MIT / Apache-2.0 license, `CHANGELOG.md`, and `cargo-binstall` metadata** in `analyzer/Cargo.toml`.
+
+### Changed
+- Consolidated both macOS release targets (`aarch64-apple-darwin` and `x86_64-apple-darwin`) onto a single `macos-latest` runner in `.github/workflows/release.yml` and marked prerelease tags automatically as GitHub Pre-releases.
+- Updated `cx update` SemVer comparison to handle prerelease upgrades (`1.0.0-rc.N` → `1.0.0`).
+- Polished `README.md` with badges, direct release install scripts, architecture-agnostic `cx triage` burn-down planning, and updated `docs/agent-setup.md` for all 13 MCP tools and 6 languages.
 
 ## [0.1.9] - 2026-12-31
 

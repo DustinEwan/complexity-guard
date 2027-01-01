@@ -34,8 +34,8 @@ Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), an
 # Linux & macOS (downloads prebuilt release binary to ~/.local/bin/cx)
 curl -fsSL https://raw.githubusercontent.com/DustinEwan/complexity-guard/main/install.sh | sh
 
-# Install a specific tag or prerelease (e.g. v1.0.0-rc.1):
-# curl -fsSL https://raw.githubusercontent.com/DustinEwan/complexity-guard/main/install.sh | CX_VERSION=v1.0.0-rc.1 sh
+# Install a specific tag (e.g. v1.0.0):
+# curl -fsSL https://raw.githubusercontent.com/DustinEwan/complexity-guard/main/install.sh | CX_VERSION=v1.0.0 sh
 ```
 
 ```powershell
