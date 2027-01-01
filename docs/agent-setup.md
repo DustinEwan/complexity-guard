@@ -138,7 +138,7 @@ If `$HOME/.local/bin` is not on the user's `PATH`, tell them (and ask before mod
   args = ["mcp"]
   ```
 
-**Check:** Run a live stdio JSON-RPC probe against `cx mcp` and verify `initialize` returns `complexity-guard` and `tools/list` returns all 10 tools:
+**Check:** Run a live stdio JSON-RPC probe against `cx mcp` and verify `initialize` returns `complexity-guard` and `tools/list` returns all 13 tools:
 
 ```bash
 printf '%s\n%s\n' \
@@ -147,8 +147,8 @@ printf '%s\n%s\n' \
   | "$CX_BIN" mcp
 ```
 
-Confirm both JSON responses have `"error": null` (no `error` key), response `id: 1` reports `"name":"complexity-guard"`, and response `id: 2` lists all 10 tools:
-`analyze_repo`, `explain_boundary`, `explain_cohesion`, `extract_spec_context`, `diff_paths`, `policy_waive`, `policy_ratchet`, `verify_with_lean`, `query_graph`, `trace_target`.
+Confirm both JSON responses have `"error": null` (no `error` key), response `id: 1` reports `"name":"complexity-guard"`, and response `id: 2` lists all 13 tools:
+`analyze_repo`, `triage_findings`, `explain_boundary`, `explain_cohesion`, `extract_spec_context`, `diff_paths`, `policy_waive`, `policy_defer`, `policy_prune`, `policy_ratchet`, `verify_with_lean`, `query_graph`, `trace_target`.
 
 ---
 
@@ -180,7 +180,7 @@ Expected output begins with `---` and `name: cx`, and `cx skills` lists `overvie
 If the user opted into a post-edit hook in Step 1, consult your harness's documentation (or built-in skills) to wire up a **post-edit / post-tool-use** hook using the contract below:
 
 - **Trigger:** After a successful file edit or file write tool call (never block `PreToolUse` on edits — multi-file refactors need to create/edit files before wiring imports and `.complexity/map.yaml`).
-- **Fast skip:** Exit silently without modifying tool output if the edit failed, if the edited file is not a supported source file (`.ts`, `.tsx`, `.rs`, `.py`, `.go`), or if no ancestor directory contains `.complexity/policy.yaml` or `.complexity/spec.yaml`.
+- **Fast skip:** Exit silently without modifying tool output if the edit failed, if the edited file is not a supported source file (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.rs`, `.py`, `.go`, `.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`, `.hxx`, `.cu`, `.cuh`, `.hip`), or if no ancestor directory contains `.complexity/policy.yaml` or `.complexity/spec.yaml`.
 - **Command:** Run cached `cx analyze <cx_root> --json` (where `<cx_root>` is the nearest ancestor directory containing `.complexity/`).
 - **Filter:** Keep only unwaived (`accepted == false`) **local** findings whose `node_id` matches the edited file (`<rel>` or `<rel>::*`) and whose `kind` is one of:
   - `high_cognitive`, `high_cyclomatic`, `mixed_responsibility_module`, `dead_symbol`, `shallow_port`, `retired_flag`

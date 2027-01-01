@@ -28,19 +28,36 @@ The [agent setup runbook](docs/agent-setup.md) asks 4 quick questions up front, 
 
 ### Install or update `cx` directly
 
-Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`) are published on [GitHub Releases](https://github.com/DustinEwan/complexity-guard/releases):
+Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`) are published on [GitHub Releases](https://github.com/DustinEwan/complexity-guard/releases) with verified `SHA256SUMS.txt` checksums:
 
 ```bash
-# Via cargo-binstall (downloads prebuilt binary)
-cargo binstall code-complexity-analyzer
+# Linux & macOS (downloads prebuilt release binary to ~/.local/bin/cx)
+curl -fsSL https://raw.githubusercontent.com/DustinEwan/complexity-guard/main/install.sh | sh
 
-# Or build from source
-cargo install --git https://github.com/DustinEwan/complexity-guard code-complexity-analyzer --bin cx
+# Install a specific tag or prerelease (e.g. v1.0.0-rc.1):
+# curl -fsSL https://raw.githubusercontent.com/DustinEwan/complexity-guard/main/install.sh | CX_VERSION=v1.0.0-rc.1 sh
+```
 
-# Keep your binary and bundled agent skills up to date
+```powershell
+# Windows (PowerShell — downloads prebuilt release binary to %LOCALAPPDATA%\cx\bin\cx.exe)
+irm https://raw.githubusercontent.com/DustinEwan/complexity-guard/main/install.ps1 | iex
+```
+
+Once installed, keep your binary and bundled agent skills up to date with `cx update`:
+
+```bash
 cx update --check
 cx update
 ```
+
+<details>
+<summary>Alternative: build from source with Cargo</summary>
+
+```bash
+cargo install --git https://github.com/DustinEwan/complexity-guard code-complexity-analyzer --bin cx
+```
+
+</details>
 
 ### Manual MCP configuration
 
@@ -120,18 +137,6 @@ adapters/                                      adapters/
 
 Read the full anonymized breakdown in [docs/case-study-brownfield-typescript.md](docs/case-study-brownfield-typescript.md) for the complete before/after exhibits—including splitting a 1,212-line port "God-Contract", untangling a 190-line state machine, merging an over-fragmented single-caller file, and breaking up a 1,185-line test monolith.
 
-### Provably Optimal Brownfield Triage (`cx triage`)
-
-When adopting `cx` on an existing codebase, cleaning up high-level callers or tests before splitting low-level foundations causes downstream spillover churn. `cx triage` computes the exact directory dependency DAG and prints a **topological bottom-up burn-down plan** (`L0` leaf foundations → `L1+` callers → `test` suites last), proved spillover-minimal in [`formal/CodeComplexity/Scheduling.lean`](formal/CodeComplexity/Scheduling.lean):
-
-```text
-Bottom-Up Burn-Down Order (clean lower layers first to avoid downstream spillover):
-  1. [L0] ports    (in=3, total=10, struct=9, read=1)
-  2. [L1] core     (in=2, total=8,  struct=5, read=3)
-  3. [L2] adapters (in=1, total=16, struct=4, read=12)
-  4. [test] tests  (in=0, total=15, struct=8, read=7)  <- clear after production stabilizes
-```
-
 ## Scope Boundary: Complexity vs. Correctness
 
 **Correctness** and **unnecessary complexity** are independent questions:
@@ -185,6 +190,23 @@ cx analyze --focus legacy-billing --check
 # Tighten the ratchet once findings are fixed
 cx policy prune
 ```
+
+### Planning the Burn-Down Order (`cx triage`)
+
+Once a brownfield backlog is measured, **order matters**. If you clean up high-level entrypoints or test suites first and later split a shared utility module underneath them, every caller and test importing that module shifts its dependency profile—often forcing you to revisit files you already refactored.
+
+`cx triage` inspects the actual import graph (regardless of architecture style) and outputs a **topological bottom-up burn-down plan**—cleaning leaf dependencies first, then their callers, and test suites last (proved spillover-minimal in [`formal/CodeComplexity/Scheduling.lean`](formal/CodeComplexity/Scheduling.lean)):
+
+```text
+Bottom-Up Burn-Down Order (clean lower layers first to avoid downstream spillover):
+  1. [L0] src/shared  (in=3, total=9,  struct=6, read=3)
+  2. [L1] src/auth    (in=1, total=5,  struct=2, read=3)
+  3. [L1] src/billing (in=1, total=7,  struct=4, read=3)
+  4. [L2] src/api     (in=0, total=6,  struct=2, read=4)
+  5. [test] tests     (in=0, total=12, struct=7, read=5)  <- clear after production stabilizes
+```
+
+Each entry shows its dependency layer (`[L0]` = leaf modules with no internal dependencies, `[L1]`/`[L2]` = modules that depend on lower layers, `[test]` = test suites), how many packages depend on it (`in=`), and its breakdown of structural (`struct=`) vs. readability (`read=`) findings.
 
 ## CLI, CI & MCP Usage
 
