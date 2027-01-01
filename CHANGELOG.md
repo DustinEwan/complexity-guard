@@ -5,6 +5,15 @@ All notable changes to ComplexityGuard (`cx`) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0-rc.2] - 2027-01-01
+
+### Added
+- **Direct release install scripts:** Added POSIX `install.sh` (Linux/macOS) and PowerShell `install.ps1` (Windows) installers that download prebuilt archives from GitHub Releases and verify `SHA256SUMS.txt` checksums.
+
+### Changed
+- Updated `README.md` to lead with `install.sh` / `install.ps1` and moved `cx triage` burn-down planning into **Managing Adoption & Deferment** with an architecture-agnostic example.
+- Synced `docs/agent-setup.md` to reflect all 13 MCP tools and JS/JSX + C/C++/HIP/CUDA file extensions.
+
 ## [1.0.0-rc.1] - 2027-01-01
 
 ### Added
