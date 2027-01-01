@@ -6,6 +6,7 @@ pub mod query;
 pub mod trace;
 pub mod traceability;
 pub mod transform;
+pub mod triage;
 pub mod verification;
 
 pub use cohesion::explain::explain_cohesion;
@@ -17,8 +18,11 @@ pub use graph::{
 pub use transform::{
     bypass_reexports, inline_port, is_bypassable_reexporter, is_inlineable_port,
 };
-pub use query::{query_requirements, query_symbols};
+pub use query::{
+    QUERY_TRACE_GUARD_LIMIT, query_requirements, query_symbols, query_symbols_guarded,
+};
 pub use trace::trace_target;
+pub use triage::{TriageOptions, build_triage_report};
 
 use crate::config::{
     ComplexityMap, ComplexityPolicy, ComplexitySpec, Requirement, ResolvedSpec, TraceMapping,
@@ -93,6 +97,8 @@ pub fn analyze_with_options(
     policy: &ComplexityPolicy,
     opts: AnalyzeOptions<'_>,
 ) -> AnalysisReport {
+    let resolved_map = map.resolve_for_roots(&ir.roots);
+    let map = resolved_map.as_ref();
     let as_of = opts
         .as_of
         .map(str::to_string)
@@ -175,21 +181,72 @@ pub fn analyze_with_options(
     let live_test_count =
         analyze_test_stratum(ir, &initial_reachable, policy, accepted_ids, &mut findings);
 
+    let mut report = AnalysisReport {
+        root: ir.root.clone(),
+        boundary_mode: ir.boundary_mode,
+        confidence: ir.confidence,
+        node_count: ir.nodes.len(),
+        reachable_count: initial_reachable.len(),
+        test_node_count: ir.test_nodes.len(),
+        live_test_count,
+        ignored_files: ir.ignored_files,
+        as_of: String::new(),
+        total_arch_cost: initial_arch_cost,
+        intra_colocation: initial_colocation,
+        total_structural_cost: initial_structural_cost,
+        axes: initial_axes,
+        scalar_cost: initial_scalar,
+        total_certified_savings: 0,
+        accepted_savings: 0,
+        deferred_savings: 0,
+        actionable_savings: 0,
+        allowance: policy.allowance,
+        policy_violations: 0,
+        actionable_policy_violations: 0,
+        passes_policy: true,
+        findings,
+        deferred_bundles: Vec::new(),
+        expired_bundles: Vec::new(),
+        protected_ports,
+        active_flags,
+    };
+    reapply_policy(&mut report, policy, &as_of, opts.focus_bundle);
+    report
+}
+
+/// Re-apply policy waivers, deferred bundles, allowance, `as_of`, and `focus_bundle`
+/// onto an existing `AnalysisReport` without re-running AST/graph detectors.
+/// Valid whenever `ir`, `spec`, `map`, `max_cognitive`, `max_cyclomatic`, and `axis_weights`
+/// are unchanged.
+pub fn reapply_policy(
+    report: &mut AnalysisReport,
+    policy: &ComplexityPolicy,
+    as_of: &str,
+    focus_bundle: Option<&str>,
+) {
+    let effective = policy.resolve_effective_waivers(as_of, focus_bundle);
+    for f in &mut report.findings {
+        f.accepted = effective.all_active_ids.contains(f.id.as_str());
+    }
+
     // Three-Way Debt Conservation (`ScheduledPolicy.three_way_debt_conservation` in `Policy.lean`):
     // certified extrinsic savings split cleanly into permanent waivers + active deferred + actionable.
-    let total_certified_savings: u64 = findings
+    let total_certified_savings: u64 = report
+        .findings
         .iter()
         .filter(|f| !f.kind.is_policy_check())
         .map(|f| f.savings)
         .sum();
-    let accepted_savings: u64 = findings
+    let accepted_savings: u64 = report
+        .findings
         .iter()
         .filter(|f| {
             !f.kind.is_policy_check() && effective.permanent_active.contains(f.id.as_str())
         })
         .map(|f| f.savings)
         .sum();
-    let deferred_savings: u64 = findings
+    let deferred_savings: u64 = report
+        .findings
         .iter()
         .filter(|f| {
             !f.kind.is_policy_check()
@@ -198,7 +255,8 @@ pub fn analyze_with_options(
         })
         .map(|f| f.savings)
         .sum();
-    let actionable_savings: u64 = findings
+    let actionable_savings: u64 = report
+        .findings
         .iter()
         .filter(|f| !f.kind.is_policy_check() && !f.accepted)
         .map(|f| f.savings)
@@ -208,44 +266,32 @@ pub fn analyze_with_options(
         total_certified_savings
     );
 
-    let policy_violations = findings.iter().filter(|f| f.kind.is_policy_check()).count();
-    let actionable_policy_violations = findings
+    let policy_violations = report
+        .findings
+        .iter()
+        .filter(|f| f.kind.is_policy_check())
+        .count();
+    let actionable_policy_violations = report
+        .findings
         .iter()
         .filter(|f| f.kind.is_policy_check() && !f.accepted)
         .count();
 
-    let deferred_bundles = summarize_deferred_bundles(policy, &findings, &as_of, opts.focus_bundle);
+    let deferred_bundles =
+        summarize_deferred_bundles(policy, &report.findings, as_of, focus_bundle);
     let passes_policy = actionable_savings <= policy.allowance && actionable_policy_violations == 0;
 
-    AnalysisReport {
-        root: ir.root.clone(),
-        boundary_mode: ir.boundary_mode,
-        confidence: ir.confidence,
-        node_count: ir.nodes.len(),
-        reachable_count: initial_reachable.len(),
-        test_node_count: ir.test_nodes.len(),
-        live_test_count,
-        ignored_files: ir.ignored_files,
-        as_of,
-        total_arch_cost: initial_arch_cost,
-        intra_colocation: initial_colocation,
-        total_structural_cost: initial_structural_cost,
-        axes: initial_axes,
-        scalar_cost: initial_scalar,
-        total_certified_savings,
-        accepted_savings,
-        deferred_savings,
-        actionable_savings,
-        allowance: policy.allowance,
-        policy_violations,
-        actionable_policy_violations,
-        passes_policy,
-        findings,
-        deferred_bundles,
-        expired_bundles: effective.expired_bundles,
-        protected_ports,
-        active_flags,
-    }
+    report.as_of = as_of.to_string();
+    report.total_certified_savings = total_certified_savings;
+    report.accepted_savings = accepted_savings;
+    report.deferred_savings = deferred_savings;
+    report.actionable_savings = actionable_savings;
+    report.allowance = policy.allowance;
+    report.policy_violations = policy_violations;
+    report.actionable_policy_violations = actionable_policy_violations;
+    report.passes_policy = passes_policy;
+    report.deferred_bundles = deferred_bundles;
+    report.expired_bundles = effective.expired_bundles;
 }
 
 fn summarize_deferred_bundles(
@@ -599,9 +645,13 @@ pub fn extract_spec_context(ir: &ComplexityIr) -> SpecContext {
         imports: Vec::new(),
         requirements,
     };
+    let draft_projects =
+        crate::extract::boundary::discover_nested_projects(std::path::Path::new(&ir.root), ir);
     let draft_map = ComplexityMap {
         entry_points: ir.roots.clone(),
         extra_entry_points: Vec::new(),
+        test_paths: Vec::new(),
+        projects: draft_projects,
         mappings,
         delegated: Vec::new(),
     };

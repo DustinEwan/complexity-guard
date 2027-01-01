@@ -2,11 +2,17 @@ mod req;
 
 pub use req::query_requirements;
 
-use crate::config::{ComplexityMap, ResolvedSpec};
+use crate::config::{ComplexityMap, ResolvedSpec, glob_matches};
 use crate::engine::query::req::matching_requirement_ids;
-use crate::engine::trace::{short_ident, trace_target};
+use crate::engine::trace::{TraceContext, short_ident};
 use crate::ir::{ComplexityIr, IrNode, QueryReport, SymbolQueryMatch};
+use anyhow::{Result, bail};
 use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// Max symbols traced by `query_symbols_guarded` before requiring explicit `--force`.
+/// Prevents runaway repo-wide queries like `cx query --target '**' --all` from spending
+/// minutes tracing tens of thousands of symbols when `cx triage` or a narrower glob was meant.
+pub const QUERY_TRACE_GUARD_LIMIT: usize = 500;
 
 pub fn query_symbols(
     ir: &ComplexityIr,
@@ -17,13 +23,28 @@ pub fn query_symbols(
     limit: usize,
     include_fuzzy: bool,
 ) -> QueryReport {
+    query_symbols_guarded(ir, spec, map, query, req_filter, limit, include_fuzzy, true)
+        .expect("force=true query_symbols_guarded never returns a guard error")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn query_symbols_guarded(
+    ir: &ComplexityIr,
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+    query: &str,
+    req_filter: Option<&str>,
+    limit: usize,
+    include_fuzzy: bool,
+    force: bool,
+) -> Result<QueryReport> {
     let q_trimmed = query.trim();
     if q_trimmed.is_empty() {
-        return QueryReport {
+        return Ok(QueryReport {
             query: query.to_string(),
             total_matches: 0,
             matches: Vec::new(),
-        };
+        });
     }
 
     let matched_reqs: Option<HashSet<String>> = req_filter.map(|rf| {
@@ -47,10 +68,33 @@ pub fn query_symbols(
         ranked.retain(|r| r.0 == 0);
     }
 
+    let total_unfiltered = ranked.len();
+    let trace_count = if matched_reqs.is_none() {
+        total_unfiltered.min(limit)
+    } else {
+        total_unfiltered
+    };
+    if !force && trace_count > QUERY_TRACE_GUARD_LIMIT {
+        bail!(
+            "Refusing to trace {trace_count} symbols for --target '{q_trimmed}' (safety limit is {QUERY_TRACE_GUARD_LIMIT}).\n\
+             Tracing thousands of symbols across the full graph is slow and rarely needed.\n\
+             Instead, narrow the query (e.g. `cx query --target \"<pkg>/**\"` or `--limit 50`), \
+             use `cx triage .` (or `cx analyze . --json`) for repo-wide complexity summaries, \
+             or pass `--force` to run the full trace anyway."
+        );
+    }
+
+    let resolved_map = map.resolve_for_roots(&ir.roots);
     let node_map: HashMap<&str, &IrNode> = ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let trace_ctx = TraceContext::build(ir, spec, resolved_map.as_ref());
+    let to_trace: Vec<_> = if matched_reqs.is_none() {
+        ranked.into_iter().take(limit).collect()
+    } else {
+        ranked
+    };
     let mut all_matches: Vec<SymbolQueryMatch> = Vec::new();
-    for (_, _, _, node, sym) in ranked {
-        let mut trace = trace_target(ir, spec, map, &sym.id);
+    for (_, _, _, node, sym) in to_trace {
+        let mut trace = trace_ctx.trace(&sym.id);
         if let Some(allowed) = &matched_reqs {
             trace
                 .requirements
@@ -71,17 +115,22 @@ pub fn query_symbols(
             callees,
             requirements: trace.requirements,
             unattributed_callers: trace.unattributed_callers,
+            test_callers: trace.test_callers,
         });
     }
 
-    let total_matches = all_matches.len();
+    let total_matches = if matched_reqs.is_none() {
+        total_unfiltered
+    } else {
+        all_matches.len()
+    };
     let matches = all_matches.into_iter().take(limit).collect();
 
-    QueryReport {
+    Ok(QueryReport {
         query: query.to_string(),
         total_matches,
         matches,
-    }
+    })
 }
 
 fn rank_symbol_match(q_lower: &str, sym_id: &str, sym_name: &str) -> Option<(u8, usize)> {
@@ -91,6 +140,18 @@ fn rank_symbol_match(q_lower: &str, sym_id: &str, sym_name: &str) -> Option<(u8,
 
     if id_lower == q_lower || name_lower == q_lower || short_lower == q_lower {
         return Some((0, 0));
+    }
+
+    if q_lower.contains('*') {
+        let pat = q_lower.trim_start_matches("./").trim_start_matches('/');
+        let file_lower = id_lower.split_once("::").map_or(id_lower.as_str(), |(f, _)| f);
+        if glob_matches(pat, &id_lower)
+            || glob_matches(pat, file_lower)
+            || glob_matches(pat, &name_lower)
+        {
+            return Some((1, 0));
+        }
+        return None;
     }
 
     let dist = levenshtein(q_lower, &name_lower).min(levenshtein(q_lower, &short_lower));
@@ -150,8 +211,13 @@ fn direct_symbol_callees(
         let Some(&dep_node) = node_map.get(dep.as_str()) else {
             continue;
         };
+        let top_refs: HashSet<&str> = dep_node
+            .top_level_refs
+            .iter()
+            .map(String::as_str)
+            .collect();
         for ds in &dep_node.symbols {
-            let visible = ds.exported || dep_node.top_level_refs.iter().any(|r| r == &ds.name);
+            let visible = ds.exported || top_refs.contains(ds.name.as_str());
             if visible && ext_set.contains(short_ident(&ds.name)) {
                 out.insert(ds.id.clone());
             }

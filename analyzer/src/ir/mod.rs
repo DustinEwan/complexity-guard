@@ -1,6 +1,7 @@
 pub mod explain;
 pub mod query;
 pub mod report;
+pub mod triage;
 pub mod types;
 
 pub use explain::{
@@ -14,6 +15,10 @@ pub use query::{
 pub use report::{
     AnalysisReport, AxisWeights, CertifiedFinding, DeferredBundleSummary, DiffReport, FindingKind,
     MultiAxisCost, ParetoDiffVerdict, SpecContext,
+};
+pub use triage::{
+    AnomalyKind, DomainMatrixRow, DominoStage, HotspotBucket, KindCount, KindTriageBucket,
+    ReadabilityTriage, SeverityBucket, TriageAnomaly, TriageReport, TriageScope,
 };
 pub use types::{BoundaryMode, Confidence, Language, NodeRole, ProtectedAspect, SymbolKind};
 

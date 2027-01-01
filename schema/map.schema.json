@@ -2,8 +2,71 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://code-complexity.local/schema/map.schema.json",
   "title": "ComplexityMap",
-  "description": "Implementation-to-Spec traceability map (.complexity/map.yaml). Maps symbols (file::symbol), modules, or infra files upward to requirement IDs in spec.yaml.",
+  "description": "Implementation-to-Spec traceability map (.complexity/map.yaml). Maps symbols (file::symbol), modules, nested subprojects, or infra files upward to requirement IDs in spec.yaml.",
   "type": "object",
+  "definitions": {
+    "TraceMapping": {
+      "type": "object",
+      "required": ["target", "satisfies"],
+      "properties": {
+        "target": {
+          "type": "string",
+          "description": "Explicit implementation artifact: symbol (`src/service.ts::searchBooks`), module (`src/audit.ts`), or infra path (`k8s/deploy.yaml`). Wildcard globs are disallowed in mappings."
+        },
+        "satisfies": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Requirement IDs from .complexity/spec.yaml (or imported packs) that justify this target."
+        }
+      }
+    },
+    "ProjectScope": {
+      "type": "object",
+      "required": ["path"],
+      "description": "Recursive subproject scope (e.g. an open_world exported SDK inside a closed_world app, or a closed_world CLI inside an open_world library). Innermost matching path wins.",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Directory prefix relative to the repository root or parent project's path."
+        },
+        "boundary_mode": {
+          "type": "string",
+          "enum": ["closed_world", "open_world"],
+          "description": "Optional boundary mode override for this subproject (inherits parent if omitted)."
+        },
+        "entry_points": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Optional explicit entry-point paths or globs scoped to this subproject."
+        },
+        "extra_entry_points": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Optional additional entry-point paths or globs merged alongside inferred/explicit roots for this subproject."
+        },
+        "test_paths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Optional test-helper/fixture globs or directory prefixes scoped to this subproject."
+        },
+        "satisfies": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Requirement IDs automatically satisfied by roots discovered in this subproject."
+        },
+        "mappings": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/TraceMapping" },
+          "description": "Optional explicit symbol/module mappings scoped to this subproject."
+        },
+        "projects": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/ProjectScope" },
+          "description": "Arbitrarily nested child subprojects (innermost matching path wins)."
+        }
+      }
+    }
+  },
   "properties": {
     "entry_points": {
       "type": "array",
@@ -13,25 +76,21 @@
     "extra_entry_points": {
       "type": "array",
       "items": { "type": "string" },
-      "description": "Optional additional custom framework/plugin entry-point paths or globs merged with auto-inferred roots."
+      "description": "Optional additional custom framework/plugin entry-point paths or globs merged alongside explicit entry_points and auto-inferred roots."
+    },
+    "test_paths": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Optional scoped globs or directory prefixes declaring additional test-helper or test-fixture paths that belong to the stratified test layer rather than production code (e.g., `internal/testutil/**`, `mcp/mcptest/**`)."
+    },
+    "projects": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/ProjectScope" },
+      "description": "Optional nested subprojects with independent boundary_mode, entry_points, test_paths, and requirement attribution (satisfies). Innermost matching path wins."
     },
     "mappings": {
       "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["target", "satisfies"],
-        "properties": {
-          "target": {
-            "type": "string",
-            "description": "Explicit implementation artifact: symbol (`src/service.ts::searchBooks`), module (`src/audit.ts`), or infra path (`k8s/deploy.yaml`). Wildcard globs are disallowed in mappings."
-          },
-          "satisfies": {
-            "type": "array",
-            "items": { "type": "string" },
-            "description": "Requirement IDs from .complexity/spec.yaml (or imported packs) that justify this target."
-          }
-        }
-      }
+      "items": { "$ref": "#/definitions/TraceMapping" }
     },
     "delegated": {
       "type": "array",

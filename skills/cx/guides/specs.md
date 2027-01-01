@@ -5,7 +5,7 @@ ComplexityGuard uses an inverted 3-file contract inside `.complexity/`.
 ## 1. `.complexity/spec.yaml` (What the software must do — zero file paths)
 
 ```yaml
-boundary_mode: closed_world # or open_world (for public libraries/SDKs)
+boundary_mode: closed_world # see Boundary Mode Rules below
 imports:
   - std/hipaa               # built-in packs: std/hipaa, std/multi-tenant, std/high-availability
 requirements:
@@ -19,21 +19,37 @@ requirements:
     verify: "cargo test"    # optional: test/verification command hint
 ```
 
+### Boundary Mode Rules
+- **`closed_world`:** Use for applications, CLIs, services, **and mixed app + SDK monorepos** (declare app binaries in `entry_points:`, and declare nested library/SDK subprojects under `projects:` in `map.yaml` with `boundary_mode: open_world`).
+- **`open_world`:** Use for pure library/SDK repositories (or nested library subprojects under `projects:`). If an `open_world` library repo contains a `closed_world` CLI/demo app, declare that app under `projects:` with `boundary_mode: closed_world`.
+
 ### Requirement Naming Rules
 - **Use real top-level domain names** (`auth`, `billing`, `indexing`, `cli`, `storage`) with dot-delimited children (`auth.totp`, `billing.webhooks`).
-- **Avoid wrapping the entire codebase under a single generic umbrella prefix** like `app.*` or `system.*` — that collapses domain labels in cohesion reports and weakens hierarchical rollups.
-- **Leave genuine cross-cutting orchestration on the parent** (`own` rollup) and place focused sub-areas on children (`subtree` rollup). Never create dummy child requirements to hide a coarse parent — `cx` evaluates parent `own` cohesion independently.
-- **Retiring a requirement:** Deleting a requirement from `spec.yaml` automatically flips any code or feature flag that only served it from justified to removable debt.
+- **Avoid wrapping the entire codebase under one generic prefix** like `app.*` or `system.*` — that collapses domain labels in cohesion reports.
+- **Leave genuine cross-cutting orchestration on the parent** (`own` rollup) and place focused sub-areas on children (`subtree` rollup). Never invent dummy child requirements to hide a coarse parent.
+- **Retiring a requirement:** Deleting a requirement from `spec.yaml` flips any code or feature flag that only served it from justified to removable debt.
 
 ## 2. `.complexity/map.yaml` (Connects requirements to code — explicit targets)
 
 ```yaml
 entry_points:
   - src/main.rs
-extra_entry_points:         # optional scoped globs merged with auto-inferred roots
+extra_entry_points:         # optional scoped globs merged with entry_points and auto-inferred roots
   - src/plugins/*.ts
+test_paths:                 # optional globs/dirs for test-helper libraries outside test/ or *_test.*
+  - internal/testutil/**
+  - mcp/mcptest/**
+projects:                   # optional nested subprojects (arbitrarily nestable; innermost path wins)
+  - path: packages/sdk
+    boundary_mode: open_world
+    satisfies: [sdk]        # automatically attributes discovered public roots in this subproject
+    projects:               # nested subproject overriding parent scope
+      - path: cli           # relative to parent (`packages/sdk/cli`) or repo-relative
+        boundary_mode: closed_world
+        entry_points: [main.go]
+        satisfies: [sdk.cli]
 mappings:
-  - target: src/auth/totp.ts::verifyTotp  # exact file::symbol or module path (no globs!)
+  - target: src/auth/totp.ts::verifyTotp  # exact FILE path or FILE::symbol (NO globs, NO directories!)
     satisfies: [auth.totp]
 delegated:                  # mutually exclusive with mappings: handled outside this repo
   - requirement: hipaa.encryption-at-rest
@@ -41,26 +57,30 @@ delegated:                  # mutually exclusive with mappings: handled outside 
 ```
 
 - Every active requirement must appear in **either** `mappings` **or** `delegated` (never both, never neither).
-- `mappings` never accept wildcards; map genuine entry symbols or modules and let `cx` walk the dependency graph downward to justify shared helpers.
+- **`mappings.target` syntax:** Must be an **exact file path** (`pkg/file.go`, `src/auth/login.ts`) or **exact symbol** (`pkg/file.go::NewService`). **Never** write a directory/package path (`agent`, `src/auth`) and never use wildcards — map entry files/symbols and let `cx` walk dependencies downward.
+- **`projects:` (Nested Subprojects & Monorepos):** Use `projects:` whenever a repo contains subprojects with different boundary semantics (e.g., an `open_world` published Go/Rust/Python/TS SDK inside a `closed_world` app, or a `closed_world` CLI inside an `open_world` library). Each project applies language-aware root rules (so Go `internal/` files and Python `_private.py` helpers are **still** checked for dead code!), automatically attributes its discovered roots to `satisfies:`, and supports arbitrary nesting where the innermost `path:` wins. **Prefer `projects:` over `extra_entry_points` globs** for exported SDK packages.
+- **`test_paths` syntax:** `cx` automatically detects standard tests (`*.test.ts`, `*.spec.ts`, `*_test.go`, `test_*.py`, `tests/**`, and Go packages whose non-`_test.go` files `import "testing"`). Declare any custom test-helper/fixture directories (`mcptest/`, `testutil/`, `__mocks__/`) under `test_paths:` so they are evaluated in the test stratum (checked for `DeadTestModule` if unused, never falsely flagged as production `DeadModule`, and never excluded via `.complexityignore`).
 - Do not map leaf helpers directly just to silence `UnmappedTarget` — trace why the helper isn't reachable from a real mapped entry point.
 - Do not add dead scripts to `entry_points` without confirming with the user that the script is actually used.
 
-## 3. `.complexity/policy.yaml` & `.complexityignore` (Three Distinct Governance Tools)
+## 3. `.complexity/policy.yaml` & `.complexityignore` (Governance & Approval Boundaries)
 
-Keep each governance mechanism focused on its single responsibility — **never** use one to work around another, and **always ask the user** before adding exclusions, waivers, or deferment bundles:
+Keep each mechanism focused on its single responsibility:
 
-1. **`.complexityignore` (at the repository root, next to `.gitignore` — NOT inside `.complexity/`) — Out-of-scope, non-authored files ONLY:**
-   - Use strictly for machine-generated code, vendored third-party files, or build artifacts (`src/generated/**`, `migrations/**`, `vendor/**`).
-   - `cx analyze` reports `Ignored: N file(s) excluded via .complexityignore`.
-   - **Never** add authored application code to `.complexityignore` to silence complexity findings (skipping authored files breaks dependency reachability and hides real debt).
-2. **`accepted:` (`cx policy waive`) — Permanent architectural tradeoffs:**
-   - Use for intentional, long-lived design decisions backed by a `reason` (and ideally an `adr:`) that you do *not* plan to refactor away.
-   - **Never** dump temporary brownfield backlogs into `accepted:`.
-3. **`deferred:` (`cx policy defer` / `cx policy prune` / `cx analyze --focus <bundle>`) — Scheduled cleanup plans:**
-   - Use during brownfield adoption to break a wall of legacy failures into named, prioritized (`p0`–`p3`), dated (`expires: YYYY-MM-DD`) bundles of frozen finding IDs.
-   - Because bundles store exact finding IDs, **new** debt inside deferred folders still fails immediately.
-   - Once `today > expires`, the bundle hard-fails `cx analyze --check`, requiring an explicit reviewed PR to fix or extend the deadline.
-   - Use `cx analyze --focus <bundle>` to work through one bundle at a time, and `cx policy prune` to strip resolved IDs so fixed debt cannot creep back in.
+1. **`.complexityignore` (at the repository root, next to `.gitignore` — NOT inside `.complexity/`) — Non-authored files ONLY:**
+   - Strictly for machine-generated code, vendored third-party forks, or build artifacts (`third_party/**`, `src/generated/**`, `*_generated.go`; bare and leading-`/` patterns both work).
+   - **Approval rule:** During initial setup, you **may write** unambiguous generated/vendored rules directly and report the exact excluded patterns + `Ignored: N` count in your baseline summary (do not stop to ask separately before measuring). Ask before ignoring anything ambiguous or mixed manual/generated.
+   - **Never** add authored source code to `.complexityignore`.
+
+2. **`deferred:` (`cx policy defer` / `cx policy prune` / `cx analyze . --focus <bundle>`) — Scheduled or planning cleanup bundles:**
+   - Breaks a brownfield backlog into named, prioritized (`p0`–`p3`) bundles of frozen finding IDs.
+   - `--expires YYYY-MM-DD` is **optional**: include it for hard-enforced deadlines (`today > expires` hard-fails `--check`), or omit it for undated planning-only bundles.
+   - Because bundles store exact finding IDs, **new** debt inside deferred directories still fails immediately.
+   - **Approval rule:** Ask the user ONCE after presenting the measured Domain × Class matrix (see `cx skills brownfield`).
+
+3. **`accepted:` (`cx policy waive`) — Permanent architectural tradeoffs:**
+   - Strictly for intentional, long-lived design decisions backed by `reason:` and ideally `adr:` that you do *not* plan to refactor away.
+   - **Approval rule:** Always requires explicit user approval per waiver. Never dump brownfield backlogs into `accepted:`.
 
 ```yaml
 allowance: 0                # max unwaived actionable certified debt (0 = strict ratchet)
@@ -70,21 +90,12 @@ axis_weights:
   code: 1
   ops: 2
   cognitive: 1
-accepted: []                # permanent architectural waivers (reason + optional ADR)
-deferred:                   # scheduled cleanup bundles (frozen IDs, priority, expiry)
-  - id: billing-contracts
+accepted: []                # permanent architectural waivers (explicit user approval + ADR)
+deferred:                   # per-package cleanup bundles (frozen IDs, priority, optional expiry)
+  - id: billing-structure
     reason: "Split wide billing contracts after Q2 migration"
     priority: p1
-    expires: "2026-06-01"
+    expires: "2026-06-01"   # optional: omit for planning-only bundles
     findings:
       - mixed-module:ports/billing/billing.ts
 ```
-
-## Bootstrapping Checklist (New Repo Setup)
-
-1. Run `extract_spec_context` (or `cx extract-spec --write`) to inspect entry points, flags, and boundaries.
-2. Add `.complexityignore` at the repository root (alongside `.gitignore`, **not** inside `.complexity/`) only if the repo contains generated or vendored code that shouldn't be scanned.
-3. Author clean domain-level `.complexity/spec.yaml` and explicit `.complexity/map.yaml`.
-4. Create `.complexity/policy.yaml` (`allowance: 0`, `accepted: []`). If legacy debt exists, ask the user whether to fix it now or group it into prioritized, dated `deferred:` bundles with `cx policy defer` (`--match`, `--req`, `--kind`, `--priority`, `--expires`).
-5. Add `.complexity/cache.cx` to `.gitignore` — **never delete `.complexity/` or `.complexity/cache.cx`** to tidy `git status`.
-6. Ask the user (via an interactive question tool if available, or in your reply) whether they want to install the pre-commit Git hook (`cx hooks install [path] [--subdir <dir>]`).

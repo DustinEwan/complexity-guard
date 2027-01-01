@@ -1,6 +1,8 @@
+pub mod resolve;
+
 use crate::extract::metrics::{
-    ExtractedModule, WalkStats, clean_join, detect_flag_call, finalize_module, is_tiny_forwarder,
-    node_text, record_common_ast_node,
+    ExtractedModule, WalkStats, detect_flag_call, finalize_module, is_tiny_forwarder, node_text,
+    record_common_ast_node,
 };
 use crate::extract::symbols::{
     RawSymbol, collect_identifiers, finalize_symbols, push_named_symbol,
@@ -8,8 +10,7 @@ use crate::extract::symbols::{
 use crate::ir::{Language, SymbolKind};
 use anyhow::{Context, Result};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser};
 
 thread_local! {
@@ -175,9 +176,13 @@ fn collect_python_class_symbols(
     if let Some(body) = node.child_by_field_name("body") {
         let before = out.len();
         collect_python_class_methods(body, src, &class_name, class_exported, &mut class_idents, out);
-        let init_sym = format!("{class_name}.__init__");
-        if out[before..].iter().any(|s| s.name == init_sym) {
-            class_idents.insert(init_sym);
+        let prefix = format!("{class_name}.");
+        let init_sym = format!("{prefix}__init__");
+        for s in &out[before..] {
+            let mname = s.name.strip_prefix(&prefix).unwrap_or("");
+            if s.name == init_sym || (!class_exported && !mname.starts_with('_')) {
+                class_idents.insert(s.name.clone());
+            }
         }
     }
     out.push(RawSymbol {
@@ -216,7 +221,7 @@ fn collect_python_class_methods(
                 .map(|n| node_text(n, src))
                 .unwrap_or("");
             let is_dunder = mname.starts_with("__") && mname.ends_with("__");
-            let exported = class_exported && (!mname.starts_with('_') || is_dunder);
+            let exported = is_dunder || (class_exported && !mname.starts_with('_'));
             push_named_symbol(f, src, SymbolKind::Method, Some(&prefix), exported, out);
         } else {
             collect_identifiers(stmt, src, class_idents);
@@ -227,79 +232,4 @@ fn collect_python_class_methods(
 fn find_child_of_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     let mut cursor = node.walk();
     node.children(&mut cursor).find(|c| c.kind() == kind)
-}
-
-pub(crate) fn collect_python_imported_symbols<'a>(
-    extracted: &BTreeMap<&'a str, &'a ExtractedModule>,
-) -> BTreeSet<String> {
-    let mut syms: BTreeSet<String> = BTreeSet::new();
-    for m in extracted.values().filter(|m| m.language == Language::Python) {
-        for raw in &m.raw_imports {
-            let Some((_, rhs)) = raw.split_once(" import ") else {
-                continue;
-            };
-            for part in rhs.split([',', '(', ')', '\n']) {
-                let name = part.split(" as ").next().unwrap_or("").trim();
-                if !name.is_empty() && name != "*" {
-                    syms.insert(name.to_string());
-                }
-            }
-        }
-    }
-    syms
-}
-
-pub(crate) fn resolve_python_import(
-    from_id: &str,
-    parent: &Path,
-    raw: &str,
-    all_ids: &BTreeSet<String>,
-    resolved: &mut BTreeSet<String>,
-) {
-    let module_part = if let Some(rest) = raw.strip_prefix("from ") {
-        rest.split(" import ").next().unwrap_or("").trim()
-    } else if let Some(rest) = raw.strip_prefix("import ") {
-        rest.split(',').next().unwrap_or("").split(" as ").next().unwrap_or("").trim()
-    } else {
-        return;
-    };
-
-    if module_part.is_empty() {
-        return;
-    }
-
-    let (base_dir, trimmed) = if let Some(rel) = module_part.strip_prefix("..") {
-        (parent.parent().unwrap_or_else(|| Path::new("")), rel)
-    } else if let Some(rel) = module_part.strip_prefix('.') {
-        (parent, rel)
-    } else {
-        (Path::new(""), module_part)
-    };
-
-    let rel_path = trimmed.replace('.', "/");
-    if rel_path.is_empty() {
-        return;
-    }
-
-    for candidate in [
-        clean_join(base_dir, &format!("{rel_path}.py")),
-        clean_join(base_dir, &format!("{rel_path}/__init__.py")),
-        clean_join(Path::new("src"), &format!("{rel_path}.py")),
-        clean_join(Path::new("src"), &format!("{rel_path}/__init__.py")),
-        clean_join(parent, &format!("{rel_path}.py")),
-    ] {
-        if all_ids.contains(&candidate) && candidate != from_id {
-            resolved.insert(candidate);
-            return;
-        }
-    }
-}
-
-pub(crate) fn is_top_level_python_pkg_init(rel: &str) -> bool {
-    let parts: Vec<&str> = rel.split('/').collect();
-    match parts.as_slice() {
-        [_, "__init__.py"] => true,
-        ["src", _, "__init__.py"] => true,
-        _ => false,
-    }
 }

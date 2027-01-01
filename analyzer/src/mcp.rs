@@ -4,7 +4,7 @@ use crate::config::{
     resolve_spec, save_policy,
 };
 use crate::engine::cohesion::explain::explain_cohesion;
-use crate::engine::{self, AnalyzeOptions};
+use crate::engine::{self, AnalyzeOptions, TriageOptions};
 use crate::extract::git::resolve_diff_pair;
 use crate::extract::{extract_repo, extract_repo_at_ref};
 use crate::lean_verify;
@@ -160,6 +160,21 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "triage_findings",
+            "description": "Aggregate analysis findings into high-signal histograms by kind (prod vs. test), suspected config/boundary anomalies (clustered dead subtrees, orphaned test clusters, outlier files), readability severity buckets, top batching hotspot directories/files, and recommended domino burn-down order.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Repository path (defaults to '.')" },
+                    "focus": { "type": "string", "description": "Optional deferred bundle ID to triage" },
+                    "all": { "type": "boolean", "description": "Include both actionable and deferred findings (excludes permanent waivers)" },
+                    "top": { "type": "integer", "description": "Max hotspot directories and files to return (defaults to 10)" },
+                    "as_of": { "type": "string", "description": "Optional ISO date (YYYY-MM-DD) for evaluating expirations" },
+                    "no_cache": { "type": "boolean", "description": "Bypass .complexity/cache.cx incremental cache" }
+                }
+            }
+        },
+        {
             "name": "explain_boundary",
             "description": "Inspect an abstraction/boundary module and explain whether it pays for itself (reducing coupling, hiding internals, or isolating high-churn dependencies) or is an unnecessary pass-through wrapper.",
             "inputSchema": {
@@ -286,6 +301,7 @@ fn tool_definitions() -> Value {
                     "top": { "type": "integer", "description": "Max caller paths / targets / symbols per match (default 5)" },
                     "all": { "type": "boolean", "description": "Disable truncation and return all matches and paths" },
                     "fuzzy": { "type": "boolean", "description": "Include fuzzy matches even when exact matches exist" },
+                    "force": { "type": "boolean", "description": "Allow tracing more than 500 matched symbols (overrides the safety fan-out guard)" },
                     "no_cache": { "type": "boolean", "description": "Bypass .complexity/cache.cx" }
                 }
             }
@@ -327,7 +343,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                     anyhow::bail!("invalid as_of date '{d}' (expected ISO YYYY-MM-DD)");
                 }
             }
-            let cached = cache::run_cached_analysis_with_options(
+            let cached = cache::run_cached_report_with_options(
                 repo_root,
                 &spec,
                 &map,
@@ -340,6 +356,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             )?;
             Ok(serde_json::to_value(cached.report)?)
         }
+        "triage_findings" => call_triage_findings(repo_root, args),
         "explain_boundary" => {
             let node_id = args
                 .get("node_id")
@@ -360,10 +377,9 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 .ok_or_else(|| anyhow::anyhow!("missing required argument: target"))?;
             let spec = resolve_spec(repo_root, &load_spec(repo_root)?)?;
             let map = load_map(repo_root)?;
-            let policy = load_policy(repo_root)?;
             let use_cache = !args.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
-            let cached = cache::run_cached_analysis(repo_root, &spec, &map, &policy, use_cache)?;
-            let exp = explain_cohesion(&cached.ir, &spec, &map, target)
+            let ir = cache::load_or_extract_ir(repo_root, &spec, &map, use_cache)?;
+            let exp = explain_cohesion(&ir, &spec, &map, target)
                 .ok_or_else(|| anyhow::anyhow!("target not found as module, directory, or requirement: {target}"))?;
             Ok(serde_json::to_value(exp)?)
         }
@@ -503,19 +519,21 @@ fn mcp_query_graph(repo_root: &Path, args: &Value) -> Result<Value> {
         args.get("top").and_then(Value::as_u64).unwrap_or(5) as usize
     };
     let fuzzy = args.get("fuzzy").and_then(Value::as_bool).unwrap_or(false);
+    let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
     let use_cache = !args.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
 
     let spec = resolve_spec(repo_root, &load_spec(repo_root)?)?;
     let map = load_map(repo_root)?;
-    let policy = load_policy(repo_root)?;
-    let cached = cache::run_cached_analysis(repo_root, &spec, &map, &policy, use_cache)?;
+    let ir = cache::load_or_extract_ir(repo_root, &spec, &map, use_cache)?;
 
     if let Some(target_pat) = target {
-        let mut report =
-            engine::query_symbols(&cached.ir, &spec, &map, target_pat, req, limit, fuzzy);
+        let mut report = engine::query_symbols_guarded(
+            &ir, &spec, &map, target_pat, req, limit, fuzzy, force,
+        )?;
         for m in &mut report.matches {
             m.callees.truncate(top);
             m.unattributed_callers.truncate(top);
+            m.test_callers.truncate(top);
             for r in &mut m.requirements {
                 r.via_paths.truncate(top);
             }
@@ -524,7 +542,7 @@ fn mcp_query_graph(repo_root: &Path, args: &Value) -> Result<Value> {
     }
 
     let mut report =
-        engine::query_requirements(&cached.ir, &spec, &map, req.unwrap_or(""), limit, fuzzy);
+        engine::query_requirements(&ir, &spec, &map, req.unwrap_or(""), limit, fuzzy);
     for m in &mut report.matches {
         m.direct_targets.truncate(top);
         m.transitive_modules.truncate(top);
@@ -549,10 +567,9 @@ fn mcp_trace_target(repo_root: &Path, args: &Value) -> Result<Value> {
 
     let spec = resolve_spec(repo_root, &load_spec(repo_root)?)?;
     let map = load_map(repo_root)?;
-    let policy = load_policy(repo_root)?;
-    let cached = cache::run_cached_analysis(repo_root, &spec, &map, &policy, use_cache)?;
+    let ir = cache::load_or_extract_ir(repo_root, &spec, &map, use_cache)?;
 
-    let mut report = engine::trace_target(&cached.ir, &spec, &map, target);
+    let mut report = engine::trace_target(&ir, &spec, &map, target);
     if let Some(rf) = req_filter {
         let rf_lower = rf.to_ascii_lowercase();
         report
@@ -560,6 +577,7 @@ fn mcp_trace_target(repo_root: &Path, args: &Value) -> Result<Value> {
             .retain(|r| r.requirement_id.to_ascii_lowercase().contains(&rf_lower));
     }
     report.unattributed_callers.truncate(top);
+    report.test_callers.truncate(top);
     for r in &mut report.requirements {
         r.via_paths.truncate(top);
     }
@@ -614,4 +632,37 @@ fn json_string_array(args: &Value, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn call_triage_findings(repo_root: &Path, args: &Value) -> Result<Value> {
+    let spec = resolve_spec(repo_root, &load_spec(repo_root)?)?;
+    let map = load_map(repo_root)?;
+    let policy = load_policy(repo_root)?;
+    let use_cache = !args.get("no_cache").and_then(Value::as_bool).unwrap_or(false);
+    let focus = args.get("focus").and_then(Value::as_str);
+    let as_of = args.get("as_of").and_then(Value::as_str);
+    let include_all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let top = args.get("top").and_then(Value::as_u64).unwrap_or(10) as usize;
+    if let Some(d) = as_of {
+        if parse_iso_date(d).is_none() {
+            anyhow::bail!("invalid as_of date '{d}' (expected ISO YYYY-MM-DD)");
+        }
+    }
+    let cached = cache::run_cached_report_with_options(
+        repo_root,
+        &spec,
+        &map,
+        &policy,
+        use_cache,
+        AnalyzeOptions {
+            as_of,
+            focus_bundle: focus,
+        },
+    )?;
+    let triage = engine::build_triage_report(
+        &cached.report,
+        &policy,
+        TriageOptions { include_all, top },
+    );
+    Ok(serde_json::to_value(triage)?)
 }

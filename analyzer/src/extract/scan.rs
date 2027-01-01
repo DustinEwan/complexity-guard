@@ -1,4 +1,4 @@
-use crate::cache::{CachedFile, RepoCache};
+use crate::cache::{CachedFile, FileStamp, RepoCache};
 use crate::config::{IGNORE_FILE, is_ignored_path, load_ignore_patterns};
 use crate::extract::go::parse_go;
 use crate::extract::metrics::{ExtractedModule, detect_language};
@@ -11,11 +11,113 @@ use ignore::WalkBuilder;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::UNIX_EPOCH;
 
 enum FileScanOutcome {
-    Hit(String, String),
-    Parsed(String, String, Option<ExtractedModule>),
+    Hit(String, FileStamp),
+    Parsed(String, FileStamp, Option<ExtractedModule>),
+}
+
+pub(crate) fn file_stat(abs_path: &Path) -> Option<(u64, i64, u32)> {
+    let meta = fs::metadata(abs_path).ok()?;
+    let mtime = meta.modified().ok()?;
+    let (secs, nanos) = match mtime.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            (-(d.as_secs() as i64), d.subsec_nanos())
+        }
+    };
+    Some((meta.len(), secs, nanos))
+}
+
+fn stat_matches_safely(
+    stat: Option<(u64, i64, u32)>,
+    stamp: &FileStamp,
+    saved_at_secs: i64,
+) -> bool {
+    let Some((byte_len, mtime_secs, mtime_nanos)) = stat else {
+        return false;
+    };
+    // Git-style racily-clean guard: only trust (len, mtime) without hashing when the file's
+    // mtime is strictly older than the cache save time by > 1s.
+    byte_len == stamp.byte_len
+        && mtime_secs == stamp.mtime_secs
+        && mtime_nanos == stamp.mtime_nanos
+        && saved_at_secs > 0
+        && mtime_secs < saved_at_secs.saturating_sub(1)
+}
+
+/// Fast header-only verification: checks whether all `candidates` still match `stamps`
+/// (skipping file reads via `(byte_len, mtime)` when safe, falling back to BLAKE3 otherwise)
+/// and returns the matching `composite_hash` if nothing changed.
+pub(crate) fn verify_stamps_unchanged(
+    candidates: &[(String, PathBuf)],
+    manifests: &BTreeMap<String, String>,
+    ops_cost: u64,
+    cfg_hash: &str,
+    stamps: &BTreeMap<String, FileStamp>,
+    saved_at_secs: i64,
+) -> Option<String> {
+    if candidates.len() != stamps.len() {
+        return None;
+    }
+    let changed = AtomicBool::new(false);
+    let workers = worker_count(candidates.len(), 16);
+    if workers <= 1 {
+        for (rel, abs_path) in candidates {
+            if !verify_one_stamp(rel, abs_path, stamps, saved_at_secs) {
+                return None;
+            }
+        }
+    } else {
+        let cursor = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    while !changed.load(Ordering::Relaxed) {
+                        let i = cursor.fetch_add(1, Ordering::Relaxed);
+                        let Some((rel, abs_path)) = candidates.get(i) else {
+                            break;
+                        };
+                        if !verify_one_stamp(rel, abs_path, stamps, saved_at_secs) {
+                            changed.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if changed.load(Ordering::Relaxed) {
+            return None;
+        }
+    }
+
+    let hashes: BTreeMap<&str, &str> = stamps
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.blake3_hex.as_str()))
+        .collect();
+    Some(compute_composite_hash_refs(&hashes, manifests, ops_cost, cfg_hash))
+}
+
+fn verify_one_stamp(
+    rel: &str,
+    abs_path: &Path,
+    stamps: &BTreeMap<String, FileStamp>,
+    saved_at_secs: i64,
+) -> bool {
+    let Some(stamp) = stamps.get(rel) else {
+        return false;
+    };
+    let stat = file_stat(abs_path);
+    if stat_matches_safely(stat, stamp, saved_at_secs) {
+        return true;
+    }
+    let Ok(bytes) = fs::read(abs_path) else {
+        return false;
+    };
+    blake3::hash(&bytes).to_hex().as_str() == stamp.blake3_hex
 }
 
 fn parse_module(path: &str, source: &str) -> Result<Option<ExtractedModule>> {
@@ -191,38 +293,51 @@ pub(crate) fn extract_uncached_parallel(
 fn scan_one_incremental(
     rel: &str,
     abs_path: &Path,
-    prev_files: &BTreeMap<String, CachedFile>,
+    prev_stamps: &BTreeMap<String, FileStamp>,
+    saved_at_secs: i64,
 ) -> Result<Option<FileScanOutcome>> {
+    let stat = file_stat(abs_path);
+    if let Some(prev) = prev_stamps.get(rel) {
+        if stat_matches_safely(stat, prev, saved_at_secs) {
+            return Ok(Some(FileScanOutcome::Hit(rel.to_string(), prev.clone())));
+        }
+    }
     let Ok(bytes) = fs::read(abs_path) else {
         return Ok(None);
     };
     let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
-    if prev_files
+    let (byte_len, mtime_secs, mtime_nanos) = stat.unwrap_or((bytes.len() as u64, 0, 0));
+    let stamp = FileStamp {
+        blake3_hex,
+        byte_len,
+        mtime_secs,
+        mtime_nanos,
+    };
+    if prev_stamps
         .get(rel)
-        .is_some_and(|c| c.blake3_hex == blake3_hex)
+        .is_some_and(|c| c.blake3_hex == stamp.blake3_hex)
     {
-        return Ok(Some(FileScanOutcome::Hit(rel.to_string(), blake3_hex)));
+        return Ok(Some(FileScanOutcome::Hit(rel.to_string(), stamp)));
     }
     let module = match String::from_utf8(bytes) {
         Ok(source) => parse_module(rel, &source)?,
         Err(_) => None,
     };
-    Ok(Some(FileScanOutcome::Parsed(
-        rel.to_string(),
-        blake3_hex,
-        module,
-    )))
+    Ok(Some(FileScanOutcome::Parsed(rel.to_string(), stamp, module)))
 }
 
 fn run_incremental_scan_workers(
     candidates: &[(String, PathBuf)],
-    prev_files: &BTreeMap<String, CachedFile>,
+    prev_stamps: &BTreeMap<String, FileStamp>,
+    saved_at_secs: i64,
 ) -> Result<Vec<FileScanOutcome>> {
     let workers = worker_count(candidates.len(), 16);
     if workers <= 1 {
         let mut out = Vec::with_capacity(candidates.len());
         for (rel, abs_path) in candidates {
-            if let Some(item) = scan_one_incremental(rel, abs_path, prev_files)? {
+            if let Some(item) =
+                scan_one_incremental(rel, abs_path, prev_stamps, saved_at_secs)?
+            {
                 out.push(item);
             }
         }
@@ -239,7 +354,9 @@ fn run_incremental_scan_workers(
                         let Some((rel, abs_path)) = candidates.get(i) else {
                             break;
                         };
-                        if let Some(item) = scan_one_incremental(rel, abs_path, prev_files)? {
+                        if let Some(item) =
+                            scan_one_incremental(rel, abs_path, prev_stamps, saved_at_secs)?
+                        {
                             local.push(item);
                         }
                     }
@@ -268,44 +385,51 @@ pub(crate) fn scan_and_extract_incremental(
     cache: &mut RepoCache,
 ) -> Result<(String, usize, usize)> {
     let mut prev_files = std::mem::take(&mut cache.files);
-    let outcomes = run_incremental_scan_workers(candidates, &prev_files)?;
+    let prev_stamps = std::mem::take(&mut cache.file_stamps);
+    let saved_at_secs = cache.saved_at_secs;
+    let outcomes = run_incremental_scan_workers(candidates, &prev_stamps, saved_at_secs)?;
 
-    let mut hashes: BTreeMap<String, String> = BTreeMap::new();
+    let mut new_stamps: BTreeMap<String, FileStamp> = BTreeMap::new();
     let mut new_cache_files: BTreeMap<String, CachedFile> = BTreeMap::new();
     let mut parsed_files: usize = 0;
 
     for outcome in outcomes {
         match outcome {
-            FileScanOutcome::Hit(rel, hex) => {
+            FileScanOutcome::Hit(rel, stamp) => {
                 if let Some(cached) = prev_files.remove(&rel) {
                     new_cache_files.insert(rel.clone(), cached);
                 }
-                hashes.insert(rel, hex);
+                new_stamps.insert(rel, stamp);
             }
-            FileScanOutcome::Parsed(rel, hex, opt_mod) => {
+            FileScanOutcome::Parsed(rel, stamp, opt_mod) => {
                 if let Some(module) = opt_mod {
                     parsed_files += 1;
                     new_cache_files.insert(
                         rel.clone(),
                         CachedFile {
-                            blake3_hex: hex.clone(),
+                            blake3_hex: stamp.blake3_hex.clone(),
                             module,
                         },
                     );
                 }
-                hashes.insert(rel, hex);
+                new_stamps.insert(rel, stamp);
             }
         }
     }
 
-    cache.files = new_cache_files;
+    let hashes: BTreeMap<&str, &str> = new_stamps
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.blake3_hex.as_str()))
+        .collect();
     let total_files = hashes.len();
-    let composite_hash = compute_composite_hash(&hashes, manifests, ops_cost, cfg_hash);
+    let composite_hash = compute_composite_hash_refs(&hashes, manifests, ops_cost, cfg_hash);
+    cache.files = new_cache_files;
+    cache.file_stamps = new_stamps;
     Ok((composite_hash, parsed_files, total_files))
 }
 
-fn compute_composite_hash(
-    hashes: &BTreeMap<String, String>,
+fn compute_composite_hash_refs(
+    hashes: &BTreeMap<&str, &str>,
     manifests: &BTreeMap<String, String>,
     ops_cost: u64,
     cfg_hash: &str,
@@ -398,6 +522,10 @@ pub(crate) fn is_test_code_file(rel: &str) -> bool {
         || file.ends_with("_test.py")
         || file == "conftest.py"
         || file.ends_with("_test.go")
+        || file.ends_with("_test.rs")
+        || file.ends_with("_tests.rs")
+        || file == "tests.rs"
+        || file == "test.rs"
 }
 
 pub(crate) fn is_test_root_file(rel: &str, m: &ExtractedModule) -> bool {

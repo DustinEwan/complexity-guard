@@ -26,6 +26,8 @@ pub fn explain_cohesion(
     map: &ComplexityMap,
     target: &str,
 ) -> Option<CohesionExplanation> {
+    let resolved_map = map.resolve_for_roots(&ir.roots);
+    let map = resolved_map.as_ref();
     let trimmed = target.trim().trim_end_matches('/');
     if let Some(node) = ir.nodes.iter().find(|n| n.id == trimmed) {
         return Some(explain_module_cohesion(ir, node));

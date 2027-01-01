@@ -1,9 +1,11 @@
+use crate::cache::{
+    run_cached_analysis, run_cached_report_with_options, update_cached_policy_report,
+};
 use crate::config::{
     ComplexityMap, DeferredBundle, DeferredPriority, ResolvedSpec, glob_matches, load_map,
     load_policy, load_spec, parse_iso_date, resolve_spec, save_policy,
 };
 use crate::engine::{self, AnalyzeOptions};
-use crate::extract::extract_repo;
 use crate::ir::{CertifiedFinding, ComplexityIr};
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -56,17 +58,34 @@ pub fn defer_findings(repo_root: &Path, req: DeferRequest) -> Result<DeferOutcom
             "specify at least one selector (--match <glob>, --kind <kind>, --req <pattern>, or --all)"
         );
     }
+    if req.all && (!req.matches.is_empty() || !req.kinds.is_empty() || req.req.is_some()) {
+        bail!(
+            "--all cannot be combined with --match, --kind, or --req; omit --all to defer only the filtered findings"
+        );
+    }
 
     let spec = resolve_spec(repo_root, &load_spec(repo_root)?)?;
     let map = load_map(repo_root)?;
     let mut policy = load_policy(repo_root)?;
-    let ir = extract_repo(repo_root, &spec, &map)?;
-    let report = engine::analyze_with_options(&ir, &spec, &map, &policy, AnalyzeOptions::default());
+    let (ir_opt, mut report) = if req.req.is_some() {
+        let cached = run_cached_analysis(repo_root, &spec, &map, &policy, true)?;
+        (Some(cached.ir), cached.report)
+    } else {
+        let cached = run_cached_report_with_options(
+            repo_root,
+            &spec,
+            &map,
+            &policy,
+            true,
+            AnalyzeOptions::default(),
+        )?;
+        (None, cached.report)
+    };
 
     let selected: Vec<String> = report
         .findings
         .iter()
-        .filter(|f| !f.accepted && finding_matches_request(f, &req, &ir, &spec, &map))
+        .filter(|f| !f.accepted && finding_matches_request(f, &req, ir_opt.as_ref(), &spec, &map))
         .map(|f| f.id.clone())
         .collect();
 
@@ -94,6 +113,7 @@ pub fn defer_findings(repo_root: &Path, req: DeferRequest) -> Result<DeferOutcom
         findings: findings.clone(),
     });
     let saved = save_policy(repo_root, &policy)?;
+    update_cached_policy_report(repo_root, &policy, &mut report);
 
     Ok(DeferOutcome {
         saved: saved.display().to_string(),
@@ -111,12 +131,20 @@ pub fn prune_policy(repo_root: &Path) -> Result<PruneOutcome> {
     let spec = resolve_spec(repo_root, &load_spec(repo_root)?)?;
     let map = load_map(repo_root)?;
     let mut policy = load_policy(repo_root)?;
-    let ir = extract_repo(repo_root, &spec, &map)?;
-    let report = engine::analyze(&ir, &spec, &map, &policy);
+    let mut report = run_cached_report_with_options(
+        repo_root,
+        &spec,
+        &map,
+        &policy,
+        true,
+        AnalyzeOptions::default(),
+    )?
+    .report;
 
     let live_ids: HashSet<&str> = report.findings.iter().map(|f| f.id.as_str()).collect();
     let (pruned_findings, removed_bundles) = policy.prune_resolved(&live_ids);
     let saved = save_policy(repo_root, &policy)?;
+    update_cached_policy_report(repo_root, &policy, &mut report);
 
     Ok(PruneOutcome {
         saved: saved.display().to_string(),
@@ -129,7 +157,7 @@ pub fn prune_policy(repo_root: &Path) -> Result<PruneOutcome> {
 fn finding_matches_request(
     f: &CertifiedFinding,
     req: &DeferRequest,
-    ir: &ComplexityIr,
+    ir: Option<&ComplexityIr>,
     spec: &ResolvedSpec,
     map: &ComplexityMap,
 ) -> bool {
@@ -143,6 +171,9 @@ fn finding_matches_request(
         return false;
     }
     if let Some(req_pat) = &req.req {
+        let Some(ir) = ir else {
+            return false;
+        };
         if !matches_requirement(f, req_pat, ir, spec, map) {
             return false;
         }

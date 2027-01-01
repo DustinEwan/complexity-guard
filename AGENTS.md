@@ -24,6 +24,7 @@ Newline-delimited JSON-RPC 2.0 over stdio (`serverInfo.name = "complexity-guard"
 | Tool | Purpose | Key Parameters |
 |---|---|---|
 | `analyze_repo` | Full analysis, certified debt, readability checks, and gate verdict | `path`, `no_cache`, `focus`, `as_of` |
+| `triage_findings` | Group findings into histograms, config anomalies, readability severity buckets, and batching hotspots | `path`, `focus`, `all`, `top`, `as_of`, `no_cache` |
 | `query_graph` | Query code symbols, requirements (`own`/`subtree`/`total` rollups), or intersection | `path`, `target`, `req`, `limit`, `top`, `all`, `fuzzy`, `no_cache` |
 | `trace_target` | Trace a module or `file::symbol` upward to active requirements | `path`, `target`, `req`, `top`, `all`, `no_cache` |
 | `explain_boundary` | Explain whether an abstraction module pulls its weight or is a pass-through wrapper | `path`, `node_id` |
@@ -40,6 +41,7 @@ Newline-delimited JSON-RPC 2.0 over stdio (`serverInfo.name = "complexity-guard"
 
 ```bash
 cx analyze [path] --check [--focus <bundle>] [--as-of YYYY-MM-DD] [--json] [--no-cache]
+cx triage [path] [--focus <bundle>] [--all] [--top N] [--as-of YYYY-MM-DD] [--json] [--no-cache]
 cx query --req <pattern> [path] [--all] [--json]
 cx query --target <pattern> [path] [--req <pattern>] [--fuzzy] [--json]
 cx trace <file[::symbol]> [path] [--req <pattern>] [--all]

@@ -2,8 +2,9 @@ pub mod map;
 pub mod policy;
 
 pub use map::{
-    ComplexityMap, DelegatedRequirement, MAP_FILE, TraceMapping, glob_matches, load_map, map_path,
-    save_map, target_matches_file,
+    ComplexityMap, DelegatedRequirement, MAP_FILE, ProjectScope, ResolvedProjectScope,
+    TraceMapping, deepest_project_index, glob_matches, load_map, map_path, save_map,
+    scope_contains_file, target_matches_file,
 };
 pub use policy::{
     AcceptedWaiver, ComplexityPolicy, DeferredBundle, DeferredPriority, EffectiveWaivers,
@@ -32,19 +33,29 @@ pub fn load_ignore_patterns(repo_root: &Path) -> Vec<String> {
     raw.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| l.trim_start_matches("./").to_string())
+        .map(|l| {
+            l.trim_start_matches("./")
+                .trim_start_matches('/')
+                .to_string()
+        })
+        .filter(|l| !l.is_empty())
         .collect()
 }
 
 /// Match a POSIX relative path against `.complexityignore` patterns.
-/// Supports globs (`src/generated/**`, `*.pb.ts`) as well as bare directory prefixes (`vendor/` or `vendor`).
+/// Supports globs (`src/generated/**`, `*.pb.ts`, `*_generated.go`) as well as bare directory
+/// prefixes (`vendor/` or `vendor`). Patterns without `/` match basenames at any depth
+/// (standard `.gitignore` semantics).
 pub fn is_ignored_path(rel_path: &str, patterns: &[String]) -> bool {
+    let file_name = rel_path.rsplit_once('/').map_or(rel_path, |(_, f)| f);
     patterns.iter().any(|raw| {
         let pat = raw.trim_end_matches('/');
         if pat.contains('*') {
-            glob_matches(pat, rel_path)
+            glob_matches(pat, rel_path) || (!pat.contains('/') && glob_matches(pat, file_name))
         } else {
-            rel_path == pat || rel_path.starts_with(&format!("{pat}/"))
+            rel_path == pat
+                || rel_path.starts_with(&format!("{pat}/"))
+                || (!pat.contains('/') && file_name == pat)
         }
     })
 }

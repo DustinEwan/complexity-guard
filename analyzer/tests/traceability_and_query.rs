@@ -46,6 +46,8 @@ export function main() {
     let map = ComplexityMap {
         entry_points: vec!["src/index.ts".to_string()],
         extra_entry_points: vec![],
+        test_paths: vec![],
+        projects: vec![],
         mappings: vec![
             TraceMapping {
                 target: "src/index.ts".to_string(),
@@ -192,6 +194,8 @@ export function searchBooks(x: number): number {
             satisfies: vec!["catalog.search".to_string()],
         }],
         delegated: vec![],
+        test_paths: vec![],
+    projects: vec![],
     };
     let policy = ComplexityPolicy {
         max_cyclomatic: 5,
@@ -296,6 +300,8 @@ export function unusedExportedXml() { return "<xml/>"; }
             satisfies: vec!["catalog.search".to_string()],
         }],
         delegated: vec![],
+        test_paths: vec![],
+    projects: vec![],
     };
     let spec = resolve_spec(root, &raw_spec).unwrap();
     let policy = ComplexityPolicy::default();
@@ -392,6 +398,8 @@ export function purgeExpired(days: number) { return days > 0; }
     let clean_map = ComplexityMap {
         entry_points: vec!["src/index.ts".to_string()],
         extra_entry_points: vec![],
+        test_paths: vec![],
+        projects: vec![],
         mappings: vec![
             TraceMapping {
                 target: "src/index.ts".to_string(),
@@ -566,6 +574,8 @@ fn extra_entry_points_support_globs_while_mappings_require_explicit_targets() {
             },
         ],
         delegated: vec![],
+        test_paths: vec![],
+    projects: vec![],
     };
     let ir_good = extract_repo(root, &spec, &good_map).unwrap();
     let rep_good = engine::analyze(&ir_good, &spec, &good_map, &policy);
@@ -589,6 +599,8 @@ fn extra_entry_points_support_globs_while_mappings_require_explicit_targets() {
             },
         ],
         delegated: vec![],
+        test_paths: vec![],
+    projects: vec![],
     };
     let ir_bad = extract_repo(root, &spec, &bad_map).unwrap();
     let rep_bad = engine::analyze(&ir_bad, &spec, &bad_map, &policy);
@@ -682,6 +694,8 @@ export function main() { return searchBooks("a") + formatInvoice("b"); }
             },
         ],
         delegated: vec![],
+        test_paths: vec![],
+    projects: vec![],
     };
     let ir = extract_repo(root, &spec, &map).unwrap();
 
@@ -763,6 +777,8 @@ fn requirement_footprint_prunes_unrelated_barrel_reexports() {
             satisfies: vec!["auth.login".to_string()],
         }],
         delegated: vec![],
+        test_paths: vec![],
+    projects: vec![],
     };
     let ir = extract_repo(root, &spec, &map).unwrap();
 
@@ -892,6 +908,8 @@ export function main() {
             },
         ],
         delegated: vec![],
+        test_paths: vec![],
+    projects: vec![],
     };
     let policy = ComplexityPolicy::default();
     let ir = extract_repo(root, &spec, &map).unwrap();
@@ -927,5 +945,385 @@ export function main() {
     assert_eq!(root_q.matches[0].self_cognitive, 0);
     assert_eq!(root_q.matches[0].children.len(), 2);
     assert_eq!(root_q.matches[0].subtree_cognitive, 7);
+}
+
+#[test]
+fn extra_entry_points_merge_alongside_explicit_entry_points() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/plugins")).unwrap();
+
+    fs::write(
+        root.join("src/index.ts"),
+        "export function main() { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/plugins/hook.ts"),
+        "export function runHook() { return 2; }\n",
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap {
+        entry_points: vec!["src/index.ts".to_string()],
+        extra_entry_points: vec!["src/plugins/*.ts".to_string()],
+        mappings: vec![],
+        delegated: vec![],
+        test_paths: vec![],
+    projects: vec![],
+    };
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    assert!(ir.roots.contains(&"src/index.ts".to_string()));
+    assert!(ir.roots.contains(&"src/plugins/hook.ts".to_string()));
+
+    // Glob queries in query_symbols (`src/plugins/**` and `src/plugins/*.ts`) must match symbols in those files.
+    let glob_q = engine::query_symbols(&ir, &spec, &map, "src/plugins/**", None, 10, false);
+    assert_eq!(glob_q.total_matches, 1);
+    assert_eq!(glob_q.matches[0].id, "src/plugins/hook.ts::runHook");
+}
+
+#[test]
+fn nested_projects_compose_open_world_sdks_and_closed_world_clis_cleanly() {
+    use code_complexity_analyzer::config::ProjectScope;
+    use code_complexity_analyzer::ir::BoundaryMode;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for sub in [
+        "cmd/app",
+        "sdk/tui/internal/deadpkg",
+        "sdk/upgrade/driver",
+        "sdk-py/my_sdk",
+    ] {
+        fs::create_dir_all(root.join(sub)).unwrap();
+    }
+
+    // Root closed_world Go application
+    fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.22\n").unwrap();
+    fs::write(
+        root.join("cmd/app/main.go"),
+        "package main\n\nfunc main() {}\n",
+    )
+    .unwrap();
+
+    // Nested open_world Go SDK (with exported files, dead internal/ file, and nested closed_world CLI!)
+    fs::write(
+        root.join("sdk/go.mod"),
+        "module example.com/app/sdk\n\ngo 1.22\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("sdk/extension.go"),
+        "package sdk\n\nfunc NewExtension(n string) string { if n != \"\" { return n }; return \"x\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("sdk/truncate.go"),
+        "package sdk\n\nfunc TruncateHead(s string) string { if len(s) > 4 { return s[:4] }; return s }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("sdk/tui/internal/deadpkg/unused.go"),
+        "package deadpkg\n\nfunc OrphanedInternal(x int) int { if x > 0 { return x + 1 }; return 0 }\n",
+    )
+    .unwrap();
+    // Nested closed_world CLI inside the open_world Go SDK (innermost scope wins!)
+    fs::write(
+        root.join("sdk/upgrade/driver/main.go"),
+        "package main\n\nfunc main() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("sdk/upgrade/driver/unused_cmd.go"),
+        "package main\n\nfunc DeadHelper(x int) int { if x > 0 { return x * 2 }; return 1 }\n",
+    )
+    .unwrap();
+
+    // Nested open_world Python SDK (public module live, unused _private.py caught as DeadModule)
+    fs::write(
+        root.join("sdk-py/pyproject.toml"),
+        "[project]\nname = \"my-sdk\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("sdk-py/my_sdk/__init__.py"),
+        "def hello(x):\n    return x\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("sdk-py/my_sdk/_dead_private.py"),
+        "def obsolete(x):\n    if x:\n        return x + 1\n    return 0\n",
+    )
+    .unwrap();
+
+    let raw_spec = ComplexitySpec {
+        boundary_mode: Some(BoundaryMode::ClosedWorld),
+        requirements: vec![
+            Requirement {
+                id: "cli".to_string(),
+                summary: "Main application CLI".to_string(),
+                protects: vec![],
+                volatility: None,
+                flag: None,
+                verify: None,
+            },
+            Requirement {
+                id: "sdk".to_string(),
+                summary: "Published extension SDKs".to_string(),
+                protects: vec![],
+                volatility: None,
+                flag: None,
+                verify: None,
+            },
+            Requirement {
+                id: "sdk.upgrade".to_string(),
+                summary: "SDK upgrade driver CLI".to_string(),
+                protects: vec![],
+                volatility: None,
+                flag: None,
+                verify: None,
+            },
+        ],
+        ..Default::default()
+    };
+    let spec = resolve_spec(root, &raw_spec).unwrap();
+    let map = ComplexityMap {
+        entry_points: vec!["cmd/app/main.go".to_string()],
+        projects: vec![
+            ProjectScope {
+                path: "sdk".to_string(),
+                boundary_mode: Some(BoundaryMode::OpenWorld),
+                satisfies: vec!["sdk".to_string()],
+                projects: vec![ProjectScope {
+                    path: "upgrade/driver".to_string(), // relative to parent `sdk`!
+                    boundary_mode: Some(BoundaryMode::ClosedWorld),
+                    entry_points: vec!["main.go".to_string()], // relative to `sdk/upgrade/driver`!
+                    satisfies: vec!["sdk.upgrade".to_string()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ProjectScope {
+                path: "sdk-py".to_string(),
+                boundary_mode: Some(BoundaryMode::OpenWorld),
+                satisfies: vec!["sdk".to_string()],
+                ..Default::default()
+            },
+        ],
+        mappings: vec![TraceMapping {
+            target: "cmd/app/main.go".to_string(),
+            satisfies: vec!["cli".to_string()],
+        }],
+        ..Default::default()
+    };
+
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &ComplexityPolicy::default());
+
+    // 1. All public SDK files & nested CLI main.go are live roots, with ZERO unmapped_target errors!
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| matches!(f.kind, FindingKind::UnmappedTarget | FindingKind::UnmappedRequirement)),
+        "nested projects with satisfies must eliminate unmapped_target/requirement noise: {:#?}",
+        report.findings
+    );
+    for live in ["sdk/extension.go", "sdk/truncate.go", "sdk-py/my_sdk/__init__.py", "sdk/upgrade/driver/main.go"] {
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.kind == FindingKind::DeadModule && f.node_id == live),
+            "expected {live} to be live: {:#?}",
+            report.findings
+        );
+    }
+
+    // 2. Dead internal/ Go package, dead _private.py, and dead file in nested closed_world CLI ARE caught!
+    for dead in [
+        "sdk/tui/internal/deadpkg/unused.go",
+        "sdk-py/my_sdk/_dead_private.py",
+        "sdk/upgrade/driver/unused_cmd.go",
+    ] {
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.kind == FindingKind::DeadModule && f.node_id == dead),
+            "expected {dead} to remain DeadModule: {:#?}",
+            report.findings
+        );
+    }
+
+    // 3. Reverse trace and requirement query attribute nested project roots cleanly!
+    let tr = engine::trace_target(&ir, &spec, &map, "sdk/truncate.go");
+    assert!(
+        tr.requirements.iter().any(|r| r.requirement_id == "sdk"),
+        "expected sdk/truncate.go to trace to `sdk`: {tr:#?}"
+    );
+    let q = engine::query_requirements(&ir, &spec, &map, "sdk.upgrade", 10, false);
+    assert_eq!(q.total_matches, 1);
+    assert!(q.matches[0].direct_targets.contains(&"sdk/upgrade/driver/main.go".to_string()));
+
+    // 4. extract_spec_context auto-discovers nested library manifests (`sdk-py`),
+    //    and skips declaration-only TS packages with no open-world index.ts root.
+    fs::create_dir_all(root.join("sdk-ts")).unwrap();
+    fs::write(
+        root.join("sdk-ts/package.json"),
+        "{\"name\":\"sdk-ts\",\"main\":\"index.d.ts\"}\n",
+    )
+    .unwrap();
+    fs::write(root.join("sdk-ts/index.d.ts"), "export declare const x: number;\n").unwrap();
+    fs::write(root.join("sdk-ts/typecheck.ts"), "export const ok = 1;\n").unwrap();
+
+    let raw_ir = extract_repo(root, &ResolvedSpec::default(), &ComplexityMap::default()).unwrap();
+    let ctx = engine::extract_spec_context(&raw_ir);
+    assert!(
+        ctx.draft_map_yaml.contains("sdk-py"),
+        "extract_spec_context should auto-discover nested open_world Python SDK:\n{}",
+        ctx.draft_map_yaml
+    );
+    assert!(
+        !ctx.draft_map_yaml.contains("path: sdk-ts"),
+        "declaration-only TS package with no open-world root must not be suggested under projects:\n{}",
+        ctx.draft_map_yaml
+    );
+}
+
+#[test]
+fn query_symbols_guarded_rejects_huge_fanout_without_force_and_allows_with_force() {
+    use code_complexity_analyzer::engine::{QUERY_TRACE_GUARD_LIMIT, query_symbols_guarded};
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    let mut body = String::new();
+    let count = QUERY_TRACE_GUARD_LIMIT + 10;
+    for i in 0..count {
+        body.push_str(&format!("export function fn_{i}(x: number) {{ return x + {i}; }}\n"));
+    }
+    fs::write(root.join("src/index.ts"), body).unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+
+    let bounded = query_symbols_guarded(&ir, &spec, &map, "**", None, 20, false, false).unwrap();
+    assert_eq!(bounded.matches.len(), 20);
+    assert_eq!(bounded.total_matches, count);
+
+    let err = query_symbols_guarded(&ir, &spec, &map, "**", None, usize::MAX, false, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--force"), "expected --force hint in error: {err}");
+    assert!(err.contains("cx triage"), "expected cx triage hint in error: {err}");
+
+    let forced =
+        query_symbols_guarded(&ir, &spec, &map, "**", None, usize::MAX, false, true).unwrap();
+    assert_eq!(forced.matches.len(), count);
+}
+
+#[test]
+fn trace_reports_exact_test_callers_and_omits_file_mapping_for_dead_symbols() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("cmd/app")).unwrap();
+    fs::create_dir_all(root.join("pkg/agent")).unwrap();
+    fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.22\n").unwrap();
+    fs::write(
+        root.join("cmd/app/main.go"),
+        "package main\n\nimport \"example.com/app/pkg/agent\"\n\nfunc main() { agent.Run() }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pkg/agent/agent.go"),
+        r#"package agent
+
+type host struct{}
+
+func Run() int {
+	var h host
+	return h.consumeStreamWithEarly()
+}
+
+func (h *host) consumeStream() int {
+	return h.consumeStreamWithEarly()
+}
+
+func (h *host) consumeStreamWithEarly() int {
+	return 1
+}
+
+func (h *host) totallyDead() int {
+	return 2
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("pkg/agent/agent_test.go"),
+        r#"package agent
+
+import "testing"
+
+func TestConsumeStream(t *testing.T) {
+	var h host
+	if h.consumeStream() != 1 {
+		t.Fatal("bad")
+	}
+}
+"#,
+    )
+    .unwrap();
+
+    let raw_spec = ComplexitySpec {
+        requirements: vec![Requirement {
+            id: "agent".to_string(),
+            summary: "Agent execution loop".to_string(),
+            protects: vec![],
+            volatility: None,
+            flag: None,
+            verify: None,
+        }],
+        ..Default::default()
+    };
+    let spec = resolve_spec(root, &raw_spec).unwrap();
+    let map = ComplexityMap {
+        entry_points: vec!["cmd/app/main.go".to_string()],
+        mappings: vec![TraceMapping {
+            target: "pkg/agent/agent.go".to_string(),
+            satisfies: vec!["agent".to_string()],
+        }],
+        ..Default::default()
+    };
+    let ir = extract_repo(root, &spec, &map).unwrap();
+
+    // 1. Test-only dead helper: unreachable, NO misleading file-level direct mapping, exact test_callers!
+    let tr_test_only = engine::trace_target(&ir, &spec, &map, "pkg/agent/agent.go::host.consumeStream");
+    assert!(tr_test_only.exists);
+    assert!(!tr_test_only.reachable_from_roots);
+    assert!(
+        tr_test_only.requirements.is_empty(),
+        "dead symbol inside mapped file must not claim file-level direct mapping: {tr_test_only:#?}"
+    );
+    assert_eq!(
+        tr_test_only.test_callers,
+        vec!["pkg/agent/agent_test.go::TestConsumeStream".to_string()]
+    );
+
+    // 2. Truly dead helper: unreachable, empty requirements, empty test_callers
+    let tr_dead = engine::trace_target(&ir, &spec, &map, "pkg/agent/agent.go::host.totallyDead");
+    assert!(!tr_dead.reachable_from_roots);
+    assert!(tr_dead.test_callers.is_empty());
+
+    // 3. Live method: reachable, attributed to `agent`, and NOT falsely matched by `TestConsumeStream`
+    let tr_live =
+        engine::trace_target(&ir, &spec, &map, "pkg/agent/agent.go::host.consumeStreamWithEarly");
+    assert!(tr_live.reachable_from_roots);
+    assert!(tr_live.requirements.iter().any(|r| r.requirement_id == "agent"));
+    assert!(tr_live.test_callers.is_empty());
 }
 

@@ -277,12 +277,20 @@ pub(crate) fn print_query_match(m: &SymbolQueryMatch, top_paths: usize) {
             );
         }
     }
-    print_requirement_attributions(&m.requirements, &m.unattributed_callers, top_paths);
+    print_requirement_attributions(
+        &m.requirements,
+        &m.unattributed_callers,
+        &m.test_callers,
+        m.reachable_from_roots,
+        top_paths,
+    );
 }
 
 pub(crate) fn print_requirement_attributions(
     requirements: &[RequirementAttribution],
     unattributed: &[String],
+    test_callers: &[String],
+    reachable_from_roots: bool,
     top_paths: usize,
 ) {
     if requirements.is_empty() {
@@ -322,4 +330,32 @@ pub(crate) fn print_requirement_attributions(
             );
         }
     }
+    print_test_callers(test_callers, reachable_from_roots, top_paths);
 }
+
+fn print_test_callers(test_callers: &[String], reachable_from_roots: bool, top_paths: usize) {
+    if test_callers.is_empty() {
+        if !reachable_from_roots {
+            println!("  test callers: none (0 production callers, 0 test callers)");
+        }
+        return;
+    }
+    let shown = test_callers.len().min(top_paths);
+    let hint = if !reachable_from_roots {
+        " (test-only — move into a test file)"
+    } else {
+        ""
+    };
+    println!("  test callers ({}){hint}:", test_callers.len());
+    for tc in &test_callers[..shown] {
+        println!("    <- {tc}");
+    }
+    if test_callers.len() > shown {
+        println!(
+            "    Showing {} of {} test callers. Use --top N or --all to see more.",
+            shown,
+            test_callers.len()
+        );
+    }
+}
+

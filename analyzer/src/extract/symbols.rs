@@ -224,6 +224,9 @@ pub(crate) fn finalize_symbols(
     for id in top_idents {
         if let Some(matched) = ident_to_syms.get(&id) {
             top_level_refs.extend(matched.iter().cloned());
+            if has_qualified_symbol(matched) {
+                top_level_external_refs.push(id);
+            }
         } else {
             top_level_external_refs.push(id);
         }
@@ -231,32 +234,7 @@ pub(crate) fn finalize_symbols(
 
     let symbols: Vec<IrSymbol> = by_name
         .into_values()
-        .map(|s| {
-            let mut local_refs: BTreeSet<String> = BTreeSet::new();
-            let mut external_refs: Vec<String> = Vec::new();
-            for id in s.identifiers {
-                if let Some(matched) = ident_to_syms.get(&id) {
-                    for target in matched {
-                        if target != &s.name {
-                            local_refs.insert(target.clone());
-                        }
-                    }
-                } else {
-                    external_refs.push(id);
-                }
-            }
-            IrSymbol {
-                id: format!("{path}::{}", s.name),
-                name: s.name,
-                kind: s.kind,
-                exported: s.exported,
-                is_test: s.is_test,
-                cyclomatic: s.cyclomatic,
-                cognitive: s.cognitive,
-                local_refs: local_refs.into_iter().collect(),
-                external_refs,
-            }
-        })
+        .map(|s| build_ir_symbol(path, s, &ident_to_syms))
         .collect();
 
     (
@@ -264,4 +242,45 @@ pub(crate) fn finalize_symbols(
         top_level_refs.into_iter().collect(),
         top_level_external_refs,
     )
+}
+
+fn has_qualified_symbol(matched: &[String]) -> bool {
+    matched.iter().any(|t| short_symbol_name(t) != t)
+}
+
+fn build_ir_symbol(
+    path: &str,
+    s: RawSymbol,
+    ident_to_syms: &BTreeMap<String, Vec<String>>,
+) -> IrSymbol {
+    let mut local_refs: BTreeSet<String> = BTreeSet::new();
+    let mut external_refs: Vec<String> = Vec::new();
+    for id in s.identifiers {
+        if let Some(matched) = ident_to_syms.get(&id) {
+            for target in matched {
+                if target != &s.name {
+                    local_refs.insert(target.clone());
+                }
+            }
+            // Preserve short method names in external_refs so cross-file calls to
+            // another type's same-named method (e.g. `share.reserve()` inside
+            // `Retention.reserve`) are never swallowed as purely local.
+            if has_qualified_symbol(matched) {
+                external_refs.push(id);
+            }
+        } else {
+            external_refs.push(id);
+        }
+    }
+    IrSymbol {
+        id: format!("{path}::{}", s.name),
+        name: s.name,
+        kind: s.kind,
+        exported: s.exported,
+        is_test: s.is_test,
+        cyclomatic: s.cyclomatic,
+        cognitive: s.cognitive,
+        local_refs: local_refs.into_iter().collect(),
+        external_refs,
+    }
 }

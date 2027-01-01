@@ -819,4 +819,105 @@ def bypassReexportsReduction (m : ℕ) (R : Finset ℕ) (newImplM newSurfM : ℕ
     · simp only [hcond] at h
       cases h
 
+/-! ### Scoped Multi-Project Boundary Composition
+
+A monorepo may nest subprojects with distinct boundary modes (for example, an `open_world`
+exported SDK subproject inside a `closed_world` application, or a `closed_world` CLI inside
+an `open_world` library). Partitioning modules by their innermost project scope yields a
+root set `R_k` per subproject; the repository's combined boundary is the union `⋃ R_k`.
+-/
+
+namespace ArchGraph
+
+/-- Replace the entry-point root set of an architectural graph while keeping all modules
+and edges unchanged. -/
+def withRoots (G : ArchGraph) (R : Finset ℕ) : ArchGraph where
+  nodes := G.nodes
+  deps := G.deps
+  role := G.role
+  implCost := G.implCost
+  surface := G.surface
+  volatility := G.volatility
+  roots := R
+
+/-- Compose a parent project graph with a nested subproject's public roots `Rsub`. -/
+def composeSubproject (G : ArchGraph) (Rsub : Finset ℕ) : ArchGraph :=
+  G.withRoots (G.roots ∪ Rsub)
+
+lemma withRoots_reaches_iff {G : ArchGraph} {R : Finset ℕ} {a b : ℕ} :
+    (G.withRoots R).Reaches a b ↔ G.Reaches a b := by
+  rfl
+
+/-- **Nested Subproject Protection:** Any module reachable from a nested subproject's
+public roots `Rsub` (e.g., exported SDK APIs) is reachable in the composed repository. -/
+theorem composeSubproject_protects_subproject_roots {G : ArchGraph} {Rsub : Finset ℕ}
+    {r v : ℕ} (hr : r ∈ Rsub) (hreach : G.Reaches r v) :
+    ∃ r' ∈ (G.composeSubproject Rsub).roots, (G.composeSubproject Rsub).Reaches r' v :=
+  ⟨r, Finset.mem_union_right G.roots hr, hreach⟩
+
+/-- **Internal Dead-Code Preservation:** Composing with a nested subproject's public roots
+`Rsub` never rescues internal modules unreachable from both `G.roots` and `Rsub`
+(e.g., unused `internal/` files in an `open_world` Go SDK or unused `_private.py` helpers). -/
+theorem composeSubproject_preserves_unreachable_dead {G : ArchGraph} {Rsub : Finset ℕ}
+    {v : ℕ}
+    (hdead_parent : ∀ r ∈ G.roots, ¬ G.Reaches r v)
+    (hdead_sub : ∀ r ∈ Rsub, ¬ G.Reaches r v) :
+    ∀ r ∈ (G.composeSubproject Rsub).roots, ¬ (G.composeSubproject Rsub).Reaches r v := by
+  intro r hr hreach
+  rcases Finset.mem_union.mp hr with hrG | hrS
+  · exact hdead_parent r hrG hreach
+  · exact hdead_sub r hrS hreach
+
+/-- **Product Boundary Equivalence (Scoped Monorepo Soundness):**
+Observing end-to-end capabilities on the composed root set `G.roots ∪ Rsub` determines
+both the parent project's observation (`G.observeCapabilities`) and the nested subproject's
+observation (`(G.withRoots Rsub).observeCapabilities`). -/
+theorem composeSubproject_observe_refines {G₁ G₂ : ArchGraph} {Rsub : Finset ℕ}
+    (hroots : G₁.roots = G₂.roots)
+    (hobs : (G₁.composeSubproject Rsub).observeCapabilities =
+            (G₂.composeSubproject Rsub).observeCapabilities) :
+    G₁.observeCapabilities = G₂.observeCapabilities ∧
+    (G₁.withRoots Rsub).observeCapabilities = (G₂.withRoots Rsub).observeCapabilities := by
+  have hreach_eq : ∀ r c,
+      (r ∈ G₁.roots ∪ Rsub ∧ G₁.role c = .concrete ∧ G₁.Reaches r c) ↔
+      (r ∈ G₂.roots ∪ Rsub ∧ G₂.role c = .concrete ∧ G₂.Reaches r c) := by
+    intro r c
+    have hfun := congrArg (fun o => o.concreteReaches r c) hobs
+    exact eq_iff_iff.mp hfun
+  constructor
+  · have hpred :
+        (fun r c => r ∈ G₁.roots ∧ G₁.role c = .concrete ∧ G₁.Reaches r c) =
+        (fun r c => r ∈ G₂.roots ∧ G₂.role c = .concrete ∧ G₂.Reaches r c) := by
+      funext r c
+      apply propext
+      constructor
+      · rintro ⟨hr, hc, hreach⟩
+        have h := (hreach_eq r c).mp ⟨Finset.mem_union_left Rsub hr, hc, hreach⟩
+        exact ⟨hroots ▸ hr, h.2.1, h.2.2⟩
+      · rintro ⟨hr, hc, hreach⟩
+        have h := (hreach_eq r c).mpr ⟨Finset.mem_union_left Rsub hr, hc, hreach⟩
+        exact ⟨hroots.symm ▸ hr, h.2.1, h.2.2⟩
+    unfold observeCapabilities
+    rw [hpred, hroots]
+  · have hpred :
+        (fun r c => r ∈ Rsub ∧ G₁.role c = .concrete ∧ G₁.Reaches r c) =
+        (fun r c => r ∈ Rsub ∧ G₂.role c = .concrete ∧ G₂.Reaches r c) := by
+      funext r c
+      apply propext
+      constructor
+      · rintro ⟨hr, hc, hreach⟩
+        have h := (hreach_eq r c).mp ⟨Finset.mem_union_right G₁.roots hr, hc, hreach⟩
+        exact ⟨hr, h.2.1, h.2.2⟩
+      · rintro ⟨hr, hc, hreach⟩
+        have h := (hreach_eq r c).mpr ⟨Finset.mem_union_right G₂.roots hr, hc, hreach⟩
+        exact ⟨hr, h.2.1, h.2.2⟩
+    unfold observeCapabilities
+    change CapabilityObservation.mk Rsub
+        (fun r c => r ∈ Rsub ∧ G₁.role c = .concrete ∧ G₁.Reaches r c) =
+      CapabilityObservation.mk Rsub
+        (fun r c => r ∈ Rsub ∧ G₂.role c = .concrete ∧ G₂.Reaches r c)
+    rw [hpred]
+
+end ArchGraph
+
 end CodeComplexity.Models

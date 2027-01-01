@@ -1,4 +1,5 @@
 mod cli_format;
+mod cli_triage_format;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -6,13 +7,14 @@ use cli_format::{
     print_analysis_report, print_query_match, print_requirement_attributions,
     print_requirement_query_match,
 };
+use cli_triage_format::print_triage_report;
 use code_complexity_analyzer::cache;
 use code_complexity_analyzer::config::{
     AcceptedWaiver, DeferredPriority, load_map, load_policy, load_spec, parse_iso_date,
     resolve_spec, save_policy, save_spec,
 };
 use code_complexity_analyzer::engine::cohesion::explain::explain_cohesion;
-use code_complexity_analyzer::engine::{self, AnalyzeOptions};
+use code_complexity_analyzer::engine::{self, AnalyzeOptions, TriageOptions};
 use code_complexity_analyzer::extract::git::resolve_diff_pair;
 use code_complexity_analyzer::extract::{extract_repo, extract_repo_at_ref};
 use code_complexity_analyzer::lean_verify;
@@ -53,6 +55,27 @@ enum Commands {
         /// Evaluate expiration dates as of ISO date `YYYY-MM-DD` (defaults to today UTC).
         #[arg(long)]
         as_of: Option<String>,
+    },
+    /// Group findings into histograms, config anomalies, readability severity buckets, and batching hotspots.
+    Triage {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Focus triage on a specific deferred bundle.
+        #[arg(long)]
+        focus: Option<String>,
+        /// Include both actionable and deferred findings (excludes permanent waivers).
+        #[arg(long)]
+        all: bool,
+        /// Number of top hotspot directories and files to display.
+        #[arg(long, default_value_t = 10)]
+        top: usize,
+        /// Evaluate expiration dates as of ISO date `YYYY-MM-DD` (defaults to today UTC).
+        #[arg(long)]
+        as_of: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        no_cache: bool,
     },
     /// Explain whether a module/port is a justified Hexagonal boundary or shallow wrapper.
     ExplainBoundary {
@@ -113,6 +136,9 @@ enum Commands {
         /// Include fuzzy matches even when exact matches exist.
         #[arg(long)]
         fuzzy: bool,
+        /// Allow tracing more than 500 matched symbols (overrides the safety fan-out guard).
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -223,17 +249,17 @@ enum PolicyAction {
         /// Optional owner or team handle.
         #[arg(long)]
         owner: Option<String>,
-        /// File/symbol/directory glob or path prefix to match (repeatable).
-        #[arg(long = "match")]
+        /// File/symbol/directory glob or path prefix to match (repeatable or comma-separated).
+        #[arg(long = "match", value_delimiter = ',')]
         matches: Vec<String>,
-        /// Finding kind or ID prefix to match (repeatable, e.g. `cognitive`, `mixed-module`).
-        #[arg(long = "kind")]
+        /// Finding kind or ID prefix to match (repeatable or comma-separated, e.g. `dead,dead-symbol`).
+        #[arg(long = "kind", value_delimiter = ',')]
         kinds: Vec<String>,
         /// Requirement ID or prefix to match (e.g. `billing` or `billing.checkout`).
         #[arg(long)]
         req: Option<String>,
-        /// Defer all currently actionable findings into this bundle.
-        #[arg(long)]
+        /// Defer all currently actionable findings into this bundle (mutually exclusive with --match/--kind/--req).
+        #[arg(long, conflicts_with_all = ["matches", "kinds", "req"])]
         all: bool,
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -285,6 +311,23 @@ fn main() -> Result<ExitCode> {
             focus.as_deref(),
             as_of.as_deref(),
         ),
+        Commands::Triage {
+            path,
+            focus,
+            all,
+            top,
+            as_of,
+            json,
+            no_cache,
+        } => cmd_triage(
+            &path,
+            focus.as_deref(),
+            all,
+            top,
+            as_of.as_deref(),
+            json,
+            !no_cache,
+        ),
         Commands::ExplainBoundary {
             node_id,
             path,
@@ -320,6 +363,7 @@ fn main() -> Result<ExitCode> {
             top,
             all,
             fuzzy,
+            force,
             json,
             no_cache,
         } => cmd_query(
@@ -329,6 +373,7 @@ fn main() -> Result<ExitCode> {
             if all { usize::MAX } else { limit },
             if all { usize::MAX } else { top },
             fuzzy,
+            force,
             json,
             !no_cache,
         ),
@@ -375,6 +420,13 @@ fn cmd_analyze(
             anyhow::bail!("invalid --as-of date '{d}' (expected ISO YYYY-MM-DD)");
         }
     }
+    if let Some(ancestor) = cache::find_ancestor_config_root(path) {
+        eprintln!(
+            "Note: '{}' has no .complexity/ config, but parent '{}' does. Run `cx analyze` from the repo root (use `--focus <bundle>` or `cx query --target` to scope work).",
+            path.display(),
+            ancestor.display()
+        );
+    }
     let spec = resolve_spec(path, &load_spec(path)?)?;
     let map = load_map(path)?;
     let policy = load_policy(path)?;
@@ -382,11 +434,14 @@ fn cmd_analyze(
         as_of,
         focus_bundle: focus,
     };
-    let cached = cache::run_cached_analysis_with_options(path, &spec, &map, &policy, use_cache, opts)?;
     if emit_ir {
+        let cached =
+            cache::run_cached_analysis_with_options(path, &spec, &map, &policy, use_cache, opts)?;
         println!("{}", serde_json::to_string_pretty(&cached.ir)?);
         return Ok(ExitCode::SUCCESS);
     }
+    let cached =
+        cache::run_cached_report_with_options(path, &spec, &map, &policy, use_cache, opts)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&cached.report)?);
     } else {
@@ -394,6 +449,49 @@ fn cmd_analyze(
     }
     if check && !cached.report.passes_policy {
         return Ok(ExitCode::FAILURE);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_triage(
+    path: &Path,
+    focus: Option<&str>,
+    include_all: bool,
+    top: usize,
+    as_of: Option<&str>,
+    json: bool,
+    use_cache: bool,
+) -> Result<ExitCode> {
+    if let Some(d) = as_of {
+        if parse_iso_date(d).is_none() {
+            anyhow::bail!("invalid --as-of date '{d}' (expected ISO YYYY-MM-DD)");
+        }
+    }
+    if let Some(ancestor) = cache::find_ancestor_config_root(path) {
+        eprintln!(
+            "Note: '{}' has no .complexity/ config, but parent '{}' does. Run `cx triage` from the repo root.",
+            path.display(),
+            ancestor.display()
+        );
+    }
+    let spec = resolve_spec(path, &load_spec(path)?)?;
+    let map = load_map(path)?;
+    let policy = load_policy(path)?;
+    let opts = AnalyzeOptions {
+        as_of,
+        focus_bundle: focus,
+    };
+    let cached =
+        cache::run_cached_report_with_options(path, &spec, &map, &policy, use_cache, opts)?;
+    let triage = engine::build_triage_report(
+        &cached.report,
+        &policy,
+        TriageOptions { include_all, top },
+    );
+    if json {
+        println!("{}", serde_json::to_string_pretty(&triage)?);
+    } else {
+        print_triage_report(&triage, top);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -435,9 +533,8 @@ fn cmd_trace(
 ) -> Result<ExitCode> {
     let spec = resolve_spec(path, &load_spec(path)?)?;
     let map = load_map(path)?;
-    let policy = load_policy(path)?;
-    let cached = cache::run_cached_analysis(path, &spec, &map, &policy, use_cache)?;
-    let mut report = engine::trace_target(&cached.ir, &spec, &map, target);
+    let ir = cache::load_or_extract_ir(path, &spec, &map, use_cache)?;
+    let mut report = engine::trace_target(&ir, &spec, &map, target);
     if let Some(rf) = req_filter {
         let rf_lower = rf.to_ascii_lowercase();
         report
@@ -460,10 +557,17 @@ fn cmd_trace(
             "no (unreachable from roots)"
         }
     );
-    print_requirement_attributions(&report.requirements, &report.unattributed_callers, top_paths);
+    print_requirement_attributions(
+        &report.requirements,
+        &report.unattributed_callers,
+        &report.test_callers,
+        report.reachable_from_roots,
+        top_paths,
+    );
     Ok(ExitCode::SUCCESS)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_query(
     target: Option<&str>,
     req: Option<&str>,
@@ -471,17 +575,25 @@ fn cmd_query(
     limit: usize,
     top_items: usize,
     include_fuzzy: bool,
+    force: bool,
     json: bool,
     use_cache: bool,
 ) -> Result<ExitCode> {
     let spec = resolve_spec(path, &load_spec(path)?)?;
     let map = load_map(path)?;
-    let policy = load_policy(path)?;
-    let cached = cache::run_cached_analysis(path, &spec, &map, &policy, use_cache)?;
+    let ir = cache::load_or_extract_ir(path, &spec, &map, use_cache)?;
 
     if let Some(target_pat) = target {
-        let report =
-            engine::query_symbols(&cached.ir, &spec, &map, target_pat, req, limit, include_fuzzy);
+        let report = engine::query_symbols_guarded(
+            &ir,
+            &spec,
+            &map,
+            target_pat,
+            req,
+            limit,
+            include_fuzzy,
+            force,
+        )?;
         if json {
             println!("{}", serde_json::to_string_pretty(&report)?);
             return Ok(ExitCode::SUCCESS);
@@ -501,7 +613,7 @@ fn cmd_query(
     }
 
     let req_pat = req.unwrap_or("");
-    let report = engine::query_requirements(&cached.ir, &spec, &map, req_pat, limit, include_fuzzy);
+    let report = engine::query_requirements(&ir, &spec, &map, req_pat, limit, include_fuzzy);
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(ExitCode::SUCCESS);
@@ -782,13 +894,11 @@ fn install_pre_commit_hook(repo_root: &Path, subdir: Option<&str>) -> Result<Exi
     let target = subdir.unwrap_or(".");
     let script = format!(
         "#!/usr/bin/env bash\nset -euo pipefail\n\n\
-         if command -v cx >/dev/null 2>&1; then\n\
-           cx analyze \"{target}\" --check\n\
-         elif [ -f \"analyzer/Cargo.toml\" ]; then\n\
-           (cd analyzer && cargo run --quiet -- analyze . --check)\n\
-         else\n\
-           echo \"cx binary not found on PATH; skipping complexity pre-commit check\" >&2\n\
-         fi\n"
+         if ! command -v cx >/dev/null 2>&1; then\n\
+           echo \"Error: cx binary not found on PATH; install ComplexityGuard or update PATH to run pre-commit check\" >&2\n\
+           exit 1\n\
+         fi\n\
+         cx analyze \"{target}\" --check\n"
     );
     std::fs::write(&hook_path, script)?;
     #[cfg(unix)]
@@ -870,9 +980,8 @@ fn cmd_explain_cohesion(
 ) -> Result<ExitCode> {
     let spec = resolve_spec(path, &load_spec(path)?)?;
     let map = load_map(path)?;
-    let policy = load_policy(path)?;
-    let cached = cache::run_cached_analysis(path, &spec, &map, &policy, use_cache)?;
-    let Some(exp) = explain_cohesion(&cached.ir, &spec, &map, target) else {
+    let ir = cache::load_or_extract_ir(path, &spec, &map, use_cache)?;
+    let Some(exp) = explain_cohesion(&ir, &spec, &map, target) else {
         anyhow::bail!("target not found as module, directory, or requirement: {target}");
     };
     if json {

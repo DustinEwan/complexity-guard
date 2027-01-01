@@ -274,6 +274,8 @@ export function main() {
             },
         ],
         delegated: vec![],
+        test_paths: vec![],
+    projects: vec![],
     };
     let policy = ComplexityPolicy::default();
     let ir = extract_repo(root, &spec, &map).unwrap();
@@ -423,6 +425,8 @@ export function main() {
             },
         ],
         delegated: vec![],
+        test_paths: vec![],
+    projects: vec![],
     };
     let policy = ComplexityPolicy::default();
     let ir_coarse = extract_repo(root, &coarse_spec, &coarse_map).unwrap();
@@ -548,6 +552,8 @@ export function main() {
             },
         ],
         delegated: vec![],
+        test_paths: vec![],
+    projects: vec![],
     };
     let ir_fine = extract_repo(root, &fine_spec, &fine_map).unwrap();
     let report_fine = engine::analyze(&ir_fine, &fine_spec, &fine_map, &policy);

@@ -119,6 +119,8 @@ export function main(h: IHelper) {
             satisfies: vec!["storage.swappable".to_string()],
         }],
         delegated: vec![],
+        test_paths: vec![],
+    projects: vec![],
     };
     let spec = resolve_spec(root, &raw_spec).unwrap();
     let policy = ComplexityPolicy::default();
@@ -274,6 +276,8 @@ def run():
             satisfies: vec!["checkout.core".to_string()],
         }],
         delegated: vec![],
+        test_paths: vec![],
+    projects: vec![],
     };
     let mut policy = ComplexityPolicy::default();
 
@@ -634,6 +638,8 @@ export function main() { return setupTwoFactor() && disableTwoFactor("123"); }
             },
         ],
         delegated: vec![],
+        test_paths: vec![],
+    projects: vec![],
     };
     let ir = extract_repo(root, &spec, &map).unwrap();
 
@@ -948,6 +954,8 @@ func Obsolete() int {
             },
         ],
         delegated: vec![],
+        test_paths: vec![],
+    projects: vec![],
     };
     let spec = resolve_spec(root, &raw_spec).unwrap();
     let policy = ComplexityPolicy::default();
@@ -1267,6 +1275,249 @@ export function handle(ok: boolean): string {
             f.kind == FindingKind::DeadSymbol && f.node_id == "src/index.ts::UnusedInternalError"
         }),
         "genuinely unused unexported class must still be flagged as DeadSymbol: {report:#?}"
+    );
+}
+
+#[test]
+fn go_same_name_cross_file_method_call_is_not_swallowed_as_local() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("cmd/app")).unwrap();
+    fs::create_dir_all(root.join("pkg/pool")).unwrap();
+    fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.22\n").unwrap();
+    fs::write(
+        root.join("cmd/app/main.go"),
+        "package main\n\nimport \"example.com/app/pkg/pool\"\n\nfunc main() { _ = pool.Acquire(1) }\n",
+    )
+    .unwrap();
+    // retention.go defines `manager.reserve` which calls `s.reserve` on `share` from sibling share.go!
+    fs::write(
+        root.join("pkg/pool/retention.go"),
+        r#"package pool
+
+type manager struct{}
+
+func (m *manager) reserve(epoch int, s *share) bool {
+	return s.reserve(epoch)
+}
+
+func Acquire(epoch int) bool {
+	var m manager
+	var s share
+	return m.reserve(epoch, &s)
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("pkg/pool/share.go"),
+        r#"package pool
+
+type share struct{ epoch int }
+
+func (s *share) reserve(epoch int) bool {
+	s.epoch = epoch
+	return true
+}
+
+func (s *share) trulyUnused() bool {
+	return false
+}
+"#,
+    )
+    .unwrap();
+
+    let ir = extract_repo(root, &ResolvedSpec::default(), &ComplexityMap::default()).unwrap();
+    let report = engine::analyze(
+        &ir,
+        &ResolvedSpec::default(),
+        &ComplexityMap::default(),
+        &ComplexityPolicy::default(),
+    );
+
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.node_id == "pkg/pool/share.go::share.reserve"),
+        "cross-file method call sharing short name with caller method must NOT be flagged as DeadSymbol: {report:#?}"
+    );
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::DeadSymbol
+                && f.node_id == "pkg/pool/share.go::share.trulyUnused"
+        }),
+        "genuinely unused unexported method must still be flagged as DeadSymbol: {report:#?}"
+    );
+}
+
+#[test]
+fn python_relative_dot_and_package_submodule_imports_resolve() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("ext/my_sdk/sub")).unwrap();
+
+    fs::write(
+        root.join("ext/my_sdk/__init__.py"),
+        r#"
+from . import editor as _editor, helpers
+from .sub import leaf
+
+SHARED_TAG = "ok"
+
+def run(x):
+    return _editor.render(x) + helpers.fmt(x) + leaf.compute(x)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("ext/my_sdk/editor.py"),
+        "from . import SHARED_TAG\ndef render(x):\n    if x:\n        return SHARED_TAG\n    return ''\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("ext/my_sdk/helpers.py"),
+        "def fmt(x):\n    if x:\n        return str(x)\n    return ''\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("ext/my_sdk/shared.py"),
+        "def boost(x):\n    return x + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("ext/my_sdk/sub/__init__.py"),
+        "from . import leaf\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("ext/my_sdk/sub/leaf.py"),
+        "from .. import shared\ndef compute(x):\n    return shared.boost(x)\n",
+    )
+    .unwrap();
+
+    let map = ComplexityMap {
+        entry_points: vec!["ext/my_sdk/__init__.py".to_string()],
+        ..Default::default()
+    };
+    let ir = extract_repo(root, &ResolvedSpec::default(), &map).unwrap();
+    let report = engine::analyze(
+        &ir,
+        &ResolvedSpec::default(),
+        &map,
+        &ComplexityPolicy::default(),
+    );
+
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::DeadModule),
+        "all Python relative `from . import`, `from .sub import`, and `from .. import` modules must resolve: {:#?}",
+        report.findings
+    );
+}
+
+#[test]
+fn python_private_class_dunders_and_cross_file_package_refs_are_live() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("my_sdk")).unwrap();
+
+    fs::write(
+        root.join("my_sdk/__init__.py"),
+        r#"
+from ._graph import _GraphObject
+from .registry import _Registry
+
+class Extension:
+    def _send_from_finalizer(self, msg):
+        return msg
+
+    def _truly_unused_private_method(self):
+        return 0
+
+def run():
+    reg = _Registry()
+    g = _GraphObject()
+    if g:
+        return reg.dispatch(repr(g))
+    return None
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("my_sdk/_graph.py"),
+        r#"
+class _GraphObject:
+    def __bool__(self):
+        return True
+
+    def __repr__(self):
+        return "GraphObject"
+
+    def _invoke(self, op):
+        return op
+
+def _unused_private_helper():
+    return 42
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("my_sdk/registry.py"),
+        r#"
+from ._graph import _GraphObject
+
+class _Registry:
+    def dispatch(self, x):
+        g = _GraphObject()
+        return g._invoke(x)
+
+def notify(ext):
+    return ext._send_from_finalizer("done")
+"#,
+    )
+    .unwrap();
+
+    let map = ComplexityMap {
+        entry_points: vec!["my_sdk/__init__.py".to_string()],
+        ..Default::default()
+    };
+    let ir = extract_repo(root, &ResolvedSpec::default(), &map).unwrap();
+    let report = engine::analyze(
+        &ir,
+        &ResolvedSpec::default(),
+        &map,
+        &ComplexityPolicy::default(),
+    );
+
+    let dead_syms: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::DeadSymbol)
+        .map(|f| f.node_id.as_str())
+        .collect();
+
+    for must_be_live in [
+        "my_sdk/_graph.py::_GraphObject.__bool__",
+        "my_sdk/_graph.py::_GraphObject.__repr__",
+        "my_sdk/_graph.py::_GraphObject._invoke",
+        "my_sdk/registry.py::_Registry.dispatch",
+        "my_sdk/__init__.py::Extension._send_from_finalizer",
+    ] {
+        assert!(
+            !dead_syms.contains(&must_be_live),
+            "expected {must_be_live} to be live, got dead_syms={dead_syms:?}"
+        );
+    }
+    assert!(
+        dead_syms.contains(&"my_sdk/_graph.py::_unused_private_helper"),
+        "genuinely unused private helper must still be DeadSymbol: {dead_syms:?}"
+    );
+    assert!(
+        dead_syms.contains(&"my_sdk/__init__.py::Extension._truly_unused_private_method"),
+        "genuinely unused private method must still be DeadSymbol: {dead_syms:?}"
     );
 }
 

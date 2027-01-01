@@ -29,6 +29,8 @@ requirements:
     summary: "Detect over-fragmented private modules and misplaced files across directories"
   - id: cx.certified-engine.query-trace
     summary: "Execute exact/fuzzy graph queries, hierarchical requirement rollups, and reverse traces"
+  - id: cx.certified-engine.triage
+    summary: "Aggregate analysis findings into histograms, config anomalies, readability buckets, and batching hotspots"
   - id: cx.certified-engine.lean-verify
     summary: "Bridge ComplexityIR to the native Lean 4 cx-verify proof-carrying verifier"
   - id: cx.certified-engine.verification
@@ -47,4 +49,4 @@ requirements:
   - id: cx.cli-mcp-surface.mcp
     summary: "Serve JSON-RPC 2.0 stdio MCP tools for coding agents"
   - id: cx.cli-mcp-surface.cache
-    summary: "Maintain compact BLAKE3 + MessagePack + zlib incremental analysis cache"
+    summary: "Maintain compact framed BLAKE3 + MessagePack + LZ4 incremental analysis cache"

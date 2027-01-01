@@ -97,6 +97,8 @@ export function main(h: IHelper) { if (h) { console.log(r1, r2, r3); } }
             satisfies: vec!["storage.swappable".to_string()],
         }],
         delegated: vec![],
+        test_paths: vec![],
+    projects: vec![],
     };
     let spec = resolve_spec(root, &raw_spec).unwrap();
     let ir = extract_repo(root, &spec, &map).unwrap();

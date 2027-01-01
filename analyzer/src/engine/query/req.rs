@@ -26,7 +26,10 @@ pub fn query_requirements(
         };
     }
 
+    let resolved_map = map.resolve_for_roots(&ir.roots);
+    let map = resolved_map.as_ref();
     let node_map: HashMap<&str, &IrNode> = ir.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let down_idx = DownwardIndex::build(ir);
     let delegated_map: HashMap<&str, &str> = map
         .delegated
         .iter()
@@ -48,6 +51,7 @@ pub fn query_requirements(
             spec,
             map,
             &node_map,
+            &down_idx,
             &delegated_map,
             &direct_req_files,
         );
@@ -69,6 +73,7 @@ pub fn query_requirements(
                 spec,
                 map,
                 &node_map,
+                &down_idx,
                 &delegated_map,
                 &direct_req_files,
             )
@@ -115,12 +120,14 @@ fn merge_match_into_rollup(
     }
 }
 
-fn build_parent_requirement_rollup(
+#[allow(clippy::too_many_arguments)]
+fn build_parent_requirement_rollup<'a>(
     prefix: &str,
     descendants: &[String],
     spec: &ResolvedSpec,
     map: &ComplexityMap,
-    node_map: &HashMap<&str, &IrNode>,
+    node_map: &HashMap<&'a str, &'a IrNode>,
+    down_idx: &DownwardIndex<'a>,
     delegated_map: &HashMap<&str, &str>,
     direct_req_files: &HashMap<&str, BTreeSet<&str>>,
 ) -> RequirementQueryMatch {
@@ -143,6 +150,7 @@ fn build_parent_requirement_rollup(
             spec,
             map,
             node_map,
+            down_idx,
             delegated_map,
             direct_req_files,
         );
@@ -165,6 +173,7 @@ fn build_parent_requirement_rollup(
                 spec,
                 map,
                 node_map,
+                down_idx,
                 delegated_map,
                 direct_req_files,
             )
@@ -175,6 +184,7 @@ fn build_parent_requirement_rollup(
                 spec,
                 map,
                 node_map,
+                down_idx,
                 delegated_map,
                 direct_req_files,
             )
@@ -206,7 +216,7 @@ fn build_parent_requirement_rollup(
         subtree_req_ids.push(prefix.to_string());
     }
     let subtree_syms =
-        collect_group_self_symbols(&subtree_req_ids, map, node_map, direct_req_files);
+        collect_group_self_symbols(&subtree_req_ids, map, node_map, down_idx, direct_req_files);
     let subtree_cyclomatic = subtree_syms.iter().map(|s| s.cyclomatic).sum();
     let subtree_cognitive = subtree_syms.iter().map(|s| s.cognitive).sum();
 
@@ -248,10 +258,11 @@ fn build_parent_requirement_rollup(
     }
 }
 
-fn collect_group_self_symbols(
+fn collect_group_self_symbols<'a>(
     req_ids: &[String],
     map: &ComplexityMap,
-    node_map: &HashMap<&str, &IrNode>,
+    node_map: &HashMap<&'a str, &'a IrNode>,
+    down_idx: &DownwardIndex<'a>,
     direct_req_files: &HashMap<&str, BTreeSet<&str>>,
 ) -> Vec<RequirementSymbolSummary> {
     let group_set: HashSet<&str> = req_ids.iter().map(String::as_str).collect();
@@ -266,7 +277,8 @@ fn collect_group_self_symbols(
         .filter(|(_, reqs)| reqs.iter().all(|r| !group_set.contains(r)))
         .map(|(&f, _)| f)
         .collect();
-    let (_, syms) = collect_requirement_footprint(&direct_targets, node_map, Some(&blocked));
+    let (_, syms) =
+        collect_requirement_footprint(&direct_targets, node_map, down_idx, Some(&blocked));
     syms
 }
 
@@ -314,11 +326,13 @@ fn rank_requirement_match(q_lower: &str, req_id: &str, summary: &str) -> Option<
     }
 }
 
-fn build_requirement_query_match(
+#[allow(clippy::too_many_arguments)]
+fn build_requirement_query_match<'a>(
     req_id: &str,
     spec: &ResolvedSpec,
     map: &ComplexityMap,
-    node_map: &HashMap<&str, &IrNode>,
+    node_map: &HashMap<&'a str, &'a IrNode>,
+    down_idx: &DownwardIndex<'a>,
     delegated_map: &HashMap<&str, &str>,
     direct_req_files: &HashMap<&str, BTreeSet<&str>>,
 ) -> RequirementQueryMatch {
@@ -355,14 +369,14 @@ fn build_requirement_query_match(
     direct_targets.dedup();
 
     let (transitive_modules, symbols) =
-        collect_requirement_footprint(&direct_targets, node_map, None);
+        collect_requirement_footprint(&direct_targets, node_map, down_idx, None);
     let blocked: HashSet<&str> = direct_req_files
         .iter()
         .filter(|(_, reqs)| !reqs.contains(req_id))
         .map(|(&f, _)| f)
         .collect();
     let (_, self_syms) =
-        collect_requirement_footprint(&direct_targets, node_map, Some(&blocked));
+        collect_requirement_footprint(&direct_targets, node_map, down_idx, Some(&blocked));
 
     let self_cyclomatic = self_syms.iter().map(|s| s.cyclomatic).sum();
     let self_cognitive = self_syms.iter().map(|s| s.cognitive).sum();
@@ -386,20 +400,70 @@ fn build_requirement_query_match(
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum DownNode {
-    Sym(String, String),
-    BarrelLookup(String, String),
+/// Pre-indexed O(1) lookup tables for downward symbol & barrel reachability.
+struct DownwardIndex<'a> {
+    sym_by_name: HashMap<(&'a str, &'a str), &'a crate::ir::IrSymbol>,
+    visible_by_short: HashMap<&'a str, HashMap<&'a str, Vec<&'a str>>>,
+    barrel_ext_refs: HashMap<&'a str, HashSet<&'a str>>,
 }
 
-fn enqueue_downward_ident(
-    dep_file: &str,
-    ident: &str,
-    node_map: &HashMap<&str, &IrNode>,
+impl<'a> DownwardIndex<'a> {
+    fn build(ir: &'a ComplexityIr) -> Self {
+        let mut sym_by_name = HashMap::new();
+        let mut visible_by_short: HashMap<&'a str, HashMap<&'a str, Vec<&'a str>>> =
+            HashMap::with_capacity(ir.nodes.len());
+        let mut barrel_ext_refs = HashMap::new();
+
+        for node in &ir.nodes {
+            let file_id = node.id.as_str();
+            let top_refs: HashSet<&str> = node.top_level_refs.iter().map(String::as_str).collect();
+            let mut by_short: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+            for s in &node.symbols {
+                sym_by_name.insert((file_id, s.name.as_str()), s);
+                if s.exported || top_refs.contains(s.name.as_str()) {
+                    by_short
+                        .entry(short_ident(&s.name))
+                        .or_default()
+                        .push(s.name.as_str());
+                }
+            }
+            visible_by_short.insert(file_id, by_short);
+            if node.is_reexport_barrel
+                || !node.star_reexports.is_empty()
+                || !node.reexport_targets.is_empty()
+            {
+                let ext: HashSet<&'a str> = node
+                    .top_level_external_refs
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                barrel_ext_refs.insert(file_id, ext);
+            }
+        }
+        Self {
+            sym_by_name,
+            visible_by_short,
+            barrel_ext_refs,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DownNode<'a> {
+    Sym(&'a str, &'a str),
+    BarrelLookup(&'a str, &'a str),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_downward_ident<'a>(
+    dep_file: &'a str,
+    ident: &'a str,
+    node_map: &HashMap<&'a str, &'a IrNode>,
+    down_idx: &DownwardIndex<'a>,
     blocked_files: Option<&HashSet<&str>>,
-    visited: &mut HashSet<DownNode>,
-    queue: &mut VecDeque<DownNode>,
-    reached_mods: &mut HashSet<String>,
+    visited: &mut HashSet<DownNode<'a>>,
+    queue: &mut VecDeque<DownNode<'a>>,
+    reached_mods: &mut HashSet<&'a str>,
 ) {
     if blocked_files.is_some_and(|b| b.contains(dep_file)) {
         return;
@@ -407,107 +471,76 @@ fn enqueue_downward_ident(
     let Some(&dep_node) = node_map.get(dep_file) else {
         return;
     };
-    let mut matched = false;
-    for ds in &dep_node.symbols {
-        let visible = ds.exported || dep_node.top_level_refs.iter().any(|r| r == &ds.name);
-        if visible && short_ident(&ds.name) == ident {
-            matched = true;
-            reached_mods.insert(dep_file.to_string());
-            let next = DownNode::Sym(dep_file.to_string(), ds.name.clone());
-            if visited.insert(next.clone()) {
+    if let Some(names) = down_idx
+        .visible_by_short
+        .get(dep_file)
+        .and_then(|m| m.get(ident))
+    {
+        reached_mods.insert(dep_file);
+        for &sym_name in names {
+            let next = DownNode::Sym(dep_file, sym_name);
+            if visited.insert(next) {
                 queue.push_back(next);
             }
         }
-    }
-    if matched {
         return;
     }
-    if !dep_node.star_reexports.is_empty()
-        || dep_node.top_level_external_refs.iter().any(|r| r == ident)
-    {
-        reached_mods.insert(dep_file.to_string());
-        let next = DownNode::BarrelLookup(dep_file.to_string(), ident.to_string());
-        if visited.insert(next.clone()) {
+    let forwards_ident = !dep_node.star_reexports.is_empty()
+        || down_idx
+            .barrel_ext_refs
+            .get(dep_file)
+            .is_some_and(|ext| ext.contains(ident));
+    if forwards_ident {
+        reached_mods.insert(dep_file);
+        let next = DownNode::BarrelLookup(dep_file, ident);
+        if visited.insert(next) {
             queue.push_back(next);
         }
     }
 }
 
-fn step_downward_symbol(
-    file_id: &str,
-    sym_name: &str,
-    node_map: &HashMap<&str, &IrNode>,
+#[allow(clippy::too_many_arguments)]
+fn step_downward_symbol<'a>(
+    file_id: &'a str,
+    sym_name: &'a str,
+    node_map: &HashMap<&'a str, &'a IrNode>,
+    down_idx: &DownwardIndex<'a>,
     blocked_files: Option<&HashSet<&str>>,
-    visited: &mut HashSet<DownNode>,
-    queue: &mut VecDeque<DownNode>,
-    reached_mods: &mut HashSet<String>,
-    reached_syms: &mut HashMap<String, HashSet<String>>,
+    visited: &mut HashSet<DownNode<'a>>,
+    queue: &mut VecDeque<DownNode<'a>>,
+    reached_mods: &mut HashSet<&'a str>,
+    reached_syms: &mut HashMap<&'a str, HashSet<&'a str>>,
 ) {
     let Some(&node) = node_map.get(file_id) else {
         return;
     };
-    reached_mods.insert(file_id.to_string());
-    reached_syms
-        .entry(file_id.to_string())
-        .or_default()
-        .insert(sym_name.to_string());
-    let Some(sym) = node.symbols.iter().find(|s| s.name == sym_name) else {
+    reached_mods.insert(file_id);
+    reached_syms.entry(file_id).or_default().insert(sym_name);
+    let Some(&sym) = down_idx.sym_by_name.get(&(file_id, sym_name)) else {
         return;
     };
     for local in &sym.local_refs {
-        let next = DownNode::Sym(file_id.to_string(), local.clone());
-        if visited.insert(next.clone()) {
+        let next = DownNode::Sym(file_id, local.as_str());
+        if visited.insert(next) {
             queue.push_back(next);
         }
     }
     for dep in &node.deps {
-        if blocked_files.is_some_and(|b| b.contains(dep.as_str())) {
+        let dep_str = dep.as_str();
+        if blocked_files.is_some_and(|b| b.contains(dep_str)) {
             continue;
         }
-        let Some(&dep_node) = node_map.get(dep.as_str()) else {
+        let Some(&dep_node) = node_map.get(dep_str) else {
             continue;
         };
         if dep_node.symbols.is_empty() && dep_node.star_reexports.is_empty() {
-            reached_mods.insert(dep.clone());
+            reached_mods.insert(dep_node.id.as_str());
             continue;
         }
-        for ext in &sym.external_refs {
-            enqueue_downward_ident(
-                dep,
-                ext,
-                node_map,
-                blocked_files,
-                visited,
-                queue,
-                reached_mods,
-            );
-        }
-    }
-}
-
-fn step_downward_barrel(
-    file_id: &str,
-    ident: &str,
-    node_map: &HashMap<&str, &IrNode>,
-    blocked_files: Option<&HashSet<&str>>,
-    visited: &mut HashSet<DownNode>,
-    queue: &mut VecDeque<DownNode>,
-    reached_mods: &mut HashSet<String>,
-) {
-    let Some(&node) = node_map.get(file_id) else {
-        return;
-    };
-    let forward_deps: Vec<&str> = if !node.star_reexports.is_empty() {
-        node.star_reexports.iter().map(String::as_str).collect()
-    } else {
-        node.deps.iter().map(String::as_str).collect()
-    };
-    for dep in forward_deps {
-        enqueue_downward_ident(
-            dep,
-            ident,
-            node_map,
-            blocked_files,
+        enqueue_dep_refs(
+            dep_node,
+            &sym.external_refs,
+            down_idx,
             visited,
             queue,
             reached_mods,
@@ -515,38 +548,176 @@ fn step_downward_barrel(
     }
 }
 
-fn seed_whole_file_target(
-    file_id: &str,
-    node: &IrNode,
-    node_map: &HashMap<&str, &IrNode>,
-    blocked_files: Option<&HashSet<&str>>,
-    visited: &mut HashSet<DownNode>,
-    queue: &mut VecDeque<DownNode>,
-    reached_mods: &mut HashSet<String>,
+/// Fast dep-edge expansion: hoists per-dep hash lookups out of the `external_refs` loop
+/// and iterates the smaller of `ext_refs` vs `visible_by_short[dep]` when `dep` is not a barrel.
+fn enqueue_dep_refs<'a>(
+    dep_node: &'a IrNode,
+    ext_refs: &'a [String],
+    down_idx: &DownwardIndex<'a>,
+    visited: &mut HashSet<DownNode<'a>>,
+    queue: &mut VecDeque<DownNode<'a>>,
+    reached_mods: &mut HashSet<&'a str>,
 ) {
-    reached_mods.insert(file_id.to_string());
+    if ext_refs.is_empty() {
+        return;
+    }
+    let dep_file = dep_node.id.as_str();
+    let by_short = down_idx.visible_by_short.get(dep_file);
+    let has_star = !dep_node.star_reexports.is_empty();
+    let barrel_ext = down_idx.barrel_ext_refs.get(dep_file);
+
+    if has_star || barrel_ext.is_some() {
+        enqueue_barrel_dep_refs(dep_file, ext_refs, by_short, has_star, barrel_ext, visited, queue, reached_mods);
+        return;
+    }
+    let Some(by_short) = by_short else {
+        return;
+    };
+    if by_short.is_empty() {
+        return;
+    }
+    enqueue_direct_dep_refs(dep_file, ext_refs, by_short, visited, queue, reached_mods);
+}
+
+fn enqueue_direct_dep_refs<'a>(
+    dep_file: &'a str,
+    ext_refs: &'a [String],
+    by_short: &HashMap<&'a str, Vec<&'a str>>,
+    visited: &mut HashSet<DownNode<'a>>,
+    queue: &mut VecDeque<DownNode<'a>>,
+    reached_mods: &mut HashSet<&'a str>,
+) {
+    if by_short.len() * 2 < ext_refs.len() {
+        let ext_set: HashSet<&str> = ext_refs.iter().map(String::as_str).collect();
+        for (&short, names) in by_short {
+            if ext_set.contains(short) {
+                reached_mods.insert(dep_file);
+                enqueue_sym_names(dep_file, names, visited, queue);
+            }
+        }
+        return;
+    }
+    for ext in ext_refs {
+        if let Some(names) = by_short.get(ext.as_str()) {
+            reached_mods.insert(dep_file);
+            enqueue_sym_names(dep_file, names, visited, queue);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_barrel_dep_refs<'a>(
+    dep_file: &'a str,
+    ext_refs: &'a [String],
+    by_short: Option<&HashMap<&'a str, Vec<&'a str>>>,
+    has_star: bool,
+    barrel_ext: Option<&HashSet<&'a str>>,
+    visited: &mut HashSet<DownNode<'a>>,
+    queue: &mut VecDeque<DownNode<'a>>,
+    reached_mods: &mut HashSet<&'a str>,
+) {
+    for ext in ext_refs {
+        let ident = ext.as_str();
+        if let Some(names) = by_short.and_then(|m| m.get(ident)) {
+            reached_mods.insert(dep_file);
+            enqueue_sym_names(dep_file, names, visited, queue);
+            continue;
+        }
+        if has_star || barrel_ext.is_some_and(|b| b.contains(ident)) {
+            reached_mods.insert(dep_file);
+            let next = DownNode::BarrelLookup(dep_file, ident);
+            if visited.insert(next) {
+                queue.push_back(next);
+            }
+        }
+    }
+}
+
+fn enqueue_sym_names<'a>(
+    dep_file: &'a str,
+    names: &[&'a str],
+    visited: &mut HashSet<DownNode<'a>>,
+    queue: &mut VecDeque<DownNode<'a>>,
+) {
+    for &sym_name in names {
+        let next = DownNode::Sym(dep_file, sym_name);
+        if visited.insert(next) {
+            queue.push_back(next);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_downward_barrel<'a>(
+    file_id: &'a str,
+    ident: &'a str,
+    node_map: &HashMap<&'a str, &'a IrNode>,
+    down_idx: &DownwardIndex<'a>,
+    blocked_files: Option<&HashSet<&str>>,
+    visited: &mut HashSet<DownNode<'a>>,
+    queue: &mut VecDeque<DownNode<'a>>,
+    reached_mods: &mut HashSet<&'a str>,
+) {
+    let Some(&node) = node_map.get(file_id) else {
+        return;
+    };
+    let forward_deps: &[String] = if !node.star_reexports.is_empty() {
+        &node.star_reexports
+    } else {
+        &node.deps
+    };
+    for dep in forward_deps {
+        if let Some((&dep_key, _)) = node_map.get_key_value(dep.as_str()) {
+            enqueue_downward_ident(
+                dep_key,
+                ident,
+                node_map,
+                down_idx,
+                blocked_files,
+                visited,
+                queue,
+                reached_mods,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_whole_file_target<'a>(
+    file_id: &'a str,
+    node: &'a IrNode,
+    node_map: &HashMap<&'a str, &'a IrNode>,
+    down_idx: &DownwardIndex<'a>,
+    blocked_files: Option<&HashSet<&str>>,
+    visited: &mut HashSet<DownNode<'a>>,
+    queue: &mut VecDeque<DownNode<'a>>,
+    reached_mods: &mut HashSet<&'a str>,
+) {
+    reached_mods.insert(file_id);
     for s in &node.symbols {
-        let seed = DownNode::Sym(file_id.to_string(), s.name.clone());
-        if visited.insert(seed.clone()) {
+        let seed = DownNode::Sym(file_id, s.name.as_str());
+        if visited.insert(seed) {
             queue.push_back(seed);
         }
     }
     for dep in &node.deps {
-        if blocked_files.is_some_and(|b| b.contains(dep.as_str())) {
+        let dep_str = dep.as_str();
+        if blocked_files.is_some_and(|b| b.contains(dep_str)) {
             continue;
         }
-        let Some(&dep_node) = node_map.get(dep.as_str()) else {
+        let Some(&dep_node) = node_map.get(dep_str) else {
             continue;
         };
         if dep_node.symbols.is_empty() && dep_node.star_reexports.is_empty() {
-            reached_mods.insert(dep.clone());
+            reached_mods.insert(dep_node.id.as_str());
             continue;
         }
         for ext in &node.top_level_external_refs {
             enqueue_downward_ident(
-                dep,
-                ext,
+                dep_node.id.as_str(),
+                ext.as_str(),
                 node_map,
+                down_idx,
                 blocked_files,
                 visited,
                 queue,
@@ -556,28 +727,34 @@ fn seed_whole_file_target(
     }
 }
 
-fn seed_requirement_targets(
+#[allow(clippy::too_many_arguments)]
+fn seed_requirement_targets<'a>(
     direct_targets: &[String],
-    node_map: &HashMap<&str, &IrNode>,
+    node_map: &HashMap<&'a str, &'a IrNode>,
+    down_idx: &DownwardIndex<'a>,
     blocked_files: Option<&HashSet<&str>>,
-    visited: &mut HashSet<DownNode>,
-    queue: &mut VecDeque<DownNode>,
-    reached_mods: &mut HashSet<String>,
+    visited: &mut HashSet<DownNode<'a>>,
+    queue: &mut VecDeque<DownNode<'a>>,
+    reached_mods: &mut HashSet<&'a str>,
 ) {
     for t in direct_targets {
         if let Some((f, s)) = t.split_once("::") {
-            if node_map.contains_key(f) {
-                reached_mods.insert(f.to_string());
-                let seed = DownNode::Sym(f.to_string(), s.to_string());
-                if visited.insert(seed.clone()) {
+            let Some((&file_key, _)) = node_map.get_key_value(f) else {
+                continue;
+            };
+            reached_mods.insert(file_key);
+            if let Some(&sym) = down_idx.sym_by_name.get(&(file_key, s)) {
+                let seed = DownNode::Sym(file_key, sym.name.as_str());
+                if visited.insert(seed) {
                     queue.push_back(seed);
                 }
             }
-        } else if let Some(&node) = node_map.get(t.as_str()) {
+        } else if let Some((&file_key, &node)) = node_map.get_key_value(t.as_str()) {
             seed_whole_file_target(
-                t,
+                file_key,
                 node,
                 node_map,
+                down_idx,
                 blocked_files,
                 visited,
                 queue,
@@ -587,19 +764,21 @@ fn seed_requirement_targets(
     }
 }
 
-fn collect_requirement_footprint(
+fn collect_requirement_footprint<'a>(
     direct_targets: &[String],
-    node_map: &HashMap<&str, &IrNode>,
+    node_map: &HashMap<&'a str, &'a IrNode>,
+    down_idx: &DownwardIndex<'a>,
     blocked_files: Option<&HashSet<&str>>,
 ) -> (Vec<String>, Vec<RequirementSymbolSummary>) {
-    let mut visited: HashSet<DownNode> = HashSet::new();
-    let mut queue: VecDeque<DownNode> = VecDeque::new();
-    let mut reached_mods: HashSet<String> = HashSet::new();
-    let mut reached_syms: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut visited: HashSet<DownNode<'a>> = HashSet::new();
+    let mut queue: VecDeque<DownNode<'a>> = VecDeque::new();
+    let mut reached_mods: HashSet<&'a str> = HashSet::new();
+    let mut reached_syms: HashMap<&'a str, HashSet<&'a str>> = HashMap::new();
 
     seed_requirement_targets(
         direct_targets,
         node_map,
+        down_idx,
         blocked_files,
         &mut visited,
         &mut queue,
@@ -609,9 +788,10 @@ fn collect_requirement_footprint(
     while let Some(cur) = queue.pop_front() {
         match cur {
             DownNode::Sym(f, s) => step_downward_symbol(
-                &f,
-                &s,
+                f,
+                s,
                 node_map,
+                down_idx,
                 blocked_files,
                 &mut visited,
                 &mut queue,
@@ -619,9 +799,10 @@ fn collect_requirement_footprint(
                 &mut reached_syms,
             ),
             DownNode::BarrelLookup(f, ident) => step_downward_barrel(
-                &f,
-                &ident,
+                f,
+                ident,
                 node_map,
+                down_idx,
                 blocked_files,
                 &mut visited,
                 &mut queue,
@@ -630,19 +811,19 @@ fn collect_requirement_footprint(
         }
     }
 
-    let mut modules: Vec<(String, u64)> = reached_mods
+    let mut modules: Vec<(&str, u64)> = reached_mods
         .into_iter()
-        .filter_map(|m| node_map.get(m.as_str()).map(|n| (m, n.impl_cost)))
+        .filter_map(|m| node_map.get(m).map(|n| (m, n.impl_cost)))
         .collect();
-    modules.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    modules.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
     let mut symbols: Vec<RequirementSymbolSummary> = Vec::new();
     for (mod_id, sym_names) in &reached_syms {
-        let Some(&node) = node_map.get(mod_id.as_str()) else {
+        let Some(&node) = node_map.get(mod_id) else {
             continue;
         };
         for s in &node.symbols {
-            if sym_names.contains(&s.name) {
+            if sym_names.contains(s.name.as_str()) {
                 symbols.push(RequirementSymbolSummary {
                     id: s.id.clone(),
                     kind: s.kind,
@@ -659,5 +840,8 @@ fn collect_requirement_footprint(
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    (modules.into_iter().map(|(m, _)| m).collect(), symbols)
+    (
+        modules.into_iter().map(|(m, _)| m.to_string()).collect(),
+        symbols,
+    )
 }

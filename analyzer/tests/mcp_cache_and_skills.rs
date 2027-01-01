@@ -40,6 +40,8 @@ fn mcp_server_handles_initialize_list_and_analyze() {
         &ComplexityMap {
             entry_points: vec!["main.py".to_string()],
             extra_entry_points: vec![],
+            test_paths: vec![],
+            projects: vec![],
             mappings: vec![TraceMapping {
                 target: "main.py::main".to_string(),
                 satisfies: vec!["app.main".to_string()],
@@ -56,7 +58,7 @@ fn mcp_server_handles_initialize_list_and_analyze() {
 
     let list = mcp::handle_request(json!(2), "tools/list", &json!({}));
     let tools = list.result.unwrap()["tools"].as_array().unwrap().len();
-    assert_eq!(tools, 12);
+    assert_eq!(tools, 13);
 
     let call = mcp::handle_request(
         json!(3),
@@ -187,6 +189,17 @@ fn binary_blake3_cache_hits_on_unchanged_and_reparses_only_edited_file() {
     let cfg_changed = run_cached_analysis(root, &spec, &map, &strict_policy, true).unwrap();
     assert_eq!(cfg_changed.cache_hit, CacheHitKind::Incremental);
     assert_eq!(cfg_changed.parsed_files, 0);
+
+    // 5. Running cached analysis on a subdirectory inside a configured parent must NOT
+    //    litter `<subdir>/.complexity/cache.cx`.
+    save_policy(root, &policy).unwrap();
+    let sub = root.join("src");
+    assert!(code_complexity_analyzer::cache::find_ancestor_config_root(&sub).is_some());
+    let _ = run_cached_analysis(&sub, &spec, &map, &policy, true).unwrap();
+    assert!(
+        !sub.join(".complexity").exists(),
+        "subdir run must not create stray nested .complexity/ directory"
+    );
 }
 
 #[test]
@@ -249,5 +262,232 @@ fn explain_cohesion_returns_full_cluster_members_and_skills_guides_are_bundled()
         .expect("expected cohesive module explanation");
     assert!(!cohesive.is_mixed);
     assert_eq!(cohesive.clusters.len(), 1);
+}
+
+#[test]
+fn framed_cache_defer_prune_and_focus_avoid_reanalysis_and_preserve_full_hit() {
+    use code_complexity_analyzer::cache::{CacheHitKind, run_cached_report_with_options};
+    use code_complexity_analyzer::config::{DeferredPriority, load_policy, save_map, save_policy};
+    use code_complexity_analyzer::engine::AnalyzeOptions;
+    use code_complexity_analyzer::policy_ops::{DeferRequest, defer_findings, prune_policy};
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/index.ts"),
+        "export function main(x: number) { if (x > 0) { return x + 1; } return 0; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/dead.ts"),
+        "export function obsolete(x: number) { if (x > 0) { return x * 2; } return 1; }\n",
+    )
+    .unwrap();
+
+    save_spec(root, &ComplexitySpec::default()).unwrap();
+    save_map(root, &ComplexityMap::default()).unwrap();
+    save_policy(root, &ComplexityPolicy::default()).unwrap();
+
+    let spec = resolve_spec(root, &ComplexitySpec::default()).unwrap();
+    let map = ComplexityMap::default();
+
+    // 1. Defer the dead module finding -> updates cache.cx with the post-defer report_hash
+    let deferred = defer_findings(
+        root,
+        DeferRequest {
+            bundle_id: "legacy".to_string(),
+            reason: "Cleanup next sprint".to_string(),
+            priority: DeferredPriority::P2,
+            expires: None,
+            owner: None,
+            matches: vec!["src/dead.ts".to_string()],
+            kinds: vec![],
+            req: None,
+            all: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(deferred.matched_findings, 1);
+
+    let policy = load_policy(root).unwrap();
+    // 2. Immediate default analyze after defer MUST be a FullHit (0 parsed, 0 detector re-runs)
+    let after_defer = run_cached_report_with_options(
+        root,
+        &spec,
+        &map,
+        &policy,
+        true,
+        AnalyzeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(after_defer.cache_hit, CacheHitKind::FullHit);
+    assert!(after_defer.report.passes_policy);
+    assert!(after_defer.report.deferred_savings > 0);
+
+    // 3. Focused view (`--focus legacy`) re-applies policy without touching default cache entry
+    let focused = run_cached_report_with_options(
+        root,
+        &spec,
+        &map,
+        &policy,
+        true,
+        AnalyzeOptions {
+            as_of: None,
+            focus_bundle: Some("legacy"),
+        },
+    )
+    .unwrap();
+    assert_eq!(focused.parsed_files, 0);
+    assert!(!focused.report.passes_policy);
+    assert!(focused.report.actionable_savings > 0);
+
+    // Default view STILL hits FullHit after `--focus`!
+    let still_full = run_cached_report_with_options(
+        root,
+        &spec,
+        &map,
+        &policy,
+        true,
+        AnalyzeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(still_full.cache_hit, CacheHitKind::FullHit);
+    assert!(still_full.report.passes_policy);
+
+    // 4. Delete dead file, run `cx policy prune` -> immediate check MUST be FullHit!
+    fs::remove_file(root.join("src/dead.ts")).unwrap();
+    let pruned = prune_policy(root).unwrap();
+    assert_eq!(pruned.pruned_findings, 1);
+    assert_eq!(pruned.removed_bundles, 1);
+
+    let policy_after_prune = load_policy(root).unwrap();
+    let after_prune = run_cached_report_with_options(
+        root,
+        &spec,
+        &map,
+        &policy_after_prune,
+        true,
+        AnalyzeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(after_prune.cache_hit, CacheHitKind::FullHit);
+    assert!(after_prune.report.passes_policy);
+    assert_eq!(after_prune.report.total_certified_savings, 0);
+}
+
+#[test]
+fn triage_report_clusters_dead_subtrees_readability_buckets_and_hotspots() {
+    use code_complexity_analyzer::config::{save_map, save_policy};
+    use code_complexity_analyzer::engine::{TriageOptions, build_triage_report};
+    use code_complexity_analyzer::ir::{AnomalyKind, TriageScope};
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("sdk/pkg")).unwrap();
+
+    fs::write(
+        root.join("src/index.ts"),
+        r#"
+export function main(a: boolean, b: boolean, c: boolean, d: boolean, e: boolean) {
+    let acc = 0;
+    for (let i = 0; i < 4; i++) {
+        if (a) {
+            if (b) {
+                if (c) {
+                    if (d) {
+                        if (e) { acc += i; }
+                    }
+                }
+            }
+        }
+    }
+    return acc;
+}
+"#,
+    )
+    .unwrap();
+
+    // 4 unrooted SDK files -> should trigger DeadSubtreeCluster anomaly on `sdk/pkg/`
+    for i in 1..=4 {
+        fs::write(
+            root.join(format!("sdk/pkg/mod{i}.ts")),
+            format!("export function fn{i}(x: number) {{ if (x > 0) {{ return x + {i}; }} return 0; }}\n"),
+        )
+        .unwrap();
+    }
+
+    save_spec(root, &ComplexitySpec::default()).unwrap();
+    save_map(
+        root,
+        &ComplexityMap {
+            entry_points: vec!["src/index.ts".to_string()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    save_policy(
+        root,
+        &ComplexityPolicy {
+            max_cognitive: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let spec = resolve_spec(root, &ComplexitySpec::default()).unwrap();
+    let map = code_complexity_analyzer::config::load_map(root).unwrap();
+    let policy = code_complexity_analyzer::config::load_policy(root).unwrap();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+    let triage = build_triage_report(&report, &policy, TriageOptions::default());
+
+    assert_eq!(triage.scope, TriageScope::Actionable);
+    assert!(
+        triage
+            .anomalies
+            .iter()
+            .any(|a| a.kind == AnomalyKind::DeadSubtreeCluster && a.target == "sdk/pkg/" && a.count == 4),
+        "expected DeadSubtreeCluster on sdk/pkg/, got: {:#?}",
+        triage.anomalies
+    );
+    assert_eq!(triage.readability.total, 1);
+    assert_eq!(triage.readability.prod, 1);
+    assert!(!triage.domino_order.is_empty());
+    assert!(
+        triage
+            .domain_matrix
+            .iter()
+            .any(|r| r.domain == "sdk" && r.dead_p0 == 4 && r.total == 4),
+        "expected sdk row in domain_matrix: {:#?}",
+        triage.domain_matrix
+    );
+    assert!(
+        triage
+            .domain_matrix
+            .iter()
+            .any(|r| r.domain == "src" && r.readability_p2 == 1 && r.total == 1),
+        "expected src row in domain_matrix: {:#?}",
+        triage.domain_matrix
+    );
+
+    // Also verify MCP `triage_findings` tool works end-to-end
+    let mcp_resp = mcp::handle_request(
+        json!(99),
+        "tools/call",
+        &json!({
+            "name": "triage_findings",
+            "arguments": { "path": root.display().to_string() }
+        }),
+    );
+    assert!(mcp_resp.error.is_none());
+    let text = mcp_resp.result.unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(text.contains("\"dead_subtree_cluster\""));
+    assert!(text.contains("\"domain_matrix\""));
+    assert!(text.contains("\"sdk/pkg/\""));
 }
 

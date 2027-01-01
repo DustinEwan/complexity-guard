@@ -21,6 +21,9 @@ pub struct TraceReport {
     /// Direct callers that do not reach any active requirement in `spec.yaml`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unattributed_callers: Vec<String>,
+    /// Exact AST-verified test callers (`file::test_fn` or `test_file`) referencing this target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_callers: Vec<String>,
 }
 
 /// A single matched symbol from `cx query <pattern>` with callees and requirement-grouped caller paths.
@@ -37,6 +40,8 @@ pub struct SymbolQueryMatch {
     pub requirements: Vec<RequirementAttribution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unattributed_callers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_callers: Vec<String>,
 }
 
 /// Output of `cx query --target <pat> [--req <pat>]`: symbol matches + requirement-grouped traces.

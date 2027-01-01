@@ -13,20 +13,21 @@ Detailed guides ship inside the `cx` binary so they always match your installed 
 
 ```bash
 cx skills              # list all bundled guides
-cx skills overview     # mental model, all 10 MCP tools & CLI commands, day-to-day workflow
+cx skills overview     # mental model, all 13 MCP tools & CLI commands, day-to-day workflow
 cx skills specs        # .complexity/{spec,map,policy}.yaml schema, domain naming, packs, delegation
-cx skills findings     # how to diagnose & fix every finding kind (with explain-boundary / explain-cohesion)
-cx skills brownfield   # step-by-step playbook for adopting cx and clearing debt on existing repos
+cx skills findings     # exact decision trees & fix recipes for every finding kind
+cx skills brownfield   # step-by-step procedure for adopting cx and burning down legacy debt
 cx skills --all        # print every guide at once
 ```
 
-- **Adopting `cx` on an existing repo or clearing a large debt backlog?** Run `cx skills brownfield` and `cx skills specs` first.
-- **Fixing specific `cx analyze` findings?** Run `cx skills findings` (and `cx explain-cohesion <target>` / `cx explain-boundary <node_id>` to inspect details directly).
-- **Day-to-day feature work in a repo that already has `.complexity/`?** Run `cx skills overview`.
+- **Setting up `cx` or clearing a brownfield backlog?** Run `cx skills brownfield` and `cx skills specs` first.
+- **Fixing `cx analyze` findings?** Run `cx skills findings`.
+- **Day-to-day feature work in a configured repo?** Run `cx skills overview`.
 
-## Hard Rules (Always Apply)
+## Non-Negotiable Rules (Always Apply)
 
-1. **Bootstrap before refactoring:** If `.complexity/spec.yaml` is missing, bootstrap `.complexity/{spec,map,policy}.yaml` first and add `.complexity/cache.cx` to `.gitignore` — never delete `.complexity/` or run `cx` purely as a spec-free linter.
-2. **Never game structural checks:** Do not write `/tmp/` AST-shredding scripts, split classes via inheritance chains, manufacture pass-through re-export barrels, or add dummy child requirements.
-3. **Never silently waive debt:** Only call `policy_waive` or `policy_ratchet` with explicit user approval, and never bypass `--check` or raise caps silently.
-4. **Use built-in diagnostics:** Use `cx explain-cohesion <target>` to inspect full cluster memberships and `cx explain-boundary <node_id>` for port/wrapper verdicts — never guess from truncated summaries.
+1. **Always run `cx` from the repo root:** Never run `cx analyze <subdir>` inside an already-configured repo — use `cx analyze . --focus <bundle>` or `cx query --target <subdir>/**`. Never delete `.complexity/` or `.complexity/cache.cx`.
+2. **Use `cx` for all graph, caller, and complexity lookups:** Use `cx triage` (histograms, Domain × Class Matrix, config anomalies, batching hotspots), `cx query --target` / `--req`, `cx trace` (production requirements + exact AST test callers), `cx explain-cohesion`, and `cx explain-boundary`. Do not fall back to `rg` to trace symbols or test callers.
+3. **Never swarm and always brief subagents:** Work sequentially (or max 1–2 disjoint leaf workers, never 4–8 concurrent edit/test agents). Subagents do NOT inherit skill context — every delegated prompt MUST include the Subagent Brief from `cx skills brownfield`.
+4. **Never game structural checks:** No `/tmp/` AST-shredding scripts, no inheritance-chain class splits, no pass-through re-export barrels, no dummy child requirements, and no silently narrowing the gate to a tiny package.
+5. **Never silently waive debt:** Permanent `accepted:` waivers (`cx policy waive`) and cap changes require explicit user approval. Never bypass `--check`.

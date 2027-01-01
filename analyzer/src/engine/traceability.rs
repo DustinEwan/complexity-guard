@@ -79,6 +79,7 @@ pub(crate) fn detect_orphaned_mappings(
         return;
     }
     detect_orphaned_delegations(spec, map, accepted_ids, confidence, findings);
+    detect_orphaned_project_scopes(working, spec, map, accepted_ids, confidence, findings);
 
     let delegated_ids = map.delegated_ids();
     let work_map: HashMap<&str, &IrNode> =
@@ -156,6 +157,73 @@ fn estimate_target_savings(target: &str, work_map: &HashMap<&str, &IrNode>) -> u
         n.impl_cost
     } else {
         5
+    }
+}
+
+fn detect_orphaned_project_scopes(
+    working: &ComplexityIr,
+    spec: &ResolvedSpec,
+    map: &ComplexityMap,
+    accepted_ids: &HashSet<&str>,
+    confidence: Confidence,
+    findings: &mut Vec<CertifiedFinding>,
+) {
+    if map.projects.is_empty() {
+        return;
+    }
+    let delegated_ids = map.delegated_ids();
+    for scope in map.flattened_projects() {
+        let has_nodes = working
+            .nodes
+            .iter()
+            .any(|n| crate::config::scope_contains_file(&scope.path, &n.id));
+        if !has_nodes {
+            let fid = format!("orphaned-project:{}", scope.path);
+            findings.push(CertifiedFinding {
+                accepted: accepted_ids.contains(fid.as_str()),
+                id: fid,
+                kind: FindingKind::OrphanedRequirement,
+                node_id: scope.path.clone(),
+                savings: 1,
+                confidence,
+                reason: format!(
+                    "Project scope '{}' in map.yaml matches zero production files.",
+                    scope.path
+                ),
+            });
+            continue;
+        }
+        for req_id in &scope.satisfies {
+            if delegated_ids.contains(req_id.as_str()) {
+                let fid = format!("delegated-conflict:{}::{req_id}", scope.path);
+                findings.push(CertifiedFinding {
+                    accepted: accepted_ids.contains(fid.as_str()),
+                    id: fid,
+                    kind: FindingKind::OrphanedRequirement,
+                    node_id: scope.path.clone(),
+                    savings: 1,
+                    confidence,
+                    reason: format!(
+                        "Project '{}' claims requirement '{}' which is declared delegated in map.yaml (mutually exclusive).",
+                        scope.path, req_id
+                    ),
+                });
+            } else if !spec.requirements.contains_key(req_id) {
+                let fid = format!("orphaned-req:{}::{req_id}", scope.path);
+                findings.push(CertifiedFinding {
+                    accepted: accepted_ids.contains(fid.as_str()),
+                    id: fid,
+                    kind: FindingKind::OrphanedRequirement,
+                    node_id: scope.path.clone(),
+                    savings: 1,
+                    confidence,
+                    reason: format!(
+                        "Project '{}' references unknown or retired requirement '{}' in satisfies.",
+                        scope.path, req_id
+                    ),
+                });
+            }
+        }
     }
 }
 

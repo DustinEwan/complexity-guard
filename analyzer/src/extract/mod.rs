@@ -1,39 +1,76 @@
 pub mod ast_util;
+pub(crate) mod boundary;
 pub mod git;
 pub mod go;
 pub mod metrics;
 pub mod python;
 pub mod rust;
-mod scan;
+pub(crate) mod scan;
 pub mod symbols;
 pub mod typescript;
 
 pub use metrics::ExtractedModule;
 
-use crate::cache::RepoCache;
-use crate::config::{ComplexityMap, ResolvedSpec, glob_matches, target_matches_file};
+use crate::cache::{FileStamp, RepoCache};
+use crate::config::{
+    ComplexityMap, ResolvedProjectScope, ResolvedSpec, deepest_project_index, target_matches_file,
+};
+use crate::extract::boundary::{infer_boundary_mode, infer_roots};
 use crate::extract::git::GitSignals;
 use crate::extract::go::project::GoProject;
-use crate::extract::go::resolve::{GoPackageIndex, is_internal_go_path};
-use crate::extract::python::{
-    collect_python_imported_symbols, is_top_level_python_pkg_init, resolve_python_import,
-};
+use crate::extract::go::resolve::GoPackageIndex;
+use crate::extract::python::resolve::{PythonPackageIndex, resolve_python_import};
 use crate::extract::rust::resolve::{
     collect_rust_descendant_refs, detect_rust_crate_name, resolve_rust_import,
 };
 use crate::extract::scan::{
     extract_uncached_parallel, is_test_code_file, is_test_root_file, parallel_map_ordered,
-    scan_and_extract_incremental, walk_repo_files,
+    scan_and_extract_incremental, verify_stamps_unchanged, walk_repo_files,
 };
 use crate::extract::typescript::project::TsProject;
 use crate::extract::typescript::resolve_ts_import;
-use crate::ir::{
-    BoundaryMode, ComplexityIr, Confidence, IR_SCHEMA_VERSION, IrNode, Language, ProtectedAspect,
-};
+use crate::ir::{ComplexityIr, Confidence, IR_SCHEMA_VERSION, IrNode, Language, ProtectedAspect};
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub(crate) struct RepoWalk {
+    pub canonical_root: PathBuf,
+    pub candidates: Vec<(String, PathBuf)>,
+    pub manifests: BTreeMap<String, String>,
+    pub ops_cost: u64,
+    pub ignored_files: usize,
+}
+
+pub(crate) fn walk_repo(repo_root: &Path) -> RepoWalk {
+    let canonical_root = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    let (candidates, manifests, ops_cost, ignored_files) = walk_repo_files(&canonical_root);
+    RepoWalk {
+        canonical_root,
+        candidates,
+        manifests,
+        ops_cost,
+        ignored_files,
+    }
+}
+
+pub(crate) fn verify_walk_unchanged(
+    walk: &RepoWalk,
+    cfg_hash: &str,
+    stamps: &BTreeMap<String, FileStamp>,
+    saved_at_secs: i64,
+) -> Option<String> {
+    verify_stamps_unchanged(
+        &walk.candidates,
+        &walk.manifests,
+        walk.ops_cost,
+        cfg_hash,
+        stamps,
+        saved_at_secs,
+    )
+}
 
 pub struct IncrementalExtractOutcome {
     pub full_hit: bool,
@@ -76,15 +113,15 @@ fn apply_spec_mappings(
     id: &str,
     spec: &ResolvedSpec,
     map: &ComplexityMap,
+    project_scopes: &[ResolvedProjectScope],
     delegated_ids: &HashSet<&str>,
     protected: &mut BTreeSet<ProtectedAspect>,
     volatility: &mut u64,
 ) {
-    for mapping in &map.mappings {
-        if !target_matches_file(&mapping.target, id) {
-            continue;
-        }
-        for req_id in &mapping.satisfies {
+    let apply_reqs = |reqs: &[String],
+                      protected: &mut BTreeSet<ProtectedAspect>,
+                      volatility: &mut u64| {
+        for req_id in reqs {
             if delegated_ids.contains(req_id.as_str()) {
                 continue;
             }
@@ -95,24 +132,40 @@ fn apply_spec_mappings(
                 }
             }
         }
+    };
+    for mapping in &map.mappings {
+        if target_matches_file(&mapping.target, id) {
+            apply_reqs(&mapping.satisfies, protected, volatility);
+        }
+    }
+    if let Some(idx) = deepest_project_index(project_scopes, id) {
+        let scope = &project_scopes[idx];
+        apply_reqs(&scope.satisfies, protected, volatility);
+        for mapping in &scope.mappings {
+            if target_matches_file(&mapping.target, id) {
+                apply_reqs(&mapping.satisfies, protected, volatility);
+            }
+        }
     }
 }
 
-/// Incremental extraction backed by a `RepoCache` (per-file BLAKE3 + Git HEAD + composite hash).
-pub fn extract_repo_incremental(
-    repo_root: &Path,
+/// Incremental extraction backed by a `RepoCache` (per-file BLAKE3 + Git HEAD + composite hash)
+/// reusing a pre-computed `RepoWalk`.
+pub(crate) fn extract_repo_incremental_from_walk(
+    walk: &RepoWalk,
     spec: &ResolvedSpec,
     map: &ComplexityMap,
     cache: &mut RepoCache,
     cfg_hash: &str,
     head_sha: Option<String>,
 ) -> Result<IncrementalExtractOutcome> {
-    let canonical_root = repo_root
-        .canonicalize()
-        .unwrap_or_else(|_| repo_root.to_path_buf());
-    let (candidates, manifests, ops_cost, ignored_files) = walk_repo_files(&canonical_root);
-    let (composite_hash, parsed_files, total_files) =
-        scan_and_extract_incremental(&candidates, &manifests, ops_cost, cfg_hash, cache)?;
+    let (composite_hash, parsed_files, total_files) = scan_and_extract_incremental(
+        &walk.candidates,
+        &walk.manifests,
+        walk.ops_cost,
+        cfg_hash,
+        cache,
+    )?;
 
     if cache.composite_hash.as_deref() == Some(composite_hash.as_str()) {
         if let Some(ir) = cache.ir.clone() {
@@ -129,7 +182,7 @@ pub fn extract_repo_incremental(
     let git_signals = if head_sha.is_some() && cache.git_head == head_sha {
         cache.git_signals.clone()
     } else {
-        let fresh = GitSignals::collect(&canonical_root, 200);
+        let fresh = GitSignals::collect(&walk.canonical_root, 200);
         cache.git_head = head_sha;
         cache.git_signals = fresh.clone();
         fresh
@@ -141,10 +194,10 @@ pub fn extract_repo_incremental(
         .map(|(k, v)| (k.as_str(), &v.module))
         .collect();
     let ir = build_ir(
-        &canonical_root,
+        &walk.canonical_root,
         &extracted_refs,
-        ops_cost,
-        ignored_files,
+        walk.ops_cost,
+        walk.ignored_files,
         &git_signals,
         spec,
         map,
@@ -212,6 +265,38 @@ pub fn extract_repo_at_ref(
     ))
 }
 
+fn go_testing_helper_packages<'a>(
+    extracted: &BTreeMap<&'a str, &'a ExtractedModule>,
+) -> HashSet<(&'a str, &'a str)> {
+    let mut pkgs: HashSet<(&'a str, &'a str)> = HashSet::new();
+    for (&id, &m) in extracted {
+        if m.language != Language::Go || is_test_code_file(id) {
+            continue;
+        }
+        if m.raw_imports.iter().any(|r| r == "testing") {
+            let dir = id.rsplit_once('/').map_or("", |(d, _)| d);
+            if let Some(pkg) = m.package_name.as_deref() {
+                pkgs.insert((dir, pkg));
+            }
+        }
+    }
+    pkgs
+}
+
+fn is_go_testing_helper(
+    id: &str,
+    m: &ExtractedModule,
+    go_testing_pkgs: &HashSet<(&str, &str)>,
+) -> bool {
+    if m.language != Language::Go || go_testing_pkgs.is_empty() {
+        return false;
+    }
+    let dir = id.rsplit_once('/').map_or("", |(d, _)| d);
+    m.package_name
+        .as_deref()
+        .is_some_and(|pkg| go_testing_pkgs.contains(&(dir, pkg)))
+}
+
 fn build_ir<'a>(
     canonical_root: &Path,
     extracted: &BTreeMap<&'a str, &'a ExtractedModule>,
@@ -221,10 +306,14 @@ fn build_ir<'a>(
     spec: &ResolvedSpec,
     map: &ComplexityMap,
 ) -> ComplexityIr {
+    let go_testing_pkgs = go_testing_helper_packages(extracted);
     let mut prod_extracted: BTreeMap<&'a str, &'a ExtractedModule> = BTreeMap::new();
     let mut test_extracted: BTreeMap<&'a str, &'a ExtractedModule> = BTreeMap::new();
     for (&id, &m) in extracted {
-        if is_test_code_file(id) {
+        if is_test_code_file(id)
+            || is_go_testing_helper(id, m, &go_testing_pkgs)
+            || map.matches_test_path(id)
+        {
             test_extracted.insert(id, m);
         } else {
             prod_extracted.insert(id, m);
@@ -238,7 +327,8 @@ fn build_ir<'a>(
     let go_project = GoProject::load(canonical_root, &all_ids);
     let go_index_prod = GoPackageIndex::build(&prod_extracted);
     let go_index_all = GoPackageIndex::build(extracted);
-    let py_imported_syms_prod = collect_python_imported_symbols(&prod_extracted);
+    let py_index_prod = PythonPackageIndex::build(&prod_extracted);
+    let project_scopes = map.flattened_projects();
     let delegated_ids = map.delegated_ids();
 
     let prod_list: Vec<(&'a str, &'a ExtractedModule)> =
@@ -253,10 +343,11 @@ fn build_ir<'a>(
             &ts_project,
             &go_project,
             &go_index_prod,
-            &py_imported_syms_prod,
+            &py_index_prod,
             git_signals,
             spec,
             map,
+            &project_scopes,
             &delegated_ids,
         )
     });
@@ -282,11 +373,19 @@ fn build_ir<'a>(
         git_signals,
         spec,
         map,
+        &project_scopes,
         &delegated_ids,
     );
 
     let boundary_mode = infer_boundary_mode(canonical_root, &prod_extracted, spec);
-    let roots = infer_roots(&prod_extracted, &nodes, map, boundary_mode, &ts_project);
+    let roots = infer_roots(
+        &prod_extracted,
+        &nodes,
+        map,
+        &project_scopes,
+        boundary_mode,
+        &ts_project,
+    );
 
     ComplexityIr {
         schema_version: IR_SCHEMA_VERSION.to_string(),
@@ -312,10 +411,11 @@ fn build_single_node<'a>(
     ts_project: &TsProject,
     go_project: &GoProject,
     go_index: &GoPackageIndex<'_>,
-    py_imported_syms: &BTreeSet<String>,
+    py_index: &PythonPackageIndex,
     git_signals: &GitSignals,
     spec: &ResolvedSpec,
     map: &ComplexityMap,
+    project_scopes: &[ResolvedProjectScope],
     delegated_ids: &HashSet<&str>,
 ) -> IrNode {
     let import_deps: BTreeSet<String> = if m.raw_imports.is_empty() {
@@ -414,16 +514,19 @@ fn build_single_node<'a>(
     let mut volatility = git_signals.volatility_for(id);
     let leaky = m.is_reexport_barrel || git_signals.is_leaky(id, &deps);
     let mut protected: BTreeSet<ProtectedAspect> = m.protected_aspects.iter().copied().collect();
-    apply_spec_mappings(id, spec, map, delegated_ids, &mut protected, &mut volatility);
+    apply_spec_mappings(
+        id,
+        spec,
+        map,
+        project_scopes,
+        delegated_ids,
+        &mut protected,
+        &mut volatility,
+    );
 
     let mut top_level_refs = m.top_level_refs.clone();
     if m.language == Language::Python {
-        top_level_refs.extend(
-            m.symbols
-                .iter()
-                .filter(|s| py_imported_syms.contains(&s.name))
-                .map(|s| s.name.clone()),
-        );
+        top_level_refs.extend(py_index.referenced_symbols(id, m));
     } else if m.language == Language::Rust {
         top_level_refs.extend(collect_rust_descendant_refs(id, m, scope_extracted));
     } else if m.language == Language::Go {
@@ -470,9 +573,10 @@ fn build_test_stratum<'a>(
     git_signals: &GitSignals,
     spec: &ResolvedSpec,
     map: &ComplexityMap,
+    project_scopes: &[ResolvedProjectScope],
     delegated_ids: &HashSet<&str>,
 ) -> (Vec<IrNode>, Vec<String>) {
-    let empty_py = BTreeSet::new();
+    let empty_py = PythonPackageIndex::default();
     let test_list: Vec<(&'a str, &'a ExtractedModule)> =
         test_extracted.iter().map(|(&id, &m)| (id, m)).collect();
     let test_roots: Vec<String> = test_list
@@ -494,6 +598,7 @@ fn build_test_stratum<'a>(
             git_signals,
             spec,
             map,
+            project_scopes,
             delegated_ids,
         )
     });
@@ -612,161 +717,3 @@ fn compute_barrel_pass_through<'a>(
         .fold(0u64, |a, b| a.saturating_add(b))
 }
 
-fn infer_boundary_mode<'a>(
-    repo_root: &Path,
-    extracted: &BTreeMap<&'a str, &'a ExtractedModule>,
-    spec: &ResolvedSpec,
-) -> BoundaryMode {
-    if let Some(explicit) = spec.boundary_mode {
-        return explicit;
-    }
-
-    if repo_root.join("Cargo.toml").exists() {
-        let has_lib = extracted.contains_key("src/lib.rs");
-        let has_main = extracted.contains_key("src/main.rs");
-        if has_lib && !has_main {
-            return BoundaryMode::OpenWorld;
-        }
-        return BoundaryMode::ClosedWorld;
-    }
-
-    if let Ok(pkg_raw) = fs::read_to_string(repo_root.join("package.json")) {
-        if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&pkg_raw) {
-            let has_exports = pkg.get("exports").is_some() || pkg.get("main").is_some();
-            let has_bin = pkg.get("bin").is_some();
-            if has_exports && !has_bin {
-                return BoundaryMode::OpenWorld;
-            }
-        }
-    }
-
-    if repo_root.join("pyproject.toml").exists() || repo_root.join("setup.py").exists() {
-        let has_pkg_init = extracted.keys().any(|&k| is_top_level_python_pkg_init(k));
-        let has_main = extracted
-            .keys()
-            .any(|&k| k == "main.py" || k.ends_with("/__main__.py"));
-        if has_pkg_init && !has_main {
-            return BoundaryMode::OpenWorld;
-        }
-    }
-
-    if repo_root.join("go.mod").exists() {
-        let has_go_main = extracted
-            .values()
-            .any(|m| m.language == Language::Go && m.is_entrypoint_hint);
-        if !has_go_main {
-            return BoundaryMode::OpenWorld;
-        }
-        return BoundaryMode::ClosedWorld;
-    }
-
-    BoundaryMode::ClosedWorld
-}
-
-fn is_open_world_root(n: &IrNode) -> bool {
-    let file = Path::new(&n.id)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    match n.language {
-        Language::Python => is_top_level_python_pkg_init(&n.id) || !file.starts_with('_'),
-        Language::Rust => matches!(file, "lib.rs" | "main.rs"),
-        Language::Typescript => matches!(file, "index.ts" | "index.tsx"),
-        Language::Go => !is_internal_go_path(&n.id) && n.symbols.iter().any(|s| s.exported),
-    }
-}
-
-fn is_closed_world_entrypoint(id: &str, m: &ExtractedModule, ts_project: &TsProject) -> bool {
-    let file = Path::new(id)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    m.is_entrypoint_hint
-        || ts_project.is_framework_entrypoint(id)
-        || matches!(
-            file,
-            "main.rs"
-                | "lib.rs"
-                | "index.ts"
-                | "index.tsx"
-                | "main.ts"
-                | "app.ts"
-                | "server.ts"
-                | "cli.ts"
-                | "main.py"
-                | "__main__.py"
-                | "app.py"
-        )
-        || is_top_level_python_pkg_init(id)
-}
-
-fn zero_in_degree_roots(nodes: &[IrNode]) -> Vec<String> {
-    let referenced: BTreeSet<&str> = nodes
-        .iter()
-        .flat_map(|n| n.deps.iter().map(String::as_str))
-        .collect();
-    nodes
-        .iter()
-        .filter(|n| !referenced.contains(n.id.as_str()))
-        .map(|n| n.id.clone())
-        .collect()
-}
-
-fn expand_entry_patterns(patterns: &[String], all_ids: &BTreeSet<&str>) -> BTreeSet<String> {
-    let mut matched = BTreeSet::new();
-    for pat in patterns {
-        if pat.contains('*') {
-            for &id in all_ids {
-                if glob_matches(pat, id) {
-                    matched.insert(id.to_string());
-                }
-            }
-        } else if all_ids.contains(pat.as_str()) {
-            matched.insert(pat.clone());
-        }
-    }
-    matched
-}
-
-fn infer_roots<'a>(
-    extracted: &BTreeMap<&'a str, &'a ExtractedModule>,
-    nodes: &[IrNode],
-    map: &ComplexityMap,
-    boundary_mode: BoundaryMode,
-    ts_project: &TsProject,
-) -> Vec<String> {
-    let all_ids: BTreeSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
-
-    if !map.entry_points.is_empty() {
-        let explicit = expand_entry_patterns(&map.entry_points, &all_ids);
-        if !explicit.is_empty() {
-            return explicit.into_iter().collect();
-        }
-    }
-
-    let extra = expand_entry_patterns(&map.extra_entry_points, &all_ids);
-
-    if boundary_mode == BoundaryMode::OpenWorld {
-        let mut open_roots: BTreeSet<String> = nodes
-            .iter()
-            .filter(|n| is_open_world_root(n))
-            .map(|n| n.id.clone())
-            .collect();
-        open_roots.extend(extra.clone());
-        if !open_roots.is_empty() {
-            return open_roots.into_iter().collect();
-        }
-    }
-
-    let mut closed_roots: BTreeSet<String> = extracted
-        .iter()
-        .filter(|&(&id, &m)| is_closed_world_entrypoint(id, m, ts_project))
-        .map(|(&id, _)| id.to_string())
-        .collect();
-    closed_roots.extend(extra);
-    if !closed_roots.is_empty() {
-        return closed_roots.into_iter().collect();
-    }
-
-    zero_in_degree_roots(nodes)
-}

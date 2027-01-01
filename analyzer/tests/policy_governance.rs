@@ -149,8 +149,13 @@ fn complexityignore_excludes_generated_files_and_reports_ignored_count() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     fs::create_dir_all(root.join("src/generated")).unwrap();
+    fs::create_dir_all(root.join("third_party")).unwrap();
 
-    fs::write(root.join(".complexityignore"), "# Generated protobufs\nsrc/generated/**\n").unwrap();
+    fs::write(
+        root.join(".complexityignore"),
+        "# Generated protobufs & vendored files (bare, leading-slash, and basename patterns)\nsrc/generated/**\n/third_party/**\n*_generated.ts\n",
+    )
+    .unwrap();
     fs::write(
         root.join("src/index.ts"),
         "export function main() { return 42; }\n",
@@ -161,6 +166,16 @@ fn complexityignore_excludes_generated_files_and_reports_ignored_count() {
         "export function generatedDead(a: boolean, b: boolean) { if (a) { if (b) { return 1; } } return 0; }\n",
     )
     .unwrap();
+    fs::write(
+        root.join("src/models_generated.ts"),
+        "export function nestedGenDead(a: boolean) { if (a) { return 1; } return 0; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("third_party/lib.ts"),
+        "export function vendoredDead(a: boolean) { if (a) { return 1; } return 0; }\n",
+    )
+    .unwrap();
 
     let spec = ResolvedSpec::default();
     let map = ComplexityMap::default();
@@ -168,7 +183,7 @@ fn complexityignore_excludes_generated_files_and_reports_ignored_count() {
     let ir = extract_repo(root, &spec, &map).unwrap();
     let report = engine::analyze(&ir, &spec, &map, &policy);
 
-    assert_eq!(report.ignored_files, 1);
+    assert_eq!(report.ignored_files, 3);
     assert_eq!(report.node_count, 1);
     assert!(report.passes_policy);
     assert!(report.findings.is_empty());
@@ -295,12 +310,35 @@ fn scheduled_deferment_bundles_enforce_expiry_focus_three_way_conservation_and_p
     assert_eq!(expired.expired_bundles, vec!["billing-cleanup".to_string()]);
     assert!(expired.actionable_savings > 0);
 
-    // 4. Fix deadBilling.ts and run `policy_ops::prune_policy`: billing-cleanup removed!
+    // 4. Reject combining `--all` with scoped filters (`--match`/`--kind`/`--req`)
+    let err = policy_ops::defer_findings(
+        root,
+        policy_ops::DeferRequest {
+            bundle_id: "bad-combo".to_string(),
+            reason: "Should fail".to_string(),
+            priority: DeferredPriority::P2,
+            expires: None,
+            owner: None,
+            matches: vec!["src/billing/**".to_string()],
+            kinds: vec![],
+            req: None,
+            all: true,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("--all cannot be combined"), "unexpected error: {err}");
+
+    // 5. Fix deadBilling.ts and run `policy_ops::prune_policy`: billing-cleanup removed!
     fs::remove_file(root.join("src/billing/deadBilling.ts")).unwrap();
     let pruned = policy_ops::prune_policy(root).unwrap();
     assert_eq!(pruned.pruned_findings, 1);
     assert_eq!(pruned.removed_bundles, 1);
     assert_eq!(pruned.remaining_bundles, 1);
+    assert!(
+        code_complexity_analyzer::cache::cache_path(root).exists(),
+        "policy defer/prune should populate and reuse .complexity/cache.cx"
+    );
 
     let after_policy = load_policy(root).unwrap();
     let after_ir = extract_repo(root, &spec, &map).unwrap();

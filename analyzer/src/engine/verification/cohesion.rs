@@ -33,9 +33,12 @@ pub(crate) fn detect_mixed_responsibility_test_directories(
         }
     }
 
+    // Co-located test directories (e.g. Go `package foo` with `*_test.go` alongside `*.go`)
+    // are governed by their production package directory layout, not standalone test directories.
+    let prod_dirs: HashSet<String> = ir.nodes.iter().map(|n| parent_dir(&n.id)).collect();
     let dirs: Vec<(String, Vec<&IrNode>)> = by_dir
         .into_iter()
-        .filter(|(_, tests)| tests.len() >= 2)
+        .filter(|(dir, tests)| tests.len() >= 2 && !prod_dirs.contains(dir))
         .collect();
     let results = parallel_map_ordered(&dirs, |(dir, dir_tests)| {
         let (pg, eff_subjects) =

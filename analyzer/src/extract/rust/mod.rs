@@ -179,7 +179,37 @@ fn visit_rust_type_id(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {
 }
 
 fn is_rust_test_attr(attr: &str) -> bool {
-    attr.contains("cfg(test)") || attr.contains("#[test]") || attr.contains("::test]")
+    if attr.contains("#[test]") || attr.contains("::test]") {
+        return true;
+    }
+    if !attr.contains("cfg(") || attr.contains("not(test)") {
+        return false;
+    }
+    has_unquoted_ident(attr, "test")
+}
+
+fn has_unquoted_ident(s: &str, ident: &str) -> bool {
+    let mut in_str = false;
+    let mut token = String::new();
+    for ch in s.chars() {
+        if ch == '"' {
+            in_str = !in_str;
+            token.clear();
+            continue;
+        }
+        if in_str {
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            token.push(ch);
+        } else {
+            if token == ident {
+                return true;
+            }
+            token.clear();
+        }
+    }
+    token == ident
 }
 
 fn collect_rust_symbols(

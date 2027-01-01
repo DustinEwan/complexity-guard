@@ -15,6 +15,8 @@ mappings:
     satisfies: [cx.certified-engine.cohesion]
   - target: src/ir/query.rs
     satisfies: [cx.certified-engine.query-trace]
+  - target: src/ir/triage.rs
+    satisfies: [cx.certified-engine.triage]
 
   # Config & packs
   - target: src/config/mod.rs
@@ -28,6 +30,8 @@ mappings:
 
   # Vertically sliced IR extractors (parent owns cross-cutting mod.rs + metrics.rs)
   - target: src/extract/mod.rs
+    satisfies: [cx.extract-ir]
+  - target: src/extract/boundary.rs
     satisfies: [cx.extract-ir]
   - target: src/extract/scan.rs
     satisfies: [cx.extract-ir]
@@ -49,7 +53,9 @@ mappings:
     satisfies: [cx.extract-ir.rust]
   - target: src/extract/rust/resolve.rs
     satisfies: [cx.extract-ir.rust]
-  - target: src/extract/python.rs
+  - target: src/extract/python/mod.rs
+    satisfies: [cx.extract-ir.python]
+  - target: src/extract/python/resolve.rs
     satisfies: [cx.extract-ir.python]
   - target: src/extract/go/mod.rs
     satisfies: [cx.extract-ir.go]
@@ -85,12 +91,16 @@ mappings:
     satisfies: [cx.certified-engine.layout]
   - target: src/engine/layout/relocate.rs
     satisfies: [cx.certified-engine.layout]
-  - target: src/engine/trace.rs
+  - target: src/engine/trace/mod.rs
+    satisfies: [cx.certified-engine.query-trace]
+  - target: src/engine/trace/symbol.rs
     satisfies: [cx.certified-engine.query-trace]
   - target: src/engine/query/mod.rs
     satisfies: [cx.certified-engine.query-trace]
   - target: src/engine/query/req.rs
     satisfies: [cx.certified-engine.query-trace]
+  - target: src/engine/triage.rs
+    satisfies: [cx.certified-engine.triage]
   - target: src/lean_verify.rs
     satisfies: [cx.certified-engine.lean-verify]
   - target: src/engine/verification/mod.rs
@@ -104,6 +114,8 @@ mappings:
   - target: src/main.rs
     satisfies: [cx.cli-mcp-surface.cli]
   - target: src/cli_format.rs
+    satisfies: [cx.cli-mcp-surface.cli]
+  - target: src/cli_triage_format.rs
     satisfies: [cx.cli-mcp-surface.cli]
   - target: src/skills.rs
     satisfies: [cx.cli-mcp-surface.cli]
