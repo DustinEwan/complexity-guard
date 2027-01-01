@@ -34,16 +34,17 @@ Run **`cx triage .`** from the repo root (never `cx analyze <subdir>` and never 
    - Generated / vendored code → add to `.complexityignore`.
    - Genuinely abandoned dead subtree → leave it to delete during burn-down.
 2. **`[OUTLIER-FILE]` readability spikes** (single file with 8+ readability findings): verify it is not generated/vendored (e.g., protobuf, OpenAPI, unicode tables, parser tables) → add generated files to `.complexityignore` rather than hand-refactoring them.
-3. **Traceability config errors** (`unmapped_requirement`, `unmapped_target`, `unmapped_symbol`, `orphan_mapping`): drive these to **zero** by refining `map.yaml` and splitting overly broad `mixed_responsibility_requirement` entries into natural dot-delimited children.
-4. **Re-run `cx triage .`** to verify that the config anomalies and their cascading `orphaned_test` findings cleared **before** building the matrix or creating deferred bundles.
+3. **Third-party attribution audit (in-tree ports & vendored codecs/parsers):** Check `NOTICE`, `THIRD_PARTY_NOTICES*`, and non-author `SPDX-FileCopyrightText` / upstream-port license headers for in-tree ports of third-party libraries (e.g., ported codecs, parsers, or formatters). List any discovered third-party ports for explicit user confirmation in Step 5 before deferring or refactoring them into `.complexityignore`.
+4. **Traceability config errors** (`unmapped_requirement`, `unmapped_target`, `unmapped_symbol`, `orphan_mapping`): drive these to **zero** by refining `map.yaml` and splitting overly broad `mixed_responsibility_requirement` entries into natural dot-delimited children.
+5. **Re-run `cx triage .`** to verify that the config anomalies and their cascading `orphaned_test` findings cleared **before** building the matrix or creating deferred bundles.
 
-### Step 4 — Review the Built-In Domain × Complexity-Class Matrix
-`cx triage .` prints the **Domain × Complexity-Class Matrix** (`Dead (p0) | Struct (p1) | Readabil (p2) | Total`) and **Readability Distribution** directly (pass `--top 20` or `--json` if you need every domain row) — no ad-hoc aggregation scripts needed.
+### Step 4 — Review the Built-In Matrix & Bottom-Up Order
+`cx triage .` prints the bottom-up **Domain × Complexity-Class Matrix** (`Layer | In | Dead (p0) | Struct (p1) | Readabil (p2) | Total`), **Bottom-Up Burn-Down Order** (exact directory layers `L0` → `L1` → … → `test` with inbound fan-in `in=N`), and **Readability Distribution** directly (pass `--top 20` or `--json` if you need every row) — no ad-hoc aggregation scripts needed.
 
 ### Step 5 — Present Baseline & Ask ONE Combined Question
 Show the user:
-- Files created, `Ignored: N` patterns applied, any nested `projects:` or config anomalies resolved in Step 3,
-- The **Domain × Complexity-Class Matrix** and **Readability Distribution** straight from `cx triage .`.
+- Files created, `Ignored: N` patterns applied, any nested `projects:` or config anomalies resolved in Step 3, and any in-tree third-party ports found in `NOTICE` / `THIRD_PARTY_NOTICES*` / `SPDX-FileCopyrightText` needing `.complexityignore` confirmation,
+- The **Domain × Complexity-Class Matrix**, **Bottom-Up Burn-Down Order**, and **Readability Distribution** straight from `cx triage .`.
 
 Then ask **all decisions together in ONE prompt** (and wait for the answer):
 - **(a) Pre-commit hook:** Should I install `.githooks/pre-commit` (`cx hooks install .`)?
@@ -83,13 +84,16 @@ Then ask **all decisions together in ONE prompt** (and wait for the answer):
 
 Execute Steps 1–5 **one matrix cell / bundle at a time**, using `cx triage` to target stacked hotspots and domino cascades.
 
-### Step 1 — Pick the Next Matrix Cell (Domino Order)
-1. **First:** Sweep all `p0` `dead-<pkg>` cells from **smallest package to largest** (deletions and moving test-only helpers shrink the graph and cascade-clear dependent findings).
-2. **Next:** Work **diagonally by smallest complete domain** — clear a package's `structure-<pkg>` (`mixed_module`, `mixed_dir`, `shallow_port`, `cyclic_scc`) together with its `readability-<pkg>` while its code is already in context.
-3. **Last:** Tackle the largest core packages after smaller domains are clean.
+### Step 1 — Pick the Next Matrix Cell (Topological Bottom-Up Order)
+Never pick packages purely by smallest size. Because `cx` computes `mixed_responsibility_module` for callers and tests from the exact production files they reference, splitting a lower-layer production file *after* cleaning its callers, mirrored/embedded bundles, or test suites re-partitions already-cleared files and forces repeat work.
+
+Follow this exact order using `cx triage . --all`'s **Bottom-Up Burn-Down Order**:
+1. **First (`p0` dead-code sweeps):** Clear `dead-<pkg>` cells first (deletions and moving test-only helpers shrink the graph and never fragment downstream callers).
+2. **Next (topological bottom-up, tie-broken by fan-in / size):** Work strictly from lowest topological layer upward — `L0` shared leaf utilities/libraries → core domain packages (`L1`, `L2`, …) → high-level apps/CLIs → cross-package integration/conformance test suites (`test/`) **last**. Within the same layer, prioritize higher inbound fan-in (`in=N`) and smaller packages first so shared foundations (and any mirrored/embedded artifacts built from them) stabilize once.
+3. **Within each package (production before tests):** Clear production files (`structure-<pkg>` + production `readability-<pkg>`) first, then clean that package's `*_test.*` files once production file boundaries have settled (so test cohesion partitions and filename-based AST tests only update once).
 
 ### Step 2 — Triage the Bundle & Inspect Hotspots Using `cx`
-Run **`cx triage . --focus <bundle>`** first (takes milliseconds on the warm cache) to see the bundle's **Top Batching Directories** and **Top Stacked Files** (`[split mixed_module first]`), then inspect details directly with `cx`:
+Run **`cx triage . --focus <bundle>`** first (takes milliseconds on the warm cache) to see the bundle's **Bottom-Up Burn-Down Order**, **Top Batching Directories** (with `[L# in=#]`), and **Top Stacked Files** (`[split mixed_module first]`), then inspect details directly with `cx`:
 - Specific findings in the bundle: `cx analyze . --focus <bundle>`
 - Symbols & complexities in a package: `cx query --target "<pkg>/**"`
 - Production callers, owning requirements, & exact AST test callers: `cx trace <file>::<symbol>`
@@ -129,7 +133,7 @@ cx analyze . --check
 1. **Load recipes first:** Run `cx skills findings` before editing. Always run `cx` from the **repo root** (never `cx analyze <subdir>`).
 2. **Use `cx` for all graph & caller lookups:** Start with `cx triage . --focus <bundle>` to pick stacked hotspots, then use `cx analyze . --focus <bundle>`, `cx query --target "<pkg>/**"`, `cx trace <file>::<sym>` (reports both production requirements and exact AST `test callers`), `cx explain-cohesion <target>`, and `cx explain-boundary <node_id>`.
 3. **Test-only `dead-symbol` rule:** `cx` intentionally isolates production liveness from tests. If a flagged `dead-symbol` in a production file is only called by tests, **move it into a `*_test.*` file** instead of looking for a config flag or leaving it in production.
-4. **Batch by file/package & verify proportionally:** Clear all stacked findings in a file (`mixed_module` + `high_cognitive` + `dead_symbol`) in one pass and batch sibling package edits together. For mid-batch checks, run compile-only (`go test -run '^$' ./<pkg>`, `tsc --noEmit`, `cargo check`) or a single targeted `-timeout 30s` test. Run that package's unit tests (`-short -timeout 60s`) once when the batch/cell is complete — **never** run repo-wide or slow subtree test suites.
+4. **Batch bottom-up by file/package & verify proportionally:** Work from lowest-layer packages upward (`L0` leaves first, cross-package `test/` suites last). Within a package, split/simplify **production files before `*_test.*` files**, clearing all stacked findings in a file (`mixed_module` + `high_cognitive` + `dead_symbol`) in one pass and batching sibling package edits together. For mid-batch checks, run compile-only (`go test -run '^$' ./<pkg>`, `tsc --noEmit`, `cargo check`) or a single targeted `-timeout 30s` test. Run that package's unit tests (`-short -timeout 60s`) once when the batch/cell is complete — **never** run repo-wide or slow subtree test suites.
 5. **No ceremony / no config tampering:** No `/tmp/` scripts, no inheritance splits, no re-export barrels, and no modifying `.complexity/policy.yaml` waivers or caps.
 6. **Finish cleanly:** Run `cx policy prune` + `cx analyze . --check` from repo root and report exact files changed and tests run.
 

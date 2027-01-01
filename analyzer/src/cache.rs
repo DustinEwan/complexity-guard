@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CACHE_FILE: &str = "cache.cx";
 /// Framed LZ4 cache: `[MAGIC][hdr_len][hdr][rep_len][rep][ir_len][ir][files_len][files]`.
-const CACHE_MAGIC: &[u8; 5] = b"CXGH\x09";
+const CACHE_MAGIC: &[u8; 5] = b"CXGH\x0a";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileStamp {

@@ -13,8 +13,8 @@ pub use query::{
     RequirementQueryReport, RequirementSymbolSummary, SymbolQueryMatch, TraceReport,
 };
 pub use report::{
-    AnalysisReport, AxisWeights, CertifiedFinding, DeferredBundleSummary, DiffReport, FindingKind,
-    MultiAxisCost, ParetoDiffVerdict, SpecContext,
+    AnalysisReport, AxisWeights, CertifiedFinding, DeferredBundleSummary, DiffReport, DirTopology,
+    FindingKind, MultiAxisCost, ParetoDiffVerdict, SpecContext,
 };
 pub use triage::{
     AnomalyKind, DomainMatrixRow, DominoStage, HotspotBucket, KindCount, KindTriageBucket,

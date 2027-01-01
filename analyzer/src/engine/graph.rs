@@ -154,6 +154,7 @@ pub fn unified_multi_axis_cost(ir: &ComplexityIr, intra_colocation: u64) -> Mult
 
 struct TarjanState<'a> {
     index: usize,
+    min_len: usize,
     indices: HashMap<&'a str, usize>,
     lowlink: HashMap<&'a str, usize>,
     on_stack: HashSet<&'a str>,
@@ -214,10 +215,32 @@ fn tarjan_pop_component<'a>(root: &'a str, t: &mut TarjanState<'a>) {
             break;
         }
     }
-    if comp.len() >= 2 {
+    if comp.len() >= t.min_len {
         comp.sort();
         t.sccs.push(comp);
     }
+}
+
+pub(crate) fn run_tarjan<'a>(
+    adj: &BTreeMap<&'a str, Vec<&'a str>>,
+    min_len: usize,
+) -> Vec<Vec<String>> {
+    let mut state = TarjanState {
+        index: 0,
+        min_len,
+        indices: HashMap::new(),
+        lowlink: HashMap::new(),
+        on_stack: HashSet::new(),
+        stack: Vec::new(),
+        sccs: Vec::new(),
+    };
+
+    for &v in adj.keys() {
+        if !state.indices.contains_key(v) {
+            tarjan_strongconnect(v, adj, &mut state);
+        }
+    }
+    state.sccs
 }
 
 /// Compute non-trivial strongly connected components (`len >= 2`) over runtime dependencies
@@ -238,20 +261,7 @@ pub fn strongly_connected_components(ir: &ComplexityIr) -> Vec<Vec<String>> {
         adj.insert(n.id.as_str(), deps);
     }
 
-    let mut state = TarjanState {
-        index: 0,
-        indices: HashMap::new(),
-        lowlink: HashMap::new(),
-        on_stack: HashSet::new(),
-        stack: Vec::new(),
-        sccs: Vec::new(),
-    };
-
-    for &v in adj.keys() {
-        if !state.indices.contains_key(v) {
-            tarjan_strongconnect(v, &adj, &mut state);
-        }
-    }
-    state.sccs.sort();
-    state.sccs
+    let mut sccs = run_tarjan(&adj, 2);
+    sccs.sort();
+    sccs
 }

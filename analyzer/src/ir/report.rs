@@ -126,6 +126,21 @@ pub struct DeferredBundleSummary {
     pub finding_ids: Vec<String>,
 }
 
+/// Directory-level topological layer and dependency fan-in/fan-out summary for bottom-up triage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirTopology {
+    pub dir: String,
+    /// True when the directory contains only stratified test modules (zero production modules).
+    pub is_test_only: bool,
+    /// Bottom-up topological layer over the directory dependency DAG (`0` = leaf foundation;
+    /// higher layers depend on lower layers; pure-test directories sit above production layers).
+    pub layer: usize,
+    /// Distinct directories (production + test) that directly depend on this directory.
+    pub inbound_dirs: usize,
+    /// Distinct directories that this directory directly depends on.
+    pub outbound_dirs: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalysisReport {
     pub root: String,
@@ -178,6 +193,9 @@ pub struct AnalysisReport {
     pub expired_bundles: Vec<String>,
     pub protected_ports: Vec<String>,
     pub active_flags: Vec<String>,
+    /// Directory-level bottom-up topological layers and fan-in/fan-out computed from the IR DAG.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dir_topology: Vec<DirTopology>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

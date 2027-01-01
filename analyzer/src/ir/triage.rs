@@ -65,9 +65,22 @@ pub struct KindCount {
 pub struct HotspotBucket {
     pub target: String,
     pub total: usize,
+    #[serde(default)]
+    pub prod_count: usize,
+    #[serde(default)]
+    pub test_count: usize,
     pub savings: u64,
     pub distinct_kinds: usize,
     pub has_mixed_module: bool,
+    /// Bottom-up topological layer for directory buckets (`0` = leaf foundation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<usize>,
+    /// True when a directory bucket contains only stratified test modules.
+    #[serde(default)]
+    pub is_test_only: bool,
+    /// Distinct directories directly depending on this directory.
+    #[serde(default)]
+    pub inbound_dirs: usize,
     pub kinds: Vec<KindCount>,
 }
 
@@ -82,6 +95,16 @@ pub struct DominoStage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainMatrixRow {
     pub domain: String,
+    #[serde(default)]
+    pub has_topology: bool,
+    #[serde(default)]
+    pub min_layer: usize,
+    #[serde(default)]
+    pub max_layer: usize,
+    #[serde(default)]
+    pub is_test_only: bool,
+    #[serde(default)]
+    pub inbound_dirs: usize,
     pub dead_p0: usize,
     pub structure_p1: usize,
     pub readability_p2: usize,
@@ -109,6 +132,8 @@ pub struct TriageReport {
     pub domain_matrix: Vec<DomainMatrixRow>,
     pub anomalies: Vec<TriageAnomaly>,
     pub readability: ReadabilityTriage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bottom_up_directories: Vec<HotspotBucket>,
     pub top_directories: Vec<HotspotBucket>,
     pub top_files: Vec<HotspotBucket>,
     pub domino_order: Vec<DominoStage>,

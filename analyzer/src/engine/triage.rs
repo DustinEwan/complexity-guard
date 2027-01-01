@@ -1,9 +1,9 @@
 use crate::config::ComplexityPolicy;
 use crate::extract::scan::is_test_code_file;
 use crate::ir::{
-    AnalysisReport, AnomalyKind, CertifiedFinding, DomainMatrixRow, DominoStage, FindingKind,
-    HotspotBucket, KindCount, KindTriageBucket, ReadabilityTriage, SeverityBucket, TriageAnomaly,
-    TriageReport, TriageScope,
+    AnalysisReport, AnomalyKind, CertifiedFinding, DirTopology, DomainMatrixRow, DominoStage,
+    FindingKind, HotspotBucket, KindCount, KindTriageBucket, ReadabilityTriage, SeverityBucket,
+    TriageAnomaly, TriageReport, TriageScope,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -55,8 +55,13 @@ pub fn build_triage_report(
         opts.include_all,
     );
 
+    let topo_by_dir: HashMap<&str, &DirTopology> = report
+        .dir_topology
+        .iter()
+        .map(|t| (t.dir.as_str(), t))
+        .collect();
     let by_kind = build_kind_buckets(&triaged);
-    let domain_matrix = build_domain_matrix(&triaged);
+    let domain_matrix = build_domain_matrix(&triaged, &topo_by_dir);
     let certified_count = triaged
         .iter()
         .filter(|f| !f.kind.is_policy_check())
@@ -67,7 +72,8 @@ pub fn build_triage_report(
 
     let anomalies = detect_anomalies(&triaged);
     let readability = build_readability_triage(&triaged);
-    let top_directories = build_directory_hotspots(&triaged, opts.top);
+    let (bottom_up_directories, top_directories) =
+        build_directory_views(&triaged, &topo_by_dir, opts.top);
     let top_files = build_file_hotspots(&triaged, opts.top);
     let domino_order = build_domino_order(&triaged, &anomalies, &readability);
 
@@ -89,6 +95,7 @@ pub fn build_triage_report(
         domain_matrix,
         anomalies,
         readability,
+        bottom_up_directories,
         top_directories,
         top_files,
         domino_order,
@@ -230,12 +237,60 @@ fn finding_top_domain(f: &CertifiedFinding) -> String {
     }
 }
 
-fn build_domain_matrix(triaged: &[&CertifiedFinding]) -> Vec<DomainMatrixRow> {
+fn apply_domain_topology(
+    row: &mut DomainMatrixRow,
+    dirs: &HashSet<String>,
+    topo_by_dir: &HashMap<&str, &DirTopology>,
+) {
+    let topos: Vec<&DirTopology> = dirs
+        .iter()
+        .filter_map(|d| topo_by_dir.get(d.as_str()).copied())
+        .collect();
+    if topos.is_empty() {
+        return;
+    }
+    row.has_topology = true;
+    row.inbound_dirs = topos.iter().map(|t| t.inbound_dirs).sum();
+    let prod_topos: Vec<&DirTopology> = topos.iter().copied().filter(|t| !t.is_test_only).collect();
+    let layer_source = if prod_topos.is_empty() {
+        row.is_test_only = true;
+        &topos
+    } else {
+        &prod_topos
+    };
+    row.min_layer = layer_source.iter().map(|t| t.layer).min().unwrap_or(0);
+    row.max_layer = layer_source.iter().map(|t| t.layer).max().unwrap_or(0);
+}
+
+fn domain_sort_rank(row: &DomainMatrixRow) -> (u8, usize, usize, usize, &str) {
+    let stratum = if !row.has_topology {
+        2
+    } else if row.is_test_only {
+        1
+    } else {
+        0
+    };
+    (stratum, row.min_layer, row.max_layer, row.total, row.domain.as_str())
+}
+
+fn build_domain_matrix(
+    triaged: &[&CertifiedFinding],
+    topo_by_dir: &HashMap<&str, &DirTopology>,
+) -> Vec<DomainMatrixRow> {
     let mut rows: BTreeMap<String, DomainMatrixRow> = BTreeMap::new();
+    let mut domain_dirs: HashMap<String, HashSet<String>> = HashMap::new();
     for f in triaged {
         let domain = finding_top_domain(f);
+        if let Some(dir) = finding_dir_path(f) {
+            domain_dirs.entry(domain.clone()).or_default().insert(dir);
+        }
         let entry = rows.entry(domain.clone()).or_insert(DomainMatrixRow {
             domain,
+            has_topology: false,
+            min_layer: 0,
+            max_layer: 0,
+            is_test_only: false,
+            inbound_dirs: 0,
             dead_p0: 0,
             structure_p1: 0,
             readability_p2: 0,
@@ -257,8 +312,20 @@ fn build_domain_matrix(triaged: &[&CertifiedFinding]) -> Vec<DomainMatrixRow> {
             entry.structure_p1 += 1;
         }
     }
-    let mut out: Vec<DomainMatrixRow> = rows.into_values().collect();
-    out.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.domain.cmp(&b.domain)));
+    let mut out: Vec<DomainMatrixRow> = rows
+        .into_values()
+        .map(|mut row| {
+            if let Some(dirs) = domain_dirs.get(&row.domain) {
+                apply_domain_topology(&mut row, dirs, topo_by_dir);
+            }
+            row
+        })
+        .collect();
+    if out.iter().any(|r| r.has_topology) {
+        out.sort_by(|a, b| domain_sort_rank(a).cmp(&domain_sort_rank(b)));
+    } else {
+        out.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.domain.cmp(&b.domain)));
+    }
     out
 }
 
@@ -423,7 +490,7 @@ fn detect_readability_outliers(triaged: &[&CertifiedFinding], out: &mut Vec<Tria
             count,
             cascading_test_count: 0,
             hint: format!(
-                "{count} readability findings in one file (worst excess +{max_excess} over cap): check if generated/vendored for .complexityignore, otherwise treat as a top single-file refactor hotspot."
+                "{count} readability findings in one file (worst excess +{max_excess} over cap): check if generated/vendored or an in-tree third-party port (NOTICE / THIRD_PARTY_NOTICES* / SPDX-FileCopyrightText) for .complexityignore, otherwise treat as a top single-file refactor hotspot."
             ),
         });
     }
@@ -482,14 +549,36 @@ fn build_readability_triage(triaged: &[&CertifiedFinding]) -> ReadabilityTriage 
     rt
 }
 
-fn build_directory_hotspots(triaged: &[&CertifiedFinding], top: usize) -> Vec<HotspotBucket> {
+fn build_directory_views(
+    triaged: &[&CertifiedFinding],
+    topo_by_dir: &HashMap<&str, &DirTopology>,
+    top: usize,
+) -> (Vec<HotspotBucket>, Vec<HotspotBucket>) {
     let mut groups: BTreeMap<String, Vec<&CertifiedFinding>> = BTreeMap::new();
     for f in triaged {
         if let Some(dir) = finding_dir_path(f) {
             groups.entry(dir).or_default().push(f);
         }
     }
-    rank_hotspots(groups, top)
+    let mut buckets = collect_hotspot_buckets(groups, Some(topo_by_dir));
+
+    let mut bottom_up = buckets.clone();
+    bottom_up.sort_by(|a, b| {
+        a.is_test_only
+            .cmp(&b.is_test_only)
+            .then_with(|| {
+                a.layer
+                    .unwrap_or(usize::MAX)
+                    .cmp(&b.layer.unwrap_or(usize::MAX))
+            })
+            .then_with(|| b.inbound_dirs.cmp(&a.inbound_dirs))
+            .then_with(|| a.total.cmp(&b.total))
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    bottom_up.truncate(top);
+
+    sort_hotspots_by_volume(&mut buckets, top);
+    (bottom_up, buckets)
 }
 
 fn build_file_hotspots(triaged: &[&CertifiedFinding], top: usize) -> Vec<HotspotBucket> {
@@ -499,49 +588,72 @@ fn build_file_hotspots(triaged: &[&CertifiedFinding], top: usize) -> Vec<Hotspot
             groups.entry(file.to_string()).or_default().push(f);
         }
     }
-    rank_hotspots(groups, top)
+    let mut buckets = collect_hotspot_buckets(groups, None);
+    sort_hotspots_by_volume(&mut buckets, top);
+    buckets
 }
 
-fn rank_hotspots(
+fn build_hotspot_bucket(
+    target: String,
+    items: Vec<&CertifiedFinding>,
+    topo: Option<&DirTopology>,
+) -> HotspotBucket {
+    let mut by_kind: BTreeMap<&'static str, (FindingKind, usize)> = BTreeMap::new();
+    let mut savings = 0u64;
+    let mut has_mixed_module = false;
+    let mut test_count = 0usize;
+    for f in &items {
+        let entry = by_kind.entry(kind_key(f.kind)).or_insert((f.kind, 0));
+        entry.1 += 1;
+        if !f.kind.is_policy_check() {
+            savings = savings.saturating_add(f.savings);
+        }
+        if f.kind == FindingKind::MixedResponsibilityModule {
+            has_mixed_module = true;
+        }
+        if is_test_finding(f) {
+            test_count += 1;
+        }
+    }
+    let mut kinds: Vec<KindCount> = by_kind
+        .into_values()
+        .map(|(kind, count)| KindCount { kind, count })
+        .collect();
+    kinds.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| kind_key(a.kind).cmp(kind_key(b.kind)))
+    });
+    let total = items.len();
+    HotspotBucket {
+        target,
+        total,
+        prod_count: total - test_count,
+        test_count,
+        savings,
+        distinct_kinds: kinds.len(),
+        has_mixed_module,
+        layer: topo.map(|t| t.layer),
+        is_test_only: topo.is_some_and(|t| t.is_test_only),
+        inbound_dirs: topo.map_or(0, |t| t.inbound_dirs),
+        kinds,
+    }
+}
+
+fn collect_hotspot_buckets(
     groups: BTreeMap<String, Vec<&CertifiedFinding>>,
-    top: usize,
+    topo_by_dir: Option<&HashMap<&str, &DirTopology>>,
 ) -> Vec<HotspotBucket> {
-    let mut buckets: Vec<HotspotBucket> = groups
+    groups
         .into_iter()
         .map(|(target, items)| {
-            let mut by_kind: BTreeMap<&'static str, (FindingKind, usize)> = BTreeMap::new();
-            let mut savings = 0u64;
-            let mut has_mixed_module = false;
-            for f in &items {
-                let entry = by_kind.entry(kind_key(f.kind)).or_insert((f.kind, 0));
-                entry.1 += 1;
-                if !f.kind.is_policy_check() {
-                    savings = savings.saturating_add(f.savings);
-                }
-                if f.kind == FindingKind::MixedResponsibilityModule {
-                    has_mixed_module = true;
-                }
-            }
-            let mut kinds: Vec<KindCount> = by_kind
-                .into_values()
-                .map(|(kind, count)| KindCount { kind, count })
-                .collect();
-            kinds.sort_by(|a, b| {
-                b.count
-                    .cmp(&a.count)
-                    .then_with(|| kind_key(a.kind).cmp(kind_key(b.kind)))
-            });
-            HotspotBucket {
-                target,
-                total: items.len(),
-                savings,
-                distinct_kinds: kinds.len(),
-                has_mixed_module,
-                kinds,
-            }
+            let topo = topo_by_dir.and_then(|m| m.get(target.as_str()).copied());
+            build_hotspot_bucket(target, items, topo)
         })
-        .collect();
+        .collect()
+}
 
+fn sort_hotspots_by_volume(buckets: &mut Vec<HotspotBucket>, top: usize) {
     buckets.sort_by(|a, b| {
         b.total
             .cmp(&a.total)
@@ -550,7 +662,6 @@ fn rank_hotspots(
             .then_with(|| a.target.cmp(&b.target))
     });
     buckets.truncate(top);
-    buckets
 }
 
 fn build_domino_order(
@@ -576,7 +687,7 @@ fn build_domino_order(
             stage: next_stage,
             title: "Fix config / boundary anomalies first".to_string(),
             finding_count: count,
-            action: "Verify clustered dead subtrees (extra_entry_points / test_paths) and outlier files (.complexityignore), then re-run `cx triage` before deferring or refactoring.".to_string(),
+            action: "Verify clustered dead subtrees (projects / extra_entry_points / test_paths), outlier files, and third-party ports (NOTICE / THIRD_PARTY_NOTICES* / non-author SPDX-FileCopyrightText) for .complexityignore, then re-run `cx triage` before deferring or refactoring.".to_string(),
         });
         next_stage += 1;
     }
@@ -610,10 +721,10 @@ fn build_domino_order(
             .count();
         stages.push(DominoStage {
             stage: next_stage,
-            title: "Split mixed-responsibility modules".to_string(),
+            title: "Split mixed-responsibility modules bottom-up".to_string(),
             finding_count: mixed_files.len(),
             action: format!(
-                "Run `cx explain-cohesion <file>` and split + simplify in one pass ({stacked_in_mixed} stacked readability/symbol findings share these exact files)."
+                "Follow Bottom-Up Burn-Down Order (L0 leaf packages first, prod files before *_test.* files) and run `cx explain-cohesion <file>` to split + simplify in one pass ({stacked_in_mixed} stacked findings share these files)."
             ),
         });
         next_stage += 1;
@@ -628,10 +739,10 @@ fn build_domino_order(
             .sum();
         stages.push(DominoStage {
             stage: next_stage,
-            title: "Batch remaining readability findings by package".to_string(),
+            title: "Batch remaining readability findings bottom-up".to_string(),
             finding_count: readability.total,
             action: format!(
-                "Prod={}, Test={} ({heavy_plus} heavy/extreme). Refactor a whole file or package per commit using scoped package tests, or align policy max_cognitive/max_cyclomatic with the user.",
+                "Prod={}, Test={} ({heavy_plus} heavy/extreme). Clean production files before sibling tests within each package and leave cross-package test/ suites last, or align policy max_cognitive/max_cyclomatic with the user.",
                 readability.prod, readability.test
             ),
         });

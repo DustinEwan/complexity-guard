@@ -1,4 +1,4 @@
-use crate::ir::ComplexityIr;
+use crate::ir::{ComplexityIr, DirTopology};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -45,6 +45,8 @@ pub struct LeanVerificationReport {
     pub verified_protected_ports: Vec<LeanProtectedPort>,
     #[serde(default)]
     pub verified_directory_colocations: Vec<LeanDirColocation>,
+    #[serde(default)]
+    pub verified_dir_topology: Vec<DirTopology>,
     #[serde(default)]
     pub test_node_count: usize,
     #[serde(default)]

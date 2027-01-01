@@ -27,7 +27,7 @@ cx skills --all        # print every guide at once
 ## Non-Negotiable Rules (Always Apply)
 
 1. **Always run `cx` from the repo root:** Never run `cx analyze <subdir>` inside an already-configured repo — use `cx analyze . --focus <bundle>` or `cx query --target <subdir>/**`. Never delete `.complexity/` or `.complexity/cache.cx`.
-2. **Use `cx` for all graph, caller, and complexity lookups:** Use `cx triage` (histograms, Domain × Class Matrix, config anomalies, batching hotspots), `cx query --target` / `--req`, `cx trace` (production requirements + exact AST test callers), `cx explain-cohesion`, and `cx explain-boundary`. Do not fall back to `rg` to trace symbols or test callers.
+2. **Use `cx` for all graph, caller, and complexity lookups:** Use `cx triage` (histograms, bottom-up Domain × Class Matrix & Burn-Down Order, config anomalies, batching hotspots), `cx query --target` / `--req`, `cx trace` (production requirements + exact AST test callers), `cx explain-cohesion`, and `cx explain-boundary`. Do not fall back to `rg` to trace symbols or test callers.
 3. **Never swarm and always brief subagents:** Work sequentially (or max 1–2 disjoint leaf workers, never 4–8 concurrent edit/test agents). Subagents do NOT inherit skill context — every delegated prompt MUST include the Subagent Brief from `cx skills brownfield`.
 4. **Never game structural checks:** No `/tmp/` AST-shredding scripts, no inheritance-chain class splits, no pass-through re-export barrels, no dummy child requirements, and no silently narrowing the gate to a tiny package.
 5. **Never silently waive debt:** Permanent `accepted:` waivers (`cx policy waive`) and cap changes require explicit user approval. Never bypass `--check`.

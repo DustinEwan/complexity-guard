@@ -3,6 +3,7 @@ pub mod detect;
 pub mod graph;
 pub mod layout;
 pub mod query;
+pub mod topology;
 pub mod trace;
 pub mod traceability;
 pub mod transform;
@@ -15,6 +16,7 @@ pub use graph::{
     arch_cost, multi_axis_cost, propagated_volatility, reachable_nodes,
     strongly_connected_components, unified_multi_axis_cost,
 };
+pub use topology::compute_dir_topology;
 pub use transform::{
     bypass_reexports, inline_port, is_bypassable_reexporter, is_inlineable_port,
 };
@@ -181,6 +183,8 @@ pub fn analyze_with_options(
     let live_test_count =
         analyze_test_stratum(ir, &initial_reachable, policy, accepted_ids, &mut findings);
 
+    let dir_topology = compute_dir_topology(ir);
+
     let mut report = AnalysisReport {
         root: ir.root.clone(),
         boundary_mode: ir.boundary_mode,
@@ -209,6 +213,7 @@ pub fn analyze_with_options(
         expired_bundles: Vec::new(),
         protected_ports,
         active_flags,
+        dir_topology,
     };
     reapply_policy(&mut report, policy, &as_of, opts.focus_bundle);
     report

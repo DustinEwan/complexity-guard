@@ -273,11 +273,19 @@ export function main(g: any, p: any) {
     lean_dead_tests.sort();
     assert_eq!(rust_dead_tests, lean_dead_tests);
 
-    // 4. Also assert exact directory PartitionGraph & test conformance on `analyzer/` itself!
+    // 3b. Exact bottom-up directory topology conformance (Scheduling.lean / compute_dir_topology)
+    assert_eq!(
+        rust_report.dir_topology, lean_report.verified_dir_topology,
+        "Rust vs Lean bottom-up directory topology mismatch on fixture"
+    );
+
+    // 4. Also assert exact directory PartitionGraph, topology & test conformance on `analyzer/` itself!
     let self_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let self_spec = resolve_spec(self_root, &code_complexity_analyzer::config::load_spec(self_root).unwrap()).unwrap();
     let self_map = code_complexity_analyzer::config::load_map(self_root).unwrap();
+    let self_policy = code_complexity_analyzer::config::load_policy(self_root).unwrap();
     let self_ir = extract_repo(self_root, &self_spec, &self_map).unwrap();
+    let self_rust = engine::analyze(&self_ir, &self_spec, &self_map, &self_policy);
     let self_lean = code_complexity_analyzer::lean_verify::verify_ir_with_lean(&self_ir, &bin).unwrap();
     for lean_dir in &self_lean.verified_directory_colocations {
         let rust_expl = engine::explain_cohesion(&self_ir, &self_spec, &self_map, &lean_dir.dir)
@@ -288,6 +296,10 @@ export function main(g: any, p: any) {
             lean_dir.dir
         );
     }
+    assert_eq!(
+        self_rust.dir_topology, self_lean.verified_dir_topology,
+        "Rust vs Lean bottom-up directory topology mismatch on analyzer/"
+    );
     assert_eq!(self_lean.test_node_count, self_ir.test_nodes.len());
     assert_eq!(self_lean.live_test_count, self_ir.test_nodes.len());
 }

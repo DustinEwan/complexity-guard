@@ -5,6 +5,7 @@ public import CodeComplexity.Models.CallGraph
 public import CodeComplexity.Models.Architecture
 public import CodeComplexity.Models.Cohesion
 public import CodeComplexity.Models.Verification
+public import CodeComplexity.Scheduling
 
 @[expose] public section
 
@@ -327,6 +328,118 @@ def verifyTestStratum (ir : ParsedIR) (prodReach : Finset ℕ) :
     deadTests.map (fun tn => Json.str tn.id)
   )
 
+/-! ### Bottom-Up Directory Topology Conformance (`Scheduling.lean`: `sorted_by_layer_respects_bottom_up`) -/
+
+def dedupSortedStrings (xs : List String) : List String := Id.run do
+  let mut uniq : List String := []
+  for x in xs do
+    if !uniq.contains x then
+      uniq := uniq ++ [x]
+  return uniq.mergeSort (fun a b => a ≤ b)
+
+def dirGraphReaches (dirs : List String) (outFn : String → List String)
+    (src dst : String) : Bool := Id.run do
+  if src == dst then return true
+  let mut visited : List String := [src]
+  let mut queue : List String := [src]
+  for _ in [:dirs.length + 1] do
+    match queue with
+    | [] => break
+    | cur :: rest =>
+      queue := rest
+      for nxt in outFn cur do
+        if dirs.contains nxt then
+          if nxt == dst then return true
+          if !visited.contains nxt then
+            visited := nxt :: visited
+            queue := queue ++ [nxt]
+  return false
+
+def lookupDirLayer (layers : List (String × ℕ)) (d : String) : ℕ :=
+  match layers.find? (fun p => p.1 == d) with
+  | some (_, l) => l
+  | none => 0
+
+def computeCondensationLayers (dirs : List String) (outFn : String → List String) :
+    List (String × ℕ) := Id.run do
+  let mut layers : List (String × ℕ) := dirs.map (fun d => (d, 0))
+  -- Precompute SCC membership and strict inter-SCC outgoing deps for each directory.
+  let mut strictOut : List (String × List String) := []
+  for u in dirs do
+    let sccMembers := dirs.filter (fun m =>
+      dirGraphReaches dirs outFn u m && dirGraphReaches dirs outFn m u)
+    let mut deps : List String := []
+    for m in sccMembers do
+      for w in outFn m do
+        if dirs.contains w && !dirGraphReaches dirs outFn w u then
+          if !deps.contains w then
+            deps := deps ++ [w]
+    strictOut := strictOut ++ [(u, deps)]
+  for _ in [:dirs.length] do
+    let prev := layers
+    layers := dirs.map (fun u =>
+      let deps := match strictOut.find? (fun p => p.1 == u) with
+        | some (_, ds) => ds
+        | none => []
+      let maxDep := deps.foldl (fun acc w => max acc (lookupDirLayer prev w + 1)) 0
+      (u, maxDep))
+  return layers
+
+def verifyDirTopology (ir : ParsedIR) : List Json := Id.run do
+  let allNodes := ir.nodes ++ ir.testNodes
+  let prodDirs := dedupSortedStrings (ir.nodes.map (fun n => parentDirStr n.id))
+  let allDirs := dedupSortedStrings (allNodes.map (fun n => parentDirStr n.id))
+  let nodeDirOf (id : String) : Option String :=
+    (allNodes.find? (fun n => n.id == id)).map (fun n => parentDirStr n.id)
+  let prodOutOf (d : String) : List String :=
+    dedupSortedStrings (ir.nodes.foldl (fun acc n =>
+      if parentDirStr n.id == d then
+        let ds := n.deps.filterMap (fun dep =>
+          match nodeDirOf dep with
+          | some dv => if dv != d then some dv else none
+          | none => none)
+        acc ++ ds
+      else acc) [])
+  let allOutOf (d : String) : List String :=
+    dedupSortedStrings (allNodes.foldl (fun acc n =>
+      if parentDirStr n.id == d then
+        let ds := n.deps.filterMap (fun dep =>
+          match nodeDirOf dep with
+          | some dv => if dv != d then some dv else none
+          | none => none)
+        acc ++ ds
+      else acc) [])
+  let inDirsOf (d : String) : List String :=
+    dedupSortedStrings (allNodes.foldl (fun acc n =>
+      let du := parentDirStr n.id
+      if du != d && n.deps.any (fun dep => nodeDirOf dep == some d) then
+        acc ++ [du]
+      else acc) [])
+
+  let prodLayers := computeCondensationLayers prodDirs (fun d =>
+    (prodOutOf d).filter (fun w => prodDirs.contains w))
+  let testOnlyDirs := allDirs.filter (fun d => !prodDirs.contains d)
+  let testLayers := computeCondensationLayers testOnlyDirs (fun d =>
+    (allOutOf d).filter (fun w => testOnlyDirs.contains w))
+  let testBase :=
+    if prodDirs.isEmpty then 0
+    else (prodLayers.foldl (fun acc p => max acc p.2) 0) + 1
+
+  return allDirs.map (fun d =>
+    let isTestOnly := !prodDirs.contains d
+    let layer :=
+      if isTestOnly then testBase + lookupDirLayer testLayers d
+      else lookupDirLayer prodLayers d
+    let outCount := if isTestOnly then (allOutOf d).length else (prodOutOf d).length
+    let inCount := (inDirsOf d).length
+    Json.mkObj [
+      ("dir", Json.str d),
+      ("is_test_only", Json.bool isTestOnly),
+      ("layer", Json.num layer),
+      ("inbound_dirs", Json.num inCount),
+      ("outbound_dirs", Json.num outCount)
+    ])
+
 def verifyIR (ir : ParsedIR) : Json := Id.run do
   let cg := toCodeGraph ir
   let reach := cg.reachable
@@ -367,6 +480,7 @@ def verifyIR (ir : ParsedIR) : Json := Id.run do
 
   let dirColocs := verifyDirectoryColocations ir
   let (liveTestCount, orphanedTests, deadTests) := verifyTestStratum ir reach
+  let dirTopology := verifyDirTopology ir
 
   return Json.mkObj [
     ("verifier", Json.str "lean4-cx-verify"),
@@ -379,6 +493,7 @@ def verifyIR (ir : ParsedIR) : Json := Id.run do
     ("verified_shallow_ports", Json.arr shallowPorts.toArray),
     ("verified_protected_ports", Json.arr protectedPorts.toArray),
     ("verified_directory_colocations", Json.arr dirColocs.toArray),
+    ("verified_dir_topology", Json.arr dirTopology.toArray),
     ("test_node_count", Json.num ir.testNodes.length),
     ("live_test_count", Json.num liveTestCount),
     ("verified_orphaned_tests", Json.arr orphanedTests.toArray),

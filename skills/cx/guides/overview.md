@@ -20,7 +20,7 @@ Prefer MCP tools when connected to `cx mcp`; fall back to CLI commands in a shel
 | Task | MCP tool (`cx mcp`) | CLI equivalent |
 |---|---|---|
 | Full analysis & policy gate | `analyze_repo` (`path`, `no_cache`, `focus`, `as_of`) | `cx analyze [path] --check [--focus <bundle>] [--as-of YYYY-MM-DD]` |
-| Triage histograms, anomalies & hotspots | `triage_findings` (`path`, `focus`, `all`, `top`, `as_of`, `no_cache`) | `cx triage [path] [--focus <bundle>] [--all] [--top N] [--json]` |
+| Triage histograms, bottom-up order & hotspots | `triage_findings` (`path`, `focus`, `all`, `top`, `as_of`, `no_cache`) | `cx triage [path] [--focus <bundle>] [--all] [--top N] [--json]` |
 | Query symbols / reqs / intersection | `query_graph` (`path`, `target`, `req`, `limit`, `top`, `all`, `fuzzy`, `no_cache`) | `cx query --target <pat> / --req <pat> [path]` |
 | Trace file/symbol → requirements | `trace_target` (`path`, `target`, `req`, `top`, `all`, `no_cache`) | `cx trace <file[::sym]> [path] [--req <pat>]` |
 | Check if a boundary pays for itself | `explain_boundary` (`path`, `node_id`) | `cx explain-boundary <node_id> [path]` |

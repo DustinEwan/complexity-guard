@@ -71,6 +71,8 @@ mappings:
     satisfies: [cx.certified-engine]
   - target: src/engine/graph.rs
     satisfies: [cx.certified-engine.graph]
+  - target: src/engine/topology.rs
+    satisfies: [cx.certified-engine.graph]
   - target: src/engine/transform.rs
     satisfies: [cx.certified-engine.graph]
   - target: src/engine/detect.rs

@@ -8,6 +8,7 @@ public import CodeComplexity.Decomposition
 public import CodeComplexity.Refinement
 public import CodeComplexity.MultiAxis
 public import CodeComplexity.Policy
+public import CodeComplexity.Scheduling
 public import CodeComplexity.Models.CallGraph
 public import CodeComplexity.Models.StateMachine
 public import CodeComplexity.Models.Architecture

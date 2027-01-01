@@ -1,5 +1,5 @@
 use code_complexity_analyzer::ir::{
-    AnomalyKind, FindingKind, HotspotBucket, TriageReport, TriageScope,
+    AnomalyKind, DomainMatrixRow, FindingKind, HotspotBucket, TriageReport, TriageScope,
 };
 
 pub(crate) fn print_triage_report(t: &TriageReport, top: usize) {
@@ -30,6 +30,7 @@ pub(crate) fn print_triage_report(t: &TriageReport, top: usize) {
     print_triage_domain_matrix(t, top);
     print_triage_anomalies(t);
     print_triage_readability(t);
+    print_triage_bottom_up(t);
     print_triage_hotspots("Top Batching Directories", &t.top_directories);
     print_triage_hotspots("Top Stacked Files", &t.top_files);
     print_triage_domino(t);
@@ -53,21 +54,55 @@ fn print_triage_kinds(t: &TriageReport) {
     }
 }
 
+fn domain_layer_label(row: &DomainMatrixRow) -> String {
+    if !row.has_topology {
+        return "-".to_string();
+    }
+    if row.is_test_only {
+        return "test".to_string();
+    }
+    if row.min_layer == row.max_layer {
+        format!("L{}", row.min_layer)
+    } else {
+        format!("L{}-L{}", row.min_layer, row.max_layer)
+    }
+}
+
+fn dir_layer_badge(h: &HotspotBucket) -> String {
+    let Some(layer) = h.layer else {
+        return String::new();
+    };
+    let tag = if h.is_test_only {
+        "test".to_string()
+    } else {
+        format!("L{layer}")
+    };
+    format!("[{tag:<4} in={:<3}] ", h.inbound_dirs)
+}
+
 fn print_triage_domain_matrix(t: &TriageReport, top: usize) {
     if t.domain_matrix.is_empty() {
         return;
     }
     let limit = top.max(1);
-    println!("\nDomain x Complexity-Class Matrix:");
+    let has_topo = t.domain_matrix.iter().any(|r| r.has_topology);
+    let header_note = if has_topo { " (Bottom-Up Order)" } else { "" };
+    println!("\nDomain x Complexity-Class Matrix{header_note}:");
     println!(
-        "  {:<28} {:>9} {:>12} {:>14} {:>7}",
-        "Domain / Package", "Dead (p0)", "Struct (p1)", "Readabil (p2)", "Total"
+        "  {:<24} {:<8} {:>5} {:>9} {:>12} {:>14} {:>7}",
+        "Domain / Package", "Layer", "In", "Dead (p0)", "Struct (p1)", "Readabil (p2)", "Total"
     );
     let shown = t.domain_matrix.len().min(limit);
     for row in &t.domain_matrix[..shown] {
+        let layer = domain_layer_label(row);
+        let inbound = if row.has_topology {
+            row.inbound_dirs.to_string()
+        } else {
+            "-".to_string()
+        };
         println!(
-            "  {:<28} {:>9} {:>12} {:>14} {:>7}",
-            row.domain, row.dead_p0, row.structure_p1, row.readability_p2, row.total
+            "  {:<24} {:<8} {:>5} {:>9} {:>12} {:>14} {:>7}",
+            row.domain, layer, inbound, row.dead_p0, row.structure_p1, row.readability_p2, row.total
         );
     }
     if t.domain_matrix.len() > shown {
@@ -77,8 +112,10 @@ fn print_triage_domain_matrix(t: &TriageReport, top: usize) {
         let o_read: usize = rest.iter().map(|r| r.readability_p2).sum();
         let o_tot: usize = rest.iter().map(|r| r.total).sum();
         println!(
-            "  {:<28} {:>9} {:>12} {:>14} {:>7}",
+            "  {:<24} {:<8} {:>5} {:>9} {:>12} {:>14} {:>7}",
             format!("Other ({} domains)", rest.len()),
+            "-",
+            "-",
             o_dead,
             o_struct,
             o_read,
@@ -90,8 +127,8 @@ fn print_triage_domain_matrix(t: &TriageReport, top: usize) {
     let tot_read: usize = t.domain_matrix.iter().map(|r| r.readability_p2).sum();
     let tot_all: usize = t.domain_matrix.iter().map(|r| r.total).sum();
     println!(
-        "  {:<28} {:>9} {:>12} {:>14} {:>7}",
-        "Total", tot_dead, tot_struct, tot_read, tot_all
+        "  {:<24} {:<8} {:>5} {:>9} {:>12} {:>14} {:>7}",
+        "Total", "", "", tot_dead, tot_struct, tot_read, tot_all
     );
 }
 
@@ -132,12 +169,44 @@ fn print_triage_readability(t: &TriageReport) {
     }
 }
 
+fn print_triage_bottom_up(t: &TriageReport) {
+    if t.bottom_up_directories.is_empty() {
+        return;
+    }
+    println!("\nBottom-Up Burn-Down Order (Lowest Layer First — Prod Before Tests):");
+    for h in &t.bottom_up_directories {
+        let badge = dir_layer_badge(h);
+        let breakdown: Vec<String> = h
+            .kinds
+            .iter()
+            .take(4)
+            .map(|k| format!("{}×{}", k.count, short_kind_label(k.kind)))
+            .collect();
+        let note = if h.is_test_only {
+            " [clean prod deps first]"
+        } else if h.has_mixed_module && h.total > 1 {
+            " [split mixed_module first]"
+        } else {
+            ""
+        };
+        println!(
+            "  {badge}{:>4}  {:<42} (prod={}, test={} | {}){note}",
+            h.total,
+            h.target,
+            h.prod_count,
+            h.test_count,
+            breakdown.join(", ")
+        );
+    }
+}
+
 fn print_triage_hotspots(title: &str, hotspots: &[HotspotBucket]) {
     if hotspots.is_empty() {
         return;
     }
     println!("\n{title}:");
     for h in hotspots {
+        let badge = dir_layer_badge(h);
         let breakdown: Vec<String> = h
             .kinds
             .iter()
@@ -150,7 +219,7 @@ fn print_triage_hotspots(title: &str, hotspots: &[HotspotBucket]) {
             ""
         };
         println!(
-            "  {:>4}  {:<46} ({}){cascade}",
+            "  {badge}{:>4}  {:<46} ({}){cascade}",
             h.total,
             h.target,
             breakdown.join(", ")
