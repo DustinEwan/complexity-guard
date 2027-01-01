@@ -4,7 +4,7 @@
 
 Every system carries **intrinsic complexity** demanded by the problem it solves (features, scale, compliance, multi-tenancy, active experiments) and **extrinsic complexity** introduced by the implementation itself. ComplexityGuard ties your codebase's call graph to an explicit spec of active requirements so teams and coding agents can ratchet avoidable weight down to zero while keeping the complexity that genuinely belongs.
 
-Supports **TypeScript, Rust, Python, and Go** via a fast CLI (`cx`) and stdio MCP server (`cx mcp`), backed by a formal specification in **Lean 4**.
+Supports **TypeScript, Rust, Python, Go, and C/C++** via a fast CLI (`cx`) and stdio MCP server (`cx mcp`), backed by a formal specification in **Lean 4**.
 
 ## Connect your AI agent
 

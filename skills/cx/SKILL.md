@@ -1,6 +1,6 @@
 ---
 name: cx
-description: Analyze, trace, and gate unnecessary code complexity using ComplexityGuard (cx CLI and MCP server). Use when bootstrapping or maintaining .complexity/{spec,map,policy}.yaml, adopting ComplexityGuard on a brownfield codebase, querying which requirements a symbol or file serves, diagnosing dead code, retired feature flags, pass-through wrappers or re-export barrels, dependency cycles, mixed-responsibility files/folders/requirements, or running complexity policy checks in TypeScript, Rust, Python, or Go repositories.
+description: Analyze, trace, and gate unnecessary code complexity using ComplexityGuard (cx CLI and MCP server). Use when bootstrapping or maintaining .complexity/{spec,map,policy}.yaml, adopting ComplexityGuard on a brownfield codebase, querying which requirements a symbol or file serves, diagnosing dead code, retired feature flags, pass-through wrappers or re-export barrels, dependency cycles, mixed-responsibility files/folders/requirements, or running complexity policy checks in TypeScript, Rust, Python, Go, or C/C++ repositories.
 ---
 
 # ComplexityGuard (`cx`)

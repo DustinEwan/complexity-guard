@@ -1,5 +1,6 @@
 pub mod ast_util;
 pub(crate) mod boundary;
+pub mod cpp;
 pub mod git;
 pub mod go;
 pub mod metrics;
@@ -16,6 +17,9 @@ use crate::config::{
     ComplexityMap, ResolvedProjectScope, ResolvedSpec, deepest_project_index, target_matches_file,
 };
 use crate::extract::boundary::{infer_boundary_mode, infer_roots};
+use crate::extract::cpp::is_c_or_cpp_lang;
+use crate::extract::cpp::project::CppProject;
+use crate::extract::cpp::resolve::CppLinkerIndex;
 use crate::extract::git::GitSignals;
 use crate::extract::go::project::GoProject;
 use crate::extract::go::resolve::GoPackageIndex;
@@ -80,6 +84,7 @@ pub struct IncrementalExtractOutcome {
     pub total_files: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_imports(
     from_id: &str,
     lang: Language,
@@ -89,6 +94,7 @@ fn resolve_imports(
     ts_project: &TsProject,
     go_project: &GoProject,
     go_index: &GoPackageIndex,
+    cpp_project: &CppProject,
 ) -> Vec<String> {
     let mut resolved = BTreeSet::new();
     let parent = Path::new(from_id).parent().unwrap_or_else(|| Path::new(""));
@@ -104,6 +110,11 @@ fn resolve_imports(
                 resolve_python_import(from_id, parent, raw, all_ids, &mut resolved)
             }
             Language::Go => go_index.resolve_import(from_id, raw, go_project, &mut resolved),
+            Language::C | Language::Cpp => {
+                if let Some(hit) = cpp_project.resolve_include(from_id, raw, all_ids) {
+                    resolved.insert(hit);
+                }
+            }
         }
     }
     resolved.into_iter().collect()
@@ -327,6 +338,9 @@ fn build_ir<'a>(
     let go_project = GoProject::load(canonical_root, &all_ids);
     let go_index_prod = GoPackageIndex::build(&prod_extracted);
     let go_index_all = GoPackageIndex::build(extracted);
+    let cpp_project = CppProject::load(canonical_root, &all_ids);
+    let cpp_index_prod = CppLinkerIndex::build(&prod_extracted, &prod_ids, &cpp_project);
+    let cpp_index_all = CppLinkerIndex::build(extracted, &all_ids, &cpp_project);
     let py_index_prod = PythonPackageIndex::build(&prod_extracted);
     let project_scopes = map.flattened_projects();
     let delegated_ids = map.delegated_ids();
@@ -343,6 +357,8 @@ fn build_ir<'a>(
             &ts_project,
             &go_project,
             &go_index_prod,
+            &cpp_project,
+            &cpp_index_prod,
             &py_index_prod,
             git_signals,
             spec,
@@ -360,6 +376,7 @@ fn build_ir<'a>(
         &ts_project,
         &go_project,
         &go_index_prod,
+        &cpp_project,
     );
 
     let (test_nodes, test_roots) = build_test_stratum(
@@ -370,6 +387,8 @@ fn build_ir<'a>(
         &ts_project,
         &go_project,
         &go_index_all,
+        &cpp_project,
+        &cpp_index_all,
         git_signals,
         spec,
         map,
@@ -385,6 +404,7 @@ fn build_ir<'a>(
         &project_scopes,
         boundary_mode,
         &ts_project,
+        &cpp_index_prod,
     );
 
     ComplexityIr {
@@ -411,6 +431,8 @@ fn build_single_node<'a>(
     ts_project: &TsProject,
     go_project: &GoProject,
     go_index: &GoPackageIndex<'_>,
+    cpp_project: &CppProject,
+    cpp_index: &CppLinkerIndex,
     py_index: &PythonPackageIndex,
     git_signals: &GitSignals,
     spec: &ResolvedSpec,
@@ -430,6 +452,7 @@ fn build_single_node<'a>(
             ts_project,
             go_project,
             go_index,
+            cpp_project,
         )
         .into_iter()
         .collect()
@@ -448,22 +471,35 @@ fn build_single_node<'a>(
                 ts_project,
                 go_project,
                 go_index,
+                cpp_project,
             )
             .into_iter()
             .collect(),
         )
     };
     let mut deps_set = import_deps.clone();
+    let mut cpp_linker = BTreeSet::new();
     if m.language == Language::Go {
         deps_set.extend(go_index.sibling_deps(id, m));
+    } else if is_c_or_cpp_lang(m.language) {
+        cpp_linker = cpp_index.linker_deps(id, m, &import_deps, resolve_ids);
+        deps_set.extend(cpp_linker.iter().cloned());
     }
     let runtime_deps = runtime_owned.as_ref().unwrap_or(&import_deps);
+    let cpp_type_only = if is_c_or_cpp_lang(m.language) {
+        cpp_index.compile_time_header_deps(id, &deps_set, scope_extracted)
+    } else {
+        BTreeSet::new()
+    };
     let deps: Vec<String> = deps_set.into_iter().collect();
-    let type_only_deps: Vec<String> = if same_runtime && m.language != Language::Go {
+    let type_only_deps: Vec<String> = if same_runtime && m.language != Language::Go && cpp_type_only.is_empty() {
         Vec::new()
     } else {
         deps.iter()
-            .filter(|d| !runtime_deps.contains(d.as_str()))
+            .filter(|d| {
+                (!runtime_deps.contains(d.as_str()) && !cpp_linker.contains(d.as_str()))
+                    || cpp_type_only.contains(d.as_str())
+            })
             .cloned()
             .collect()
     };
@@ -479,6 +515,7 @@ fn build_single_node<'a>(
             ts_project,
             go_project,
             go_index,
+            cpp_project,
         )
     };
     let direct_import_deps = if m.raw_direct_imports.is_empty() {
@@ -493,6 +530,7 @@ fn build_single_node<'a>(
             ts_project,
             go_project,
             go_index,
+            cpp_project,
         )
     };
     let reexport_targets = if m.is_reexport_barrel || m.reexport_counts.is_empty() {
@@ -509,6 +547,7 @@ fn build_single_node<'a>(
             ts_project,
             go_project,
             go_index,
+            cpp_project,
         )
     };
     let mut volatility = git_signals.volatility_for(id);
@@ -570,6 +609,8 @@ fn build_test_stratum<'a>(
     ts_project: &TsProject,
     go_project: &GoProject,
     go_index_all: &GoPackageIndex<'_>,
+    cpp_project: &CppProject,
+    cpp_index_all: &CppLinkerIndex,
     git_signals: &GitSignals,
     spec: &ResolvedSpec,
     map: &ComplexityMap,
@@ -594,6 +635,8 @@ fn build_test_stratum<'a>(
             ts_project,
             go_project,
             go_index_all,
+            cpp_project,
+            cpp_index_all,
             &empty_py,
             git_signals,
             spec,
@@ -613,6 +656,7 @@ fn collect_reexport_target_counts<'a>(
     ts_project: &TsProject,
     go_project: &GoProject,
     go_index: &GoPackageIndex<'_>,
+    cpp_project: &CppProject,
 ) -> BTreeMap<String, BTreeMap<String, u64>> {
     let mut out: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     for (&id, &m) in extracted {
@@ -630,6 +674,7 @@ fn collect_reexport_target_counts<'a>(
                 ts_project,
                 go_project,
                 go_index,
+                cpp_project,
             );
             for t in targets {
                 counts
@@ -654,6 +699,7 @@ fn propagate_reexport_surfaces<'a>(
     ts_project: &TsProject,
     go_project: &GoProject,
     go_index: &GoPackageIndex<'_>,
+    cpp_project: &CppProject,
 ) {
     let reexport_target_counts = collect_reexport_target_counts(
         extracted,
@@ -662,6 +708,7 @@ fn propagate_reexport_surfaces<'a>(
         ts_project,
         go_project,
         go_index,
+        cpp_project,
     );
     if reexport_target_counts.is_empty() {
         return;

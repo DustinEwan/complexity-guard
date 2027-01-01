@@ -11,6 +11,8 @@ requirements:
     summary: "Parse Python modules/classes/TYPE_CHECKING guards and package imports"
   - id: cx.extract-ir.go
     summary: "Parse Go modules/methods/interfaces, go.mod/go.work workspaces, and same-package resolution"
+  - id: cx.extract-ir.cpp
+    summary: "Parse C/C++ sources/headers, CMake/compile_commands include paths, and cross-TU linker pairing"
   - id: cx.extract-ir.git
     summary: "Collect Git churn and co-change volatility signals"
 

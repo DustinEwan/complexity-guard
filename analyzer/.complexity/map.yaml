@@ -63,6 +63,12 @@ mappings:
     satisfies: [cx.extract-ir.go]
   - target: src/extract/go/resolve.rs
     satisfies: [cx.extract-ir.go]
+  - target: src/extract/cpp/mod.rs
+    satisfies: [cx.extract-ir.cpp]
+  - target: src/extract/cpp/project.rs
+    satisfies: [cx.extract-ir.cpp]
+  - target: src/extract/cpp/resolve.rs
+    satisfies: [cx.extract-ir.cpp]
   - target: src/extract/git/mod.rs
     satisfies: [cx.extract-ir.git]
 

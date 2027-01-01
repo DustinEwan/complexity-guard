@@ -7,6 +7,8 @@ pub enum Language {
     Rust,
     Python,
     Go,
+    C,
+    Cpp,
 }
 
 /// Architectural role of a module:

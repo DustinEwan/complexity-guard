@@ -1521,3 +1521,300 @@ def notify(ext):
     );
 }
 
+#[test]
+fn c_and_cpp_cmake_headers_linker_pairing_static_dead_symbols_and_tests() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for sub in ["include", "src", "tests"] {
+        fs::create_dir_all(root.join(sub)).unwrap();
+    }
+
+    fs::write(
+        root.join("CMakeLists.txt"),
+        r#"cmake_minimum_required(VERSION 3.20)
+project(demo LANGUAGES C CXX)
+target_include_directories(demo PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+"#,
+    )
+    .unwrap();
+
+    // Pure C header + `static inline` header API helper + implementation
+    fs::write(
+        root.join("include/math_util.h"),
+        r#"#ifndef MATH_UTIL_H
+#define MATH_UTIL_H
+static inline int clamp_nonneg(int v) { return v < 0 ? 0 : v; }
+int compute_total(int a, int b);
+#endif
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/math_util.c"),
+        r#"#include "math_util.h"
+
+static int dead_c_helper(int x) {
+    if (x > 0) {
+        return x * 2;
+    }
+    return 0;
+}
+
+int compute_total(int a, int b) {
+    int acc = a;
+    do {
+        acc += 1;
+        b -= 1;
+    } while (b > 0);
+    return acc;
+}
+"#,
+    )
+    .unwrap();
+
+    // C++ header + implementation with class method, range-for, switch, and anonymous namespace
+    fs::write(
+        root.join("include/billing.hpp"),
+        r#"#pragma once
+#include <vector>
+
+struct Invoice {
+    int cents;
+    int tier;
+};
+
+class BillingService {
+public:
+    int charge(const std::vector<Invoice>& items);
+};
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/billing.cpp"),
+        r#"#include <billing.hpp>
+#include <math_util.h>
+
+namespace {
+int anon_dead_helper(int n) {
+    return n > 0 ? n : -n;
+}
+}
+
+int BillingService::charge(const std::vector<Invoice>& items) {
+    int sum = 0;
+    for (const auto& inv : items) {
+        switch (inv.tier) {
+            case 1:
+                if (inv.cents > 0) {
+                    sum = compute_total(sum, inv.cents);
+                }
+                break;
+            case 2:
+                sum += inv.cents * 2;
+                break;
+            default:
+                break;
+        }
+    }
+    return sum;
+}
+"#,
+    )
+    .unwrap();
+
+    // Genuinely dead legacy C pair
+    fs::write(
+        root.join("include/legacy.h"),
+        "int legacy_fn(int x);\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/legacy.c"),
+        "#include \"legacy.h\"\nint legacy_fn(int x) { if (x > 0) { return x; } return 0; }\n",
+    )
+    .unwrap();
+
+    // Closed-world app entrypoint defining `main`
+    fs::write(
+        root.join("src/main.cpp"),
+        r#"#include <billing.hpp>
+#include <math_util.h>
+
+int main() {
+    BillingService svc;
+    return svc.charge({}) + compute_total(1, 2);
+}
+"#,
+    )
+    .unwrap();
+
+    // Stratified GoogleTest suites: one live (exercises BillingService::charge), one orphaned
+    fs::write(
+        root.join("tests/billing_test.cpp"),
+        r#"#include <billing.hpp>
+
+TEST(BillingSuite, ChargesInvoice) {
+    BillingService svc;
+    (void)svc.charge({});
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/legacy_test.cpp"),
+        r#"#include <legacy.h>
+
+TEST(LegacySuite, OldFlow) {
+    (void)legacy_fn(42);
+}
+"#,
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let policy = ComplexityPolicy::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &policy);
+
+    assert_eq!(ir.boundary_mode, BoundaryMode::ClosedWorld);
+    assert_eq!(ir.roots, vec!["src/main.cpp"]);
+
+    // Language classification: pure C `.h` & `.c` -> C; `.hpp` & `.cpp` -> Cpp
+    let lang_of = |id: &str| ir.nodes.iter().find(|n| n.id == id).unwrap().language;
+    assert_eq!(lang_of("include/math_util.h"), Language::C);
+    assert_eq!(lang_of("src/math_util.c"), Language::C);
+    assert_eq!(lang_of("include/billing.hpp"), Language::Cpp);
+    assert_eq!(lang_of("src/billing.cpp"), Language::Cpp);
+
+    // Dead modules: legacy.h & legacy.c caught; live math_util.c & billing.cpp NOT flagged dead!
+    let dead_mods: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::DeadModule)
+        .map(|f| f.node_id.as_str())
+        .collect();
+    assert!(dead_mods.contains(&"include/legacy.h"), "dead_mods={dead_mods:?}");
+    assert!(dead_mods.contains(&"src/legacy.c"), "dead_mods={dead_mods:?}");
+    assert!(!dead_mods.contains(&"src/math_util.c"), "math_util.c must be live via linker dep: {dead_mods:?}");
+    assert!(!dead_mods.contains(&"src/billing.cpp"), "billing.cpp must be live via linker dep: {dead_mods:?}");
+
+    // Zero false runtime cycles from `.c/.cpp` including their own headers
+    assert!(
+        !report.findings.iter().any(|f| f.kind == FindingKind::CyclicCoupling),
+        "standard header/impl pairing must not trigger CyclicCoupling: {:#?}",
+        report.findings
+    );
+
+    // Internal-linkage dead symbols caught (`static` in C, anonymous `namespace` in C++)
+    let dead_syms: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::DeadSymbol)
+        .map(|f| f.node_id.as_str())
+        .collect();
+    assert!(dead_syms.contains(&"src/math_util.c::dead_c_helper"), "dead_syms={dead_syms:?}");
+    assert!(dead_syms.contains(&"src/billing.cpp::anon_dead_helper"), "dead_syms={dead_syms:?}");
+    assert!(
+        !dead_syms.contains(&"include/math_util.h::clamp_nonneg"),
+        "static inline header helper must NOT be flagged DeadSymbol: {dead_syms:?}"
+    );
+
+    // Complexity metrics cover C++ `for_range_loop`, `switch`/`case`, `if`, and C `do_statement`
+    let charge_sym = ir
+        .nodes
+        .iter()
+        .find(|n| n.id == "src/billing.cpp")
+        .unwrap()
+        .symbols
+        .iter()
+        .find(|s| s.name == "BillingService::charge")
+        .expect("BillingService::charge symbol");
+    assert!(charge_sym.cyclomatic >= 5, "expected cyclomatic >= 5, got {}", charge_sym.cyclomatic);
+    assert!(charge_sym.cognitive >= 6, "expected cognitive >= 6, got {}", charge_sym.cognitive);
+
+    // Stratified tests: billing_test.cpp is live and traces to BillingService::charge; legacy_test.cpp is orphaned
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::OrphanedTest && f.node_id == "tests/legacy_test.cpp"
+        }),
+        "expected tests/legacy_test.cpp to be OrphanedTest: {:#?}",
+        report.findings
+    );
+    let trace = engine::trace_target(&ir, &spec, &map, "src/billing.cpp::BillingService::charge");
+    assert!(
+        trace
+            .test_callers
+            .iter()
+            .any(|c| c == "tests/billing_test.cpp::TEST(BillingSuite,ChargesInvoice)"),
+        "expected GoogleTest caller in trace.test_callers, got: {:?}",
+        trace.test_callers
+    );
+}
+
+#[test]
+fn cpp_open_world_library_protects_public_headers_and_impls_and_catches_dead_internal() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for sub in ["include/mylib", "src/detail"] {
+        fs::create_dir_all(root.join(sub)).unwrap();
+    }
+
+    fs::write(
+        root.join("CMakeLists.txt"),
+        "cmake_minimum_required(VERSION 3.20)\nproject(mylib LANGUAGES CXX)\n",
+    )
+    .unwrap();
+    // Ambiguous `.h` header containing C++ class/namespace -> should classify as Language::Cpp
+    fs::write(
+        root.join("include/mylib/api.h"),
+        r#"#pragma once
+namespace mylib {
+class Client {
+public:
+    int ping(int x);
+};
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/api.cpp"),
+        r#"#include <mylib/api.h>
+namespace mylib {
+int Client::ping(int x) {
+    if (x > 0) {
+        return x + 1;
+    }
+    return 0;
+}
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/detail/unused.cpp"),
+        "int internal_dead(int x) { if (x > 0) { return x * 3; } return 0; }\n",
+    )
+    .unwrap();
+
+    let spec = ResolvedSpec::default();
+    let map = ComplexityMap::default();
+    let ir = extract_repo(root, &spec, &map).unwrap();
+    let report = engine::analyze(&ir, &spec, &map, &ComplexityPolicy::default());
+
+    assert_eq!(ir.boundary_mode, BoundaryMode::OpenWorld);
+    assert_eq!(
+        ir.nodes.iter().find(|n| n.id == "include/mylib/api.h").unwrap().language,
+        Language::Cpp
+    );
+    let dead_mods: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::DeadModule)
+        .map(|f| f.node_id.as_str())
+        .collect();
+    assert_eq!(dead_mods, vec!["src/detail/unused.cpp"]);
+}
+

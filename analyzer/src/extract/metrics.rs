@@ -84,21 +84,6 @@ pub(crate) struct WalkStats {
     pub raw_type_decls: Vec<RawTypeDecl>,
 }
 
-pub fn detect_language(path: &str) -> Option<Language> {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".ts") || lower.ends_with(".tsx") {
-        Some(Language::Typescript)
-    } else if lower.ends_with(".rs") {
-        Some(Language::Rust)
-    } else if lower.ends_with(".py") {
-        Some(Language::Python)
-    } else if lower.ends_with(".go") {
-        Some(Language::Go)
-    } else {
-        None
-    }
-}
-
 pub(crate) fn finalize_module(
     lang: Language,
     stats: WalkStats,

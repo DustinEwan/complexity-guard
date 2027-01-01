@@ -1,7 +1,8 @@
 use crate::cache::{CachedFile, FileStamp, RepoCache};
 use crate::config::{IGNORE_FILE, is_ignored_path, load_ignore_patterns};
+use crate::extract::cpp::{is_c_header_path, parse_c_or_cpp};
 use crate::extract::go::parse_go;
-use crate::extract::metrics::{ExtractedModule, detect_language};
+use crate::extract::metrics::ExtractedModule;
 use crate::extract::python::parse_python;
 use crate::extract::rust::parse_rust;
 use crate::extract::typescript::parse_typescript;
@@ -120,6 +121,34 @@ fn verify_one_stamp(
     blake3::hash(&bytes).to_hex().as_str() == stamp.blake3_hex
 }
 
+pub(crate) fn detect_language(path: &str) -> Option<Language> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".ts") || lower.ends_with(".tsx") {
+        Some(Language::Typescript)
+    } else if lower.ends_with(".rs") {
+        Some(Language::Rust)
+    } else if lower.ends_with(".py") {
+        Some(Language::Python)
+    } else if lower.ends_with(".go") {
+        Some(Language::Go)
+    } else if lower.ends_with(".c") || lower.ends_with(".h") {
+        Some(Language::C)
+    } else if is_cpp_ext(&lower) {
+        Some(Language::Cpp)
+    } else {
+        None
+    }
+}
+
+fn is_cpp_ext(lower: &str) -> bool {
+    [
+        ".cc", ".cpp", ".cxx", ".c++", ".hh", ".hpp", ".hxx", ".h++", ".ipp", ".tpp", ".inl",
+        ".hip", ".cu", ".cuh",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
 fn parse_module(path: &str, source: &str) -> Result<Option<ExtractedModule>> {
     let in_test_file = is_test_code_file(path);
     match detect_language(path) {
@@ -127,6 +156,7 @@ fn parse_module(path: &str, source: &str) -> Result<Option<ExtractedModule>> {
         Some(Language::Rust) => Ok(Some(parse_rust(path, source, in_test_file)?)),
         Some(Language::Python) => Ok(Some(parse_python(path, source)?)),
         Some(Language::Go) => parse_go(path, source),
+        Some(Language::C | Language::Cpp) => Ok(Some(parse_c_or_cpp(path, source, in_test_file)?)),
         None => Ok(None),
     }
 }
@@ -138,7 +168,16 @@ fn is_manifest_file(rel: &str) -> bool {
         .unwrap_or("");
     matches!(
         file_name,
-        "tsconfig.json" | "package.json" | "Cargo.toml" | "pyproject.toml" | "go.mod" | "go.work"
+        "tsconfig.json"
+            | "package.json"
+            | "Cargo.toml"
+            | "pyproject.toml"
+            | "go.mod"
+            | "go.work"
+            | "CMakeLists.txt"
+            | "Makefile"
+            | "meson.build"
+            | "compile_commands.json"
     )
 }
 
@@ -526,6 +565,16 @@ pub(crate) fn is_test_code_file(rel: &str) -> bool {
         || file.ends_with("_tests.rs")
         || file == "tests.rs"
         || file == "test.rs"
+        || is_cpp_test_filename(file)
+}
+
+fn is_cpp_test_filename(file: &str) -> bool {
+    let cpp_exts = [".c", ".cc", ".cpp", ".cxx"];
+    cpp_exts.iter().any(|ext| {
+        file.ends_with(&format!("_test{ext}"))
+            || file.ends_with(&format!("_tests{ext}"))
+            || (file.starts_with("test_") && file.ends_with(ext))
+    })
 }
 
 pub(crate) fn is_test_root_file(rel: &str, m: &ExtractedModule) -> bool {
@@ -545,6 +594,10 @@ pub(crate) fn is_test_root_file(rel: &str, m: &ExtractedModule) -> bool {
         }
         Language::Python => {
             file.starts_with("test_") || file.ends_with("_test.py") || file == "conftest.py"
+        }
+        Language::C | Language::Cpp => {
+            !is_c_header_path(rel)
+                && (m.symbols.iter().any(|s| s.is_test) || is_cpp_test_filename(file))
         }
     }
 }

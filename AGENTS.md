@@ -8,7 +8,7 @@ For the full workflow, `.complexity/` schema details, and finding fix recipes, r
 
 ```text
 complexity-guard/
-├── analyzer/        # Rust CLI (`cx`) + stdio MCP server (`cx mcp`) for TypeScript, Rust, Python, and Go
+├── analyzer/        # Rust CLI (`cx`) + stdio MCP server (`cx mcp`) for TypeScript, Rust, Python, Go, and C/C++
 ├── formal/          # Lean 4 + Mathlib formal theory (`CodeComplexity/`) & exercises (`Examples/`)
 ├── packs/           # Built-in requirement packs (hipaa, multi-tenant, high-availability)
 ├── schema/          # Shared JSON schemas for ComplexityIR and .complexity/{spec,map,policy}.yaml

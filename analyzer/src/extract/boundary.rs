@@ -2,6 +2,8 @@ use crate::config::{
     ComplexityMap, ProjectScope, ResolvedProjectScope, ResolvedSpec, deepest_project_index,
     glob_matches,
 };
+use crate::extract::cpp::resolve::CppLinkerIndex;
+use crate::extract::cpp::{is_c_header_path, is_c_or_cpp_lang};
 use crate::extract::go::resolve::is_internal_go_path;
 use crate::extract::metrics::ExtractedModule;
 use crate::extract::python::resolve::is_top_level_python_pkg_init;
@@ -59,6 +61,16 @@ pub(crate) fn infer_boundary_mode<'a>(
         return BoundaryMode::ClosedWorld;
     }
 
+    if repo_root.join("CMakeLists.txt").exists() || repo_root.join("meson.build").exists() {
+        let has_cpp = extracted.values().any(|m| is_c_or_cpp_lang(m.language));
+        let has_cpp_main = extracted
+            .values()
+            .any(|m| is_c_or_cpp_lang(m.language) && m.is_entrypoint_hint);
+        if has_cpp && !has_cpp_main {
+            return BoundaryMode::OpenWorld;
+        }
+    }
+
     BoundaryMode::ClosedWorld
 }
 
@@ -72,7 +84,43 @@ fn rel_to_scope<'a>(id: &'a str, scope_path: &str) -> &'a str {
     }
 }
 
-fn is_open_world_root(n: &IrNode, scope_path: &str) -> bool {
+fn is_public_cpp_header(rel: &str, has_include_dir: bool) -> bool {
+    if !is_c_header_path(rel) {
+        return false;
+    }
+    let lower = rel.to_ascii_lowercase();
+    if lower.starts_with("internal/")
+        || lower.contains("/internal/")
+        || lower.starts_with("detail/")
+        || lower.contains("/detail/")
+        || lower.starts_with("private/")
+        || lower.contains("/private/")
+    {
+        return false;
+    }
+    if has_include_dir {
+        lower.starts_with("include/") || lower.starts_with("inc/")
+    } else {
+        true
+    }
+}
+
+fn scope_has_cpp_include_dir(nodes: &[&IrNode], scope_path: &str) -> bool {
+    nodes.iter().any(|n| {
+        if !is_c_or_cpp_lang(n.language) {
+            return false;
+        }
+        let lower = rel_to_scope(&n.id, scope_path).to_ascii_lowercase();
+        lower.starts_with("include/") || lower.starts_with("inc/")
+    })
+}
+
+fn is_open_world_root(
+    n: &IrNode,
+    scope_path: &str,
+    has_cpp_include_dir: bool,
+    cpp_index: Option<&CppLinkerIndex>,
+) -> bool {
     let rel = rel_to_scope(&n.id, scope_path);
     let file = Path::new(rel)
         .file_name()
@@ -83,6 +131,14 @@ fn is_open_world_root(n: &IrNode, scope_path: &str) -> bool {
         Language::Rust => matches!(file, "lib.rs" | "main.rs"),
         Language::Typescript => matches!(file, "index.ts" | "index.tsx"),
         Language::Go => !is_internal_go_path(rel) && n.symbols.iter().any(|s| s.exported),
+        Language::C | Language::Cpp => {
+            is_public_cpp_header(rel, has_cpp_include_dir)
+                || cpp_index.is_some_and(|idx| {
+                    idx.implements_any_header(&n.id, |hdr| {
+                        is_public_cpp_header(rel_to_scope(hdr, scope_path), has_cpp_include_dir)
+                    })
+                })
+        }
     }
 }
 
@@ -112,6 +168,10 @@ fn is_closed_world_entrypoint(
                 | "main.py"
                 | "__main__.py"
                 | "app.py"
+                | "main.c"
+                | "main.cc"
+                | "main.cpp"
+                | "main.cxx"
         )
         || is_top_level_python_pkg_init(rel)
 }
@@ -153,6 +213,7 @@ fn infer_scope_roots<'a>(
     boundary_mode: BoundaryMode,
     scope_path: &str,
     ts_project: &TsProject,
+    cpp_index: &CppLinkerIndex,
 ) -> BTreeSet<String> {
     let scope_ids: BTreeSet<&str> = scope_nodes.iter().map(|n| n.id.as_str()).collect();
     let extra = expand_entry_patterns(extra_entry_points, &scope_ids);
@@ -166,9 +227,10 @@ fn infer_scope_roots<'a>(
     }
 
     if boundary_mode == BoundaryMode::OpenWorld {
+        let has_cpp_inc = scope_has_cpp_include_dir(scope_nodes, scope_path);
         let mut open_roots: BTreeSet<String> = scope_nodes
             .iter()
-            .filter(|n| is_open_world_root(n, scope_path))
+            .filter(|n| is_open_world_root(n, scope_path, has_cpp_inc, Some(cpp_index)))
             .map(|n| n.id.clone())
             .collect();
         open_roots.extend(extra);
@@ -195,6 +257,7 @@ pub(crate) fn infer_roots<'a>(
     project_scopes: &[ResolvedProjectScope],
     boundary_mode: BoundaryMode,
     ts_project: &TsProject,
+    cpp_index: &CppLinkerIndex,
 ) -> Vec<String> {
     if project_scopes.is_empty() {
         let all_refs: Vec<&IrNode> = nodes.iter().collect();
@@ -206,6 +269,7 @@ pub(crate) fn infer_roots<'a>(
             boundary_mode,
             "",
             ts_project,
+            cpp_index,
         );
         if !roots.is_empty() {
             return roots.into_iter().collect();
@@ -230,6 +294,7 @@ pub(crate) fn infer_roots<'a>(
         boundary_mode,
         "",
         ts_project,
+        cpp_index,
     );
     for (idx, scope) in project_scopes.iter().enumerate() {
         if by_project[idx].is_empty() {
@@ -244,6 +309,7 @@ pub(crate) fn infer_roots<'a>(
             scope_mode,
             &scope.path,
             ts_project,
+            cpp_index,
         );
         combined.extend(sub_roots);
     }
@@ -293,8 +359,11 @@ pub(crate) fn discover_nested_projects(repo_root: &Path, ir: &ComplexityIr) -> V
         let Some(mode) = infer_nested_manifest_mode(&abs, &dir, &sub_nodes) else {
             continue;
         };
+        let has_cpp_inc = scope_has_cpp_include_dir(&sub_nodes, &dir);
         if mode == BoundaryMode::OpenWorld
-            && !sub_nodes.iter().any(|n| is_open_world_root(n, &dir))
+            && !sub_nodes
+                .iter()
+                .any(|n| is_open_world_root(n, &dir, has_cpp_inc, None))
         {
             continue;
         }
@@ -321,6 +390,8 @@ fn has_package_manifest(abs: &Path) -> bool {
         || abs.join("pyproject.toml").exists()
         || abs.join("setup.py").exists()
         || abs.join("package.json").exists()
+        || abs.join("CMakeLists.txt").exists()
+        || abs.join("meson.build").exists()
 }
 
 fn infer_nested_manifest_mode(
@@ -366,28 +437,54 @@ fn infer_nested_manifest_mode(
         }
     }
     if abs_dir.join("go.mod").exists() {
-        let go_nodes: Vec<&IrNode> = sub_nodes
-            .iter()
-            .copied()
-            .filter(|n| n.language == Language::Go)
-            .collect();
-        if go_nodes.is_empty() {
-            return None;
-        }
-        let has_root_exported_lib = go_nodes.iter().any(|n| {
-            let r = rel_to_scope(&n.id, rel_dir);
-            !r.contains('/')
-                && n.symbols.iter().any(|s| s.exported)
-                && !n.symbols.iter().any(|s| s.name == "main")
-        });
-        let has_go_main = go_nodes
-            .iter()
-            .any(|n| n.symbols.iter().any(|s| s.name == "main"));
-        return Some(if has_root_exported_lib || !has_go_main {
-            BoundaryMode::OpenWorld
-        } else {
-            BoundaryMode::ClosedWorld
-        });
+        return infer_go_nested_mode(rel_dir, sub_nodes);
+    }
+    if abs_dir.join("CMakeLists.txt").exists() || abs_dir.join("meson.build").exists() {
+        return infer_cpp_nested_mode(sub_nodes);
     }
     None
+}
+
+fn infer_go_nested_mode(rel_dir: &str, sub_nodes: &[&IrNode]) -> Option<BoundaryMode> {
+    let go_nodes: Vec<&IrNode> = sub_nodes
+        .iter()
+        .copied()
+        .filter(|n| n.language == Language::Go)
+        .collect();
+    if go_nodes.is_empty() {
+        return None;
+    }
+    let has_root_exported_lib = go_nodes.iter().any(|n| {
+        let r = rel_to_scope(&n.id, rel_dir);
+        !r.contains('/')
+            && n.symbols.iter().any(|s| s.exported)
+            && !n.symbols.iter().any(|s| s.name == "main")
+    });
+    let has_go_main = go_nodes
+        .iter()
+        .any(|n| n.symbols.iter().any(|s| s.name == "main"));
+    Some(if has_root_exported_lib || !has_go_main {
+        BoundaryMode::OpenWorld
+    } else {
+        BoundaryMode::ClosedWorld
+    })
+}
+
+fn infer_cpp_nested_mode(sub_nodes: &[&IrNode]) -> Option<BoundaryMode> {
+    let cpp_nodes: Vec<&IrNode> = sub_nodes
+        .iter()
+        .copied()
+        .filter(|n| is_c_or_cpp_lang(n.language))
+        .collect();
+    if cpp_nodes.is_empty() {
+        return None;
+    }
+    let has_cpp_main = cpp_nodes
+        .iter()
+        .any(|n| n.symbols.iter().any(|s| s.name == "main"));
+    Some(if has_cpp_main {
+        BoundaryMode::ClosedWorld
+    } else {
+        BoundaryMode::OpenWorld
+    })
 }
