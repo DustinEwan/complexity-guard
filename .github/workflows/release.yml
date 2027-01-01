@@ -11,42 +11,38 @@ permissions:
 
 jobs:
   build:
-    name: Build cx (${{ matrix.asset }})
+    name: Build cx (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - label: linux-x86_64
+            os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             asset: cx-linux-x86_64
             ext: tar.gz
             bin: cx
-            test: true
-          - os: ubuntu-24.04-arm
+          - label: linux-aarch64
+            os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset: cx-linux-aarch64
             ext: tar.gz
             bin: cx
-            test: true
-          - os: macos-latest
+          - label: darwin-arm64+x86_64
+            os: macos-latest
             target: aarch64-apple-darwin
             asset: cx-darwin-aarch64
+            extra_target: x86_64-apple-darwin
+            extra_asset: cx-darwin-x86_64
             ext: tar.gz
             bin: cx
-            test: true
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset: cx-darwin-x86_64
-            ext: tar.gz
-            bin: cx
-            test: false
-          - os: windows-latest
+          - label: windows-x86_64
+            os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: cx-windows-x86_64
             ext: zip
             bin: cx.exe
-            test: true
 
     steps:
       - name: Checkout repository
@@ -57,8 +53,11 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Install cross-compile target
+        if: matrix.extra_target != ''
+        run: rustup target add ${{ matrix.extra_target }}
+
       - name: Run tests
-        if: matrix.test
         working-directory: analyzer
         run: cargo test --locked
 
@@ -66,28 +65,45 @@ jobs:
         working-directory: analyzer
         run: cargo build --release --locked --target ${{ matrix.target }} --bin cx
 
-      - name: Package Unix archive
+      - name: Build cross-compiled release binary
+        if: matrix.extra_target != ''
+        working-directory: analyzer
+        run: cargo build --release --locked --target ${{ matrix.extra_target }} --bin cx
+
+      - name: Package Unix archives
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          mkdir -p dist
-          cp "analyzer/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
-          chmod +x "dist/${{ matrix.bin }}"
-          tar -czf "${{ matrix.asset }}.${{ matrix.ext }}" -C dist "${{ matrix.bin }}"
+          mkdir -p out
+          package_target() {
+            local target="$1"
+            local asset="$2"
+            local stage="dist-${asset}"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+            cp "analyzer/target/${target}/release/${{ matrix.bin }}" "${stage}/${{ matrix.bin }}"
+            chmod +x "${stage}/${{ matrix.bin }}"
+            tar -czf "out/${asset}.${{ matrix.ext }}" -C "$stage" "${{ matrix.bin }}"
+          }
+          package_target "${{ matrix.target }}" "${{ matrix.asset }}"
+          if [ -n "${{ matrix.extra_target }}" ]; then
+            package_target "${{ matrix.extra_target }}" "${{ matrix.extra_asset }}"
+          fi
 
       - name: Package Windows archive
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          New-Item -ItemType Directory -Force -Path dist, out | Out-Null
           Copy-Item "analyzer/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
-          Compress-Archive -Path "dist/${{ matrix.bin }}" -DestinationPath "${{ matrix.asset }}.${{ matrix.ext }}"
+          Compress-Archive -Path "dist/${{ matrix.bin }}" -DestinationPath "out/${{ matrix.asset }}.${{ matrix.ext }}"
 
-      - name: Upload build artifact
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}.${{ matrix.ext }}
+          name: ${{ matrix.label }}
+          path: out/*
+          if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
@@ -103,7 +119,10 @@ jobs:
 
       - name: Generate SHA256SUMS.txt
         working-directory: release-artifacts
-        run: sha256sum cx-* > SHA256SUMS.txt
+        run: |
+          ls -la
+          sha256sum cx-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

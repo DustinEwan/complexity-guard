@@ -5,6 +5,11 @@ All notable changes to ComplexityGuard (`cx`) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0-rc.3] - 2027-01-01
+
+### Fixed
+- Consolidated both macOS release targets (`aarch64-apple-darwin` and `x86_64-apple-darwin`) onto a single `macos-latest` CI runner in `.github/workflows/release.yml` to avoid concurrent GitHub hosted macOS runner queue timeouts.
+
 ## [1.0.0-rc.2] - 2027-01-01
 
 ### Added
