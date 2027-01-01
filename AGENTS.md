@@ -57,6 +57,7 @@ cx policy retire-requirement <req_id> [path]
 cx verify-lean [path] [--verifier-bin <path>]
 cx hooks install [path] [--subdir <dir>]
 cx skills [name | --all | --install [--global]]
+cx update [--check] [--version <vX.Y.Z>] [--force] [--no-skills]
 cx mcp
 ```
 

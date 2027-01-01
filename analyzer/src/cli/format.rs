@@ -1,10 +1,10 @@
-use code_complexity_analyzer::ir::{
+use crate::ir::{
     AnalysisReport, CertifiedFinding, ChildRequirementRollup, RequirementAttribution,
     RequirementQueryMatch, SymbolQueryMatch,
 };
 use std::collections::HashMap;
 
-pub(crate) fn print_analysis_report(report: &AnalysisReport) {
+pub fn print_analysis_report(report: &AnalysisReport) {
     println!("Root:        {}", report.root);
     println!(
         "Modules:     {} total ({} reachable from roots)",
@@ -160,7 +160,7 @@ fn finding_tag(f: &CertifiedFinding, tag_map: &HashMap<&str, String>) -> String 
     }
 }
 
-pub(crate) fn print_requirement_query_match(m: &RequirementQueryMatch, top_items: usize) {
+pub fn print_requirement_query_match(m: &RequirementQueryMatch, top_items: usize) {
     println!("\n{} — {}", m.requirement_id, m.summary);
     if let Some(layer) = &m.delegated_layer {
         println!("  delegated: {layer} (complexity lives outside this layer)");
@@ -261,7 +261,7 @@ fn print_truncated_list(label: &str, items: &[String], top_items: usize, hint_fl
     }
 }
 
-pub(crate) fn print_query_match(m: &SymbolQueryMatch, top_paths: usize) {
+pub fn print_query_match(m: &SymbolQueryMatch, top_paths: usize) {
     println!(
         "\n{} [{:?}, exported={}, reachable={}, cyclomatic={}, cognitive={}]",
         m.id, m.kind, m.exported, m.reachable_from_roots, m.cyclomatic, m.cognitive
@@ -286,7 +286,7 @@ pub(crate) fn print_query_match(m: &SymbolQueryMatch, top_paths: usize) {
     );
 }
 
-pub(crate) fn print_requirement_attributions(
+pub fn print_requirement_attributions(
     requirements: &[RequirementAttribution],
     unattributed: &[String],
     test_callers: &[String],

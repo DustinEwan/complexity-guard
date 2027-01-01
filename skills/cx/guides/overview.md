@@ -35,6 +35,7 @@ Prefer MCP tools when connected to `cx mcp`; fall back to CLI commands in a shel
 | Run optional Lean verifier | `verify_with_lean` (`path`, `verifier_bin`) | `cx verify-lean [path]` |
 | Install pre-commit Git hook | *(CLI)* | `cx hooks install [path] [--subdir <dir>]` |
 | Read bundled skill guides | *(CLI)* | `cx skills [name \| --all \| --install]` |
+| Self-update `cx` & refresh skills | *(CLI)* | `cx update [--check] [--version <vX.Y.Z>]` |
 
 ## Day-to-Day Workflow
 

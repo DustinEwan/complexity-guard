@@ -1,8 +1,12 @@
+pub mod format;
+pub mod triage_format;
+pub mod update;
+
 use anyhow::{Result, bail};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const SKILL_STUB_MD: &str = include_str!("../../skills/cx/SKILL.md");
+pub const SKILL_STUB_MD: &str = include_str!("../../../skills/cx/SKILL.md");
 
 pub struct SkillGuide {
     pub name: &'static str,
@@ -14,22 +18,22 @@ pub const SKILL_GUIDES: &[SkillGuide] = &[
     SkillGuide {
         name: "overview",
         summary: "Core mental model, MCP/CLI quick reference, and day-to-day workflow",
-        content: include_str!("../../skills/cx/guides/overview.md"),
+        content: include_str!("../../../skills/cx/guides/overview.md"),
     },
     SkillGuide {
         name: "specs",
         summary: "Schema & naming guide for .complexity/{spec,map,policy}.yaml, packs, and delegation",
-        content: include_str!("../../skills/cx/guides/specs.md"),
+        content: include_str!("../../../skills/cx/guides/specs.md"),
     },
     SkillGuide {
         name: "findings",
         summary: "How to diagnose and fix every finding kind using explain-boundary and explain-cohesion",
-        content: include_str!("../../skills/cx/guides/findings.md"),
+        content: include_str!("../../../skills/cx/guides/findings.md"),
     },
     SkillGuide {
         name: "brownfield",
         summary: "Step-by-step playbook for adopting cx and clearing debt on existing repositories",
-        content: include_str!("../../skills/cx/guides/brownfield.md"),
+        content: include_str!("../../../skills/cx/guides/brownfield.md"),
     },
 ];
 

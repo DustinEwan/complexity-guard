@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod cli;
 pub mod config;
 pub mod engine;
 pub mod extract;
@@ -6,4 +7,3 @@ pub mod ir;
 pub mod lean_verify;
 pub mod mcp;
 pub mod policy_ops;
-pub mod skills;

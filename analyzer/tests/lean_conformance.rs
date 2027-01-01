@@ -128,8 +128,12 @@ export function main(h: IHelper) { if (h) { console.log(r1, r2, r3); } }
 
 #[test]
 fn differential_lean_conformance_matches_rust_on_schema_dirs_and_stratified_tests() {
-    let bin = code_complexity_analyzer::lean_verify::find_verifier_bin(None)
-        .expect("cx-verify must be built via `cd formal && lake build cx-verify`");
+    let Ok(bin) = code_complexity_analyzer::lean_verify::find_verifier_bin(None) else {
+        if std::env::var_os("CX_REQUIRE_LEAN_VERIFY").is_some() {
+            panic!("cx-verify must be built via `cd formal && lake build cx-verify`");
+        }
+        return;
+    };
 
     let dir = TempDir::new().unwrap();
     let root = dir.path();

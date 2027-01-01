@@ -108,11 +108,13 @@ CX_BIN="$(command -v cx || echo "$HOME/.local/bin/cx")"
 
 If `$HOME/.local/bin` is not on the user's `PATH`, tell them (and ask before modifying their shell profile) and use the absolute path `$CX_BIN` in Step 4.
 
+**Updating later:** Once installed, run `cx update` (or `cx update --check` to preview) to download the latest prebuilt release, verify its SHA-256 checksum, atomically replace `cx`, and refresh any installed `.agents/skills/cx/SKILL.md` files.
+
 ---
 
 ## Step 4 — Wire up the MCP server (`cx mcp`)
 
-`cx mcp` speaks **newline-delimited JSON-RPC 2.0 over stdio** and exposes 10 tools. Use the snippet matching the user's chosen client(s) (substitute the absolute path to `cx` if `~/.local/bin` is not in GUI/non-interactive `PATH`):
+`cx mcp` speaks **newline-delimited JSON-RPC 2.0 over stdio** and exposes 13 tools. Use the snippet matching the user's chosen client(s) (substitute the absolute path to `cx` if `~/.local/bin` is not in GUI/non-interactive `PATH`):
 
 - **Claude Code:**
   ```bash

@@ -1,14 +1,15 @@
-mod cli_format;
-mod cli_triage_format;
-
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use cli_format::{
+use code_complexity_analyzer::cache;
+use code_complexity_analyzer::cli as skills;
+use code_complexity_analyzer::cli::format::{
     print_analysis_report, print_query_match, print_requirement_attributions,
     print_requirement_query_match,
 };
-use cli_triage_format::print_triage_report;
-use code_complexity_analyzer::cache;
+use code_complexity_analyzer::cli::triage_format::print_triage_report;
+use code_complexity_analyzer::cli::update::{
+    self, DEFAULT_RELEASE_REPO, UpdateOptions, UpdateOutcome,
+};
 use code_complexity_analyzer::config::{
     AcceptedWaiver, DeferredPriority, load_map, load_policy, load_spec, parse_iso_date,
     resolve_spec, save_policy, save_spec,
@@ -20,7 +21,6 @@ use code_complexity_analyzer::extract::{extract_repo, extract_repo_at_ref};
 use code_complexity_analyzer::lean_verify;
 use code_complexity_analyzer::mcp;
 use code_complexity_analyzer::policy_ops::{self, DeferRequest};
-use code_complexity_analyzer::skills;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -204,6 +204,27 @@ enum Commands {
         /// Target repository directory for local `--install` (defaults to `.`).
         #[arg(long, default_value = ".")]
         path: PathBuf,
+    },
+    /// Check for or install the latest prebuilt `cx` release from GitHub (verifies SHA-256 and refreshes installed skills).
+    Update {
+        /// Check whether a newer release is available without modifying the binary.
+        #[arg(long)]
+        check: bool,
+        /// Install a specific release tag (e.g. `v0.1.8`) instead of the latest release.
+        #[arg(long)]
+        version: Option<String>,
+        /// Reinstall even if the current version is already up to date.
+        #[arg(long)]
+        force: bool,
+        /// Skip refreshing existing `.agents/skills/cx/SKILL.md` files after updating.
+        #[arg(long)]
+        no_skills: bool,
+        /// Build and install from source via `cargo install --git` instead of downloading a prebuilt archive.
+        #[arg(long)]
+        source: bool,
+        /// Override the GitHub repository (`owner/repo`) to fetch releases from.
+        #[arg(long, default_value = DEFAULT_RELEASE_REPO)]
+        repo: String,
     },
     /// Start the stdio JSON-RPC 2.0 MCP server for coding agents.
     Mcp,
@@ -399,6 +420,14 @@ fn main() -> Result<ExitCode> {
             global,
             path,
         } => cmd_skills(name.as_deref(), all, install, global, &path),
+        Commands::Update {
+            check,
+            version,
+            force,
+            no_skills,
+            source,
+            repo,
+        } => cmd_update(check, version, force, no_skills, source, repo),
         Commands::Mcp => {
             mcp::serve_stdio()?;
             Ok(ExitCode::SUCCESS)
@@ -1042,4 +1071,53 @@ fn cmd_skills(
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn cmd_update(
+    check_only: bool,
+    version: Option<String>,
+    force: bool,
+    no_skills: bool,
+    from_source: bool,
+    repo: String,
+) -> Result<ExitCode> {
+    let outcome = update::run_update(&UpdateOptions {
+        check_only,
+        version,
+        force,
+        no_skills,
+        from_source,
+        repo,
+    })?;
+    match outcome {
+        UpdateOutcome::CheckOnly {
+            current,
+            latest,
+            update_available,
+        } => {
+            if update_available {
+                println!("Update available: {current} -> {latest} (run `cx update` to install)");
+            } else {
+                println!("cx {current} is up to date (latest: {latest}).");
+            }
+        }
+        UpdateOutcome::AlreadyUpToDate { current, latest } => {
+            println!("cx {current} is already up to date (latest: {latest}).");
+        }
+        UpdateOutcome::Updated {
+            previous,
+            installed,
+            exe_path,
+            refreshed_skills,
+        } => {
+            println!(
+                "Updated cx: {previous} -> {installed} ({})",
+                exe_path.display()
+            );
+            for s in refreshed_skills {
+                println!("Refreshed skill: {}", s.display());
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }

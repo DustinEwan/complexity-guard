@@ -121,11 +121,13 @@ mappings:
   # CLI, MCP, and Cache
   - target: src/main.rs
     satisfies: [cx.cli-mcp-surface.cli]
-  - target: src/cli_format.rs
+  - target: src/cli/mod.rs
     satisfies: [cx.cli-mcp-surface.cli]
-  - target: src/cli_triage_format.rs
+  - target: src/cli/format.rs
     satisfies: [cx.cli-mcp-surface.cli]
-  - target: src/skills.rs
+  - target: src/cli/triage_format.rs
+    satisfies: [cx.cli-mcp-surface.cli]
+  - target: src/cli/update.rs
     satisfies: [cx.cli-mcp-surface.cli]
   - target: src/mcp.rs
     satisfies: [cx.cli-mcp-surface.mcp]

@@ -1,8 +1,8 @@
-use code_complexity_analyzer::ir::{
+use crate::ir::{
     AnomalyKind, DomainMatrixRow, FindingKind, HotspotBucket, TriageReport, TriageScope,
 };
 
-pub(crate) fn print_triage_report(t: &TriageReport, top: usize) {
+pub fn print_triage_report(t: &TriageReport, top: usize) {
     let scope_label = match t.scope {
         TriageScope::Actionable => "actionable",
         TriageScope::DeferredBacklog => "deferred backlog (0 actionable)",

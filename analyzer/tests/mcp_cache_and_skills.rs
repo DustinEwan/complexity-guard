@@ -205,7 +205,7 @@ fn binary_blake3_cache_hits_on_unchanged_and_reparses_only_edited_file() {
 #[test]
 fn explain_cohesion_returns_full_cluster_members_and_skills_guides_are_bundled() {
     use code_complexity_analyzer::ir::CohesionScope;
-    use code_complexity_analyzer::skills;
+    use code_complexity_analyzer::cli as skills;
 
     // 1. Verify bundled skills catalog & evergreen stub
     assert!(skills::SKILL_STUB_MD.contains("name: cx"));

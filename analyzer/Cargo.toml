@@ -1,6 +1,6 @@
 [package]
 name = "code-complexity-analyzer"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 description = "Tree-sitter + Git complexity analyzer and MCP server backed by the Lean 4 CodeComplexity formalization."
 
@@ -18,6 +18,7 @@ rmp-serde = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
+sha2 = "0.10"
 tempfile = "3"
 tree-sitter = "0.25"
 tree-sitter-c = "0.24"
