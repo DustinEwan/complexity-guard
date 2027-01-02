@@ -10,138 +10,37 @@ use crate::extract::{extract_repo, extract_repo_at_ref};
 use crate::lean_verify;
 use crate::policy_ops::{self, DeferRequest};
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
+pub use guard_cli::{JsonRpcError, JsonRpcResponse};
+use guard_cli::McpServer;
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Write};
 use std::path::Path;
 
-#[derive(Debug, Deserialize)]
-struct JsonRpcRequest {
-    #[allow(dead_code)]
-    jsonrpc: Option<String>,
-    id: Option<Value>,
-    method: String,
-    #[serde(default)]
-    params: Value,
-}
-
-#[derive(Debug, Serialize)]
-pub struct JsonRpcResponse {
-    pub jsonrpc: &'static str,
-    pub id: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<JsonRpcError>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct JsonRpcError {
-    pub code: i64,
-    pub message: String,
+fn make_server() -> impl McpServer {
+    struct Server;
+    impl McpServer for Server {
+        fn name(&self) -> &str {
+            "complexity-guard"
+        }
+        fn version(&self) -> &str {
+            env!("CARGO_PKG_VERSION")
+        }
+        fn tools(&self) -> Value {
+            tool_definitions()
+        }
+        fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
+            call_tool(name, args)
+        }
+    }
+    Server
 }
 
 /// Run the stdio JSON-RPC 2.0 MCP server (`cx mcp`).
 pub fn serve_stdio() -> Result<()> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-
-    for line in stdin.lock().lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
-            Ok(r) => r,
-            Err(e) => {
-                let err = JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id: Value::Null,
-                    result: None,
-                    error: Some(JsonRpcError {
-                        code: -32700,
-                        message: format!("Parse error: {e}"),
-                    }),
-                };
-                writeln!(out, "{}", serde_json::to_string(&err)?)?;
-                out.flush()?;
-                continue;
-            }
-        };
-
-        // Notifications have no `id` and expect no response.
-        let Some(id) = req.id.clone() else {
-            continue;
-        };
-
-        let resp = handle_request(id, &req.method, &req.params);
-        writeln!(out, "{}", serde_json::to_string(&resp)?)?;
-        out.flush()?;
-    }
-
-    Ok(())
+    guard_cli::serve_stdio(&make_server())
 }
 
 pub fn handle_request(id: Value, method: &str, params: &Value) -> JsonRpcResponse {
-    match method {
-        "initialize" => ok(
-            id,
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "complexity-guard",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }),
-        ),
-        "tools/list" => ok(id, json!({ "tools": tool_definitions() })),
-        "tools/call" => {
-            let name = params
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match call_tool(name, &args) {
-                Ok(payload) => ok(
-                    id,
-                    json!({
-                        "content": [{
-                            "type": "text",
-                            "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
-                        }]
-                    }),
-                ),
-                Err(e) => ok(
-                    id,
-                    json!({
-                        "isError": true,
-                        "content": [{ "type": "text", "text": e.to_string() }]
-                    }),
-                ),
-            }
-        }
-        other => JsonRpcResponse {
-            jsonrpc: "2.0",
-            id,
-            result: None,
-            error: Some(JsonRpcError {
-                code: -32601,
-                message: format!("Method not found: {other}"),
-            }),
-        },
-    }
-}
-
-fn ok(id: Value, result: Value) -> JsonRpcResponse {
-    JsonRpcResponse {
-        jsonrpc: "2.0",
-        id,
-        result: Some(result),
-        error: None,
-    }
+    guard_cli::handle_request(&make_server(), id, method, params)
 }
 
 fn tool_definitions() -> Value {

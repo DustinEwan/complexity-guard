@@ -941,43 +941,28 @@ fn cmd_hooks(action: HooksAction) -> Result<ExitCode> {
 }
 
 fn install_pre_commit_hook(repo_root: &Path, subdir: Option<&str>) -> Result<ExitCode> {
-    let hooks_dir = repo_root.join(".githooks");
-    std::fs::create_dir_all(&hooks_dir)?;
-    let hook_path = hooks_dir.join("pre-commit");
     let target = subdir.unwrap_or(".");
-    let script = format!(
-        "#!/usr/bin/env bash\nset -euo pipefail\n\n\
-         if ! command -v cx >/dev/null 2>&1; then\n\
-           echo \"Error: cx binary not found on PATH; install ComplexityGuard or update PATH to run pre-commit check\" >&2\n\
-           exit 1\n\
-         fi\n\
-         cx analyze \"{target}\" --check\n"
-    );
-    std::fs::write(&hook_path, script)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755))?;
+    let check_cmd = format!("cx analyze \"{target}\" --check");
+    let res = guard_cli::install_pre_commit_hook(
+        repo_root,
+        &guard_cli::HookSpec {
+            tool_id: "cx",
+            tool_name: "ComplexityGuard",
+            bin_name: "cx",
+            check_cmd: &check_cmd,
+        },
+    )?;
+    if res.configured_git_hooks_path {
+        println!(
+            "Installed pre-commit hook at {} and set git core.hooksPath=.githooks",
+            res.hook_path.display()
+        );
+    } else {
+        println!(
+            "Wrote pre-commit hook at {} (run `git config core.hooksPath .githooks` inside a git repo to activate)",
+            res.hook_path.display()
+        );
     }
-
-    let status = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["config", "core.hooksPath", ".githooks"])
-        .status();
-    if let Ok(s) = status {
-        if s.success() {
-            println!(
-                "Installed pre-commit hook at {} and set git core.hooksPath=.githooks",
-                hook_path.display()
-            );
-            return Ok(ExitCode::SUCCESS);
-        }
-    }
-    println!(
-        "Wrote pre-commit hook at {} (run `git config core.hooksPath .githooks` inside a git repo to activate)",
-        hook_path.display()
-    );
     Ok(ExitCode::SUCCESS)
 }
 
