@@ -1,4 +1,4 @@
-use crate::ir::{NodeRole, ProtectedAspect};
+use crate::ir::types::{NodeRole, ProtectedAspect};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

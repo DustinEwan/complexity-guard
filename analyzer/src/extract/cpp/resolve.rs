@@ -1,9 +1,13 @@
 use guard_resolve::CppProject;
-use crate::extract::cpp::{is_c_header_path, is_c_or_cpp_lang};
+use guard_scan::is_c_header_path;
 use crate::extract::metrics::ExtractedModule;
-use crate::ir::NodeRole;
+use crate::ir::{Language, NodeRole};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
+
+pub(crate) fn is_c_or_cpp_lang(lang: Language) -> bool {
+    matches!(lang, Language::C | Language::Cpp)
+}
 
 /// Cross-translation-unit linker index for C/C++:
 /// pairs `.h`/`.hpp` headers with their implementing `.c`/`.cpp` translation units so

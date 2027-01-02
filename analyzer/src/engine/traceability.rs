@@ -1,5 +1,5 @@
 use crate::ir::map::ComplexityMap;
-use crate::ir::spec::ResolvedSpec;
+use crate::ir::schema::spec::ResolvedSpec;
 use crate::engine::detect::enqueue_if_live;
 use crate::ir::{CertifiedFinding, ComplexityIr, Confidence, FindingKind, IrNode};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};

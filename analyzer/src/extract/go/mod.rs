@@ -1,6 +1,7 @@
 pub mod resolve;
 pub use guard_resolve::GoProject;
 
+use crate::extract::go::resolve::is_go_exported;
 use crate::extract::metrics::{
     ExtractedModule, RawTypeDecl, WalkStats, add_param_surface, collect_type_refs,
     detect_flag_call, finalize_module, node_text, record_common_ast_node, strip_quotes,
@@ -82,10 +83,6 @@ fn has_go_build_ignore(source: &str) -> bool {
         }
     }
     false
-}
-
-pub(crate) fn is_go_exported(name: &str) -> bool {
-    name.chars().next().is_some_and(char::is_uppercase)
 }
 
 fn walk_go(node: Node<'_>, src: &[u8], stats: &mut WalkStats) {

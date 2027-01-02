@@ -1,7 +1,38 @@
 use crate::engine::graph::propagated_volatility;
-use crate::engine::layout::{build_reverse_deps, group_by_parent_dir, parent_dir};
 use crate::ir::{CertifiedFinding, ComplexityIr, Confidence, FindingKind, IrNode, NodeRole};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub(crate) fn build_reverse_deps<'a>(
+    working: &'a ComplexityIr,
+    node_map: &HashMap<&str, &'a IrNode>,
+) -> HashMap<&'a str, Vec<&'a str>> {
+    let mut rev: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+    for n in &working.nodes {
+        for dep in &n.deps {
+            if dep != &n.id {
+                if let Some(&target) = node_map.get(dep.as_str()) {
+                    rev.entry(target.id.as_str()).or_default().push(n.id.as_str());
+                }
+            }
+        }
+    }
+    rev
+}
+
+pub(crate) fn group_by_parent_dir(working: &ComplexityIr) -> BTreeMap<String, Vec<&IrNode>> {
+    let mut by_dir: BTreeMap<String, Vec<&IrNode>> = BTreeMap::new();
+    for node in &working.nodes {
+        by_dir.entry(parent_dir(&node.id)).or_default().push(node);
+    }
+    by_dir
+}
+
+pub(crate) fn parent_dir(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((dir, _)) => dir.to_string(),
+        None => ".".to_string(),
+    }
+}
 
 /// Detect modules placed in a directory with zero sibling connections whose entire active
 /// dependency neighborhood (both incoming callers and outgoing dependencies) lives in a

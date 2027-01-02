@@ -3,7 +3,7 @@ mod req;
 pub use req::query_requirements;
 
 use crate::ir::map::{ComplexityMap, glob_matches};
-use crate::ir::spec::ResolvedSpec;
+use crate::ir::schema::spec::ResolvedSpec;
 use crate::engine::query::req::matching_requirement_ids;
 use crate::engine::trace::{TraceContext, short_ident};
 use crate::ir::{ComplexityIr, IrNode, QueryReport, SymbolQueryMatch};

@@ -1,11 +1,12 @@
 pub mod relocate;
 
 use crate::engine::graph::{module_exposure, propagated_volatility};
+use crate::engine::layout::relocate::{build_reverse_deps, group_by_parent_dir};
 use crate::engine::trace::short_ident;
 use crate::ir::{
     CertifiedFinding, ComplexityIr, Confidence, FindingKind, IrNode, Language, NodeRole,
 };
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Detect over-fragmented private modules inside a directory via the two-sided
 /// `PartitionGraph` merge criterion (`trivial_lt_partitionCost_iff` + `repartitionReduction`
@@ -416,36 +417,4 @@ fn compute_reachability(adj: &[Vec<usize>]) -> Vec<Vec<bool>> {
         }
     }
     reaches
-}
-
-pub(crate) fn build_reverse_deps<'a>(
-    working: &'a ComplexityIr,
-    node_map: &HashMap<&str, &'a IrNode>,
-) -> HashMap<&'a str, Vec<&'a str>> {
-    let mut rev: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
-    for n in &working.nodes {
-        for dep in &n.deps {
-            if dep != &n.id {
-                if let Some(&target) = node_map.get(dep.as_str()) {
-                    rev.entry(target.id.as_str()).or_default().push(n.id.as_str());
-                }
-            }
-        }
-    }
-    rev
-}
-
-pub(crate) fn group_by_parent_dir(working: &ComplexityIr) -> BTreeMap<String, Vec<&IrNode>> {
-    let mut by_dir: BTreeMap<String, Vec<&IrNode>> = BTreeMap::new();
-    for node in &working.nodes {
-        by_dir.entry(parent_dir(&node.id)).or_default().push(node);
-    }
-    by_dir
-}
-
-pub(crate) fn parent_dir(path: &str) -> String {
-    match path.rsplit_once('/') {
-        Some((dir, _)) => dir.to_string(),
-        None => ".".to_string(),
-    }
 }

@@ -1,4 +1,4 @@
-use crate::ir::policy::ComplexityPolicy;
+use crate::ir::schema::policy::ComplexityPolicy;
 use guard_scan::is_test_code_file;
 use crate::ir::{
     AnalysisReport, AnomalyKind, CertifiedFinding, DirTopology, DomainMatrixRow, DominoStage,

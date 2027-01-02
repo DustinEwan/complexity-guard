@@ -31,7 +31,7 @@ use crate::extract::typescript::resolve_ts_import;
 use crate::ir::map::{
     ComplexityMap, ResolvedProjectScope, deepest_project_index, target_matches_file,
 };
-use crate::ir::spec::ResolvedSpec;
+use crate::ir::schema::spec::ResolvedSpec;
 use guard_resolve::{CppProject, GoProject, TsProject};
 use guard_scan::FileStamp;
 use crate::ir::{ComplexityIr, Confidence, IR_SCHEMA_VERSION, IrNode, Language, ProtectedAspect};

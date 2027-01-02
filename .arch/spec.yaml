@@ -1,5 +1,7 @@
 # Functional Core + Least-Privilege Pipeline architecture (consistent across Guard tools):
 #   cli -> mcp / app  ->  {config, extract, verify} (mutually isolated)  ->  core  ->  ir
+require_mapped_modules: true
+forbid_cycles: true
 zones:
   - ir
   - core
@@ -66,3 +68,23 @@ allowed_caps:
   - { zone: mcp, cap: fs }
   - { zone: mcp, cap: process }
   - { zone: mcp, cap: env }
+
+tests:
+  zones:
+    - test:integration
+  allowed_edges:
+    - { kind: "*", src_zone: "test:integration", dst_zone: "test:integration" }
+    - { kind: "*", src_zone: "test:integration", dst_zone: ir }
+    - { kind: "*", src_zone: "test:integration", dst_zone: core }
+    - { kind: "*", src_zone: "test:integration", dst_zone: config }
+    - { kind: "*", src_zone: "test:integration", dst_zone: extract }
+    - { kind: "*", src_zone: "test:integration", dst_zone: verify }
+    - { kind: "*", src_zone: "test:integration", dst_zone: app }
+    - { kind: "*", src_zone: "test:integration", dst_zone: cli }
+    - { kind: "*", src_zone: "test:integration", dst_zone: mcp }
+  allowed_caps:
+    - { zone: "test:integration", cap: fs }
+    - { zone: "test:integration", cap: process }
+    - { zone: "test:integration", cap: env }
+    - { zone: "test:integration", cap: cli }
+    - { zone: "test:integration", cap: exit_code }

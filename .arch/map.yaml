@@ -27,6 +27,11 @@ zones:
     paths:
       - analyzer/src/mcp.rs
 
+test_zones:
+  - zone: "test:integration"
+    paths:
+      - analyzer/tests/**
+
 capabilities:
   - cap: fs
     imports:

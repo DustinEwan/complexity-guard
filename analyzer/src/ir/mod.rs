@@ -1,9 +1,8 @@
 pub mod explain;
 pub mod map;
-pub mod policy;
 pub mod query;
 pub mod report;
-pub mod spec;
+pub mod schema;
 pub mod triage;
 pub mod types;
 
@@ -16,14 +15,17 @@ pub use query::{
     RequirementQueryReport, RequirementSymbolSummary, SymbolQueryMatch, TraceReport,
 };
 pub use report::{
-    AnalysisReport, AxisWeights, CertifiedFinding, DeferredBundleSummary, DiffReport, DirTopology,
-    FindingKind, MultiAxisCost, ParetoDiffVerdict, SpecContext,
+    AnalysisReport, CertifiedFinding, DeferredBundleSummary, DiffReport, DirTopology, FindingKind,
+    ParetoDiffVerdict, SpecContext,
 };
 pub use triage::{
     AnomalyKind, DomainMatrixRow, DominoStage, HotspotBucket, KindCount, KindTriageBucket,
     ReadabilityTriage, SeverityBucket, TriageAnomaly, TriageReport, TriageScope,
 };
-pub use types::{BoundaryMode, Confidence, Language, NodeRole, ProtectedAspect, SymbolKind};
+pub use types::{
+    AxisWeights, BoundaryMode, Confidence, Language, MultiAxisCost, NodeRole, ProtectedAspect,
+    SymbolKind,
+};
 
 use serde::{Deserialize, Serialize};
 

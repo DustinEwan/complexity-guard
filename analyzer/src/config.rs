@@ -2,11 +2,11 @@ pub use crate::ir::map::{
     ComplexityMap, DelegatedRequirement, MAP_FILE, ProjectScope, ResolvedProjectScope,
     TraceMapping, deepest_project_index, glob_matches, scope_contains_file, target_matches_file,
 };
-pub use crate::ir::policy::{
+pub use crate::ir::schema::policy::{
     AcceptedWaiver, ComplexityPolicy, DeferredBundle, DeferredPriority, EffectiveWaivers,
     POLICY_FILE, is_date_expired, parse_iso_date, today_iso_date,
 };
-pub use crate::ir::spec::{
+pub use crate::ir::schema::spec::{
     CONFIG_DIR, ComplexitySpec, IGNORE_FILE, Requirement, RequirementPack, ResolvedSpec, SPEC_FILE,
 };
 

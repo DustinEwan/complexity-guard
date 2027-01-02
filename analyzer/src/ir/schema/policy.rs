@@ -1,4 +1,4 @@
-use crate::ir::report::AxisWeights;
+use crate::ir::types::AxisWeights;
 pub use guard_policy::{
     AcceptedWaiver, DeferredBundle, DeferredPriority, EffectiveWaivers, is_date_expired,
     parse_iso_date, today_iso_date,

@@ -27,9 +27,9 @@ pub use trace::trace_target;
 pub use triage::{TriageOptions, build_triage_report};
 
 use crate::ir::map::{ComplexityMap, TraceMapping};
-use crate::ir::policy::{ComplexityPolicy, is_date_expired, today_iso_date};
-use crate::ir::spec::{ComplexitySpec, Requirement, ResolvedSpec};
-use crate::engine::cohesion::{
+use crate::ir::schema::policy::{ComplexityPolicy, is_date_expired, today_iso_date};
+use crate::ir::schema::spec::{ComplexitySpec, Requirement, ResolvedSpec};
+use crate::engine::cohesion::dir_req::{
     detect_mixed_responsibility_directories, detect_mixed_responsibility_requirements,
 };
 use crate::engine::cohesion::symbol::detect_mixed_responsibility_modules;

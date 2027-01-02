@@ -17,11 +17,13 @@ mappings:
     satisfies: [cx.certified-engine.query-trace]
   - target: src/ir/triage.rs
     satisfies: [cx.certified-engine.triage]
-  - target: src/ir/spec.rs
-    satisfies: [cx.spec-policy-config.spec-policy]
   - target: src/ir/map.rs
     satisfies: [cx.spec-policy-config.map]
-  - target: src/ir/policy.rs
+  - target: src/ir/schema/mod.rs
+    satisfies: [cx.spec-policy-config.spec-policy]
+  - target: src/ir/schema/spec.rs
+    satisfies: [cx.spec-policy-config.spec-policy]
+  - target: src/ir/schema/policy.rs
     satisfies: [cx.spec-policy-config.spec-policy]
 
   # Config & packs
@@ -90,6 +92,8 @@ mappings:
   - target: src/engine/traceability.rs
     satisfies: [cx.certified-engine.traceability]
   - target: src/engine/cohesion/mod.rs
+    satisfies: [cx.certified-engine.cohesion]
+  - target: src/engine/cohesion/dir_req.rs
     satisfies: [cx.certified-engine.cohesion]
   - target: src/engine/cohesion/symbol.rs
     satisfies: [cx.certified-engine.cohesion]

@@ -6,7 +6,7 @@ use crate::extract::python::parse_python;
 use crate::extract::rust::parse_rust;
 use crate::extract::typescript::parse_typescript;
 use crate::ir::Language;
-use crate::ir::spec::IGNORE_FILE;
+use crate::ir::schema::spec::IGNORE_FILE;
 use anyhow::Result;
 use guard_policy::{is_ignored_path, load_ignore_patterns};
 use guard_scan::FileStamp;

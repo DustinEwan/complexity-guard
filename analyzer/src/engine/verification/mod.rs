@@ -1,7 +1,7 @@
 pub mod cohesion;
 mod subjects;
 
-use crate::ir::policy::ComplexityPolicy;
+use crate::ir::schema::policy::ComplexityPolicy;
 use crate::engine::cohesion::parallel::parallel_map_ordered;
 use crate::engine::cohesion::partition::tarjan_scc_indices;
 use crate::engine::verification::cohesion::{

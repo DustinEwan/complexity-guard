@@ -19,22 +19,8 @@ thread_local! {
     static CPP_PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn is_c_or_cpp_lang(lang: Language) -> bool {
-    matches!(lang, Language::C | Language::Cpp)
-}
-
-pub(crate) fn is_c_header_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".h")
-        || lower.ends_with(".hh")
-        || lower.ends_with(".hpp")
-        || lower.ends_with(".hxx")
-        || lower.ends_with(".h++")
-        || lower.ends_with(".ipp")
-        || lower.ends_with(".tpp")
-        || lower.ends_with(".inl")
-        || lower.ends_with(".cuh")
-}
+pub(crate) use crate::extract::cpp::resolve::is_c_or_cpp_lang;
+pub(crate) use guard_scan::is_c_header_path;
 
 pub(crate) fn parse_c_or_cpp(
     path: &str,

@@ -1,4 +1,4 @@
-use crate::ir::SymbolKind;
+use crate::ir::types::SymbolKind;
 use serde::{Deserialize, Serialize};
 
 /// Reverse attribution explaining which active requirement(s) a module or symbol serves,

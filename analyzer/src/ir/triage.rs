@@ -1,4 +1,4 @@
-use crate::ir::{DeferredBundleSummary, FindingKind};
+use crate::ir::report::{DeferredBundleSummary, FindingKind};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,7 +1,7 @@
 use crate::engine::cohesion::parallel::parallel_map_ordered;
 use crate::engine::cohesion::partition::{PartitionCluster, PartitionGraph};
 use crate::engine::cohesion::symbol::{MODULE_BOUNDARY_CEREMONY, bind_method_to_owner};
-use crate::engine::cohesion::{DIRECTORY_BOUNDARY_CEREMONY, parent_dir};
+use crate::engine::cohesion::dir_req::{DIRECTORY_BOUNDARY_CEREMONY, parent_dir};
 use crate::engine::verification::subjects::ProdSubjectIndex;
 use crate::ir::{CertifiedFinding, ComplexityIr, Confidence, FindingKind, IrNode};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};

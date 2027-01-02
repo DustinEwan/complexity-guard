@@ -1,6 +1,6 @@
 use super::{is_subsequence, levenshtein};
 use crate::ir::map::ComplexityMap;
-use crate::ir::spec::ResolvedSpec;
+use crate::ir::schema::spec::ResolvedSpec;
 use crate::engine::trace::short_ident;
 use crate::ir::{
     ChildRequirementRollup, ComplexityIr, IrNode, RequirementQueryMatch, RequirementQueryReport,
