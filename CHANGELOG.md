@@ -5,6 +5,18 @@ All notable changes to ComplexityGuard (`cx`) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2027-01-02
+
+### Changed
+- **Shared `guard-cli 0.2.0` self-updater:** Migrated `cx update` onto the shared SHA-256 verified self-updater in `guard-cli 0.2.0`, eliminating ~430 lines of duplicated updater code across the Guard suite.
+- **Generalized Agent Skill guides (`skills/cx/`):** Documented nested `projects:` + `extra_entry_points:` + `satisfies:` for dynamically-discovered TypeScript/JavaScript directories (clarifying that TS/JS `open_world` only auto-discovers `index.*`), and clarified `test_paths:` (test helper files) vs. `entry_points:` (production roots).
+
+## [1.0.1] - 2027-01-02
+
+### Added
+- **Self-hosted ArchGuard (`ax`) compliance:** Adopted strict ArchGuard boundaries (`require_mapped_modules: true`, `forbid_cycles: true`, stratified `tests:` rules) across `analyzer/`, breaking 5 intra-package `mod.rs ↔ child` cycles while keeping both `cx` and `ax --verify-lean` at zero waivers.
+- **Harness post-edit hook:** Added `.agents/ax-post-edit.py` alongside `.agents/cx-post-edit.py`.
+
 ## [1.0.0] - 2027-01-01
 
 First stable release of ComplexityGuard (`cx`).

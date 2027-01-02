@@ -175,7 +175,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "code-complexity-analyzer"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -191,7 +191,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "sha2",
  "tempfile",
  "tree-sitter",
  "tree-sitter-c",
@@ -350,13 +349,15 @@ dependencies = [
 
 [[package]]
 name = "guard-cli"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9067b0dc6d4d34ee4e333574bd2becb7dd9b213920fe7ad8b4c41225c5c427d7"
+checksum = "d5683c1336fb2a452e583e3394e701a0be38e6cac75ccdaafd7c197690f989d0"
 dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]
