@@ -48,6 +48,9 @@ projects:                   # optional nested subprojects (arbitrarily nestable;
         boundary_mode: closed_world
         entry_points: [main.go]
         satisfies: [sdk.cli]
+  - path: web/catalog       # dynamically-discovered entry directory (routes, plugins, visual catalogs)
+    extra_entry_points: ["*.js"]  # glob relative to `path:` -> marks roots AND auto-attributes `satisfies:`
+    satisfies: [tooling]
 mappings:
   - target: src/auth/totp.ts::verifyTotp  # exact FILE path or FILE::symbol (NO globs, NO directories!)
     satisfies: [auth.totp]
@@ -61,8 +64,8 @@ delegated:                  # mutually exclusive with mappings: handled outside 
 - **`projects:` (Nested Subprojects, SDKs, & Dynamically-Discovered Entry Directories):** Use `projects:` whenever a subdirectory has different boundary semantics from its parent:
   - an `open_world` published Go/Rust/Python/TS SDK or library inside a `closed_world` app,
   - a `closed_world` CLI inside an `open_world` library, OR
-  - **any directory whose files are discovered dynamically at build/run time by a framework, bundler, file-system router, plugin loader, or catalog runner** (each exported module becomes a live root automatically attributed to `satisfies:`, with no need to enumerate dozens of files in `mappings:`).
-  Each project applies language-aware root rules (so Go `internal/` files and Python `_private.py` helpers are **still** checked for dead code!), automatically attributes its discovered roots to `satisfies:`, and supports arbitrary nesting where the innermost `path:` wins. **Prefer `projects:` over `extra_entry_points:`** for multi-file directories: `extra_entry_points:` only marks files reachable as roots and does **not** attribute a requirement (so files not reachable from an explicit `mappings:` entry will still trigger `unmapped-target`).
+  - **any directory whose files are discovered dynamically at build/run time by a framework, bundler, file-system router, plugin loader, or catalog runner:** declare `path:`, `extra_entry_points:` (glob relative to `path:`, e.g. `["*.js"]` or `["**/*.tsx"]`), and `satisfies: [<req>]` — every matched file becomes a live root automatically attributed to `satisfies:`, with no need to enumerate dozens of files in `mappings:`! *(Note: `boundary_mode: open_world` alone only auto-discovers language-standard public roots — Go exported non-`internal/`, Python non-`_*.py`, Rust `lib.rs`, TS/JS `index.*` — so for TS/JS directories without `index.*`, always pair `projects:` with `extra_entry_points:`!)*
+  Each project applies language-aware root rules (so Go `internal/` files and Python `_private.py` helpers are **still** checked for dead code!), automatically attributes its discovered roots to `satisfies:`, and supports arbitrary nesting where the innermost `path:` wins. **Prefer `projects:` (with `extra_entry_points:` + `satisfies:`) over top-level `extra_entry_points:`:** top-level `extra_entry_points:` only marks files reachable as roots and does **not** attribute a requirement (so files not reachable from an explicit `mappings:` entry will still trigger `unmapped-target`).
 - **`test_paths` & `tests/` stratum semantics:** `cx` automatically classifies standard test suites (`*.test.*`, `*.spec.*`, `*_test.*`, `test_*.*`) as **test roots**, and all other files under `tests/` or matching `test_paths:` as **test helpers** (requiring a live test-root caller, otherwise flagging `dead-test`).
   - Declare custom test-helper/fixture directories (`mcptest/`, `testutil/`, `__mocks__/`) under `test_paths:` so they live in the test stratum (never falsely flagged as production `DeadModule`, and never excluded via `.complexityignore`).
   - **Do not put dynamically-discovered files with non-test filenames into `test_paths:`** — without a `*.test.*` importer they will flag `dead-test`; declare their directory as an `open_world` `projects:` entry with `satisfies:` instead.
