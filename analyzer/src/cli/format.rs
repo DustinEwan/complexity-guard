@@ -5,6 +5,7 @@ use crate::ir::{
 use std::collections::HashMap;
 
 pub fn print_analysis_report(report: &AnalysisReport) {
+    println!("ComplexityGuard (cx)");
     println!("Root:        {}", report.root);
     println!(
         "Modules:     {} total ({} reachable from roots)",
