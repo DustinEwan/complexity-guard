@@ -18,9 +18,9 @@ Create these files in one clean pass (see `cx skills specs` for exact syntax):
    - Set `boundary_mode: closed_world` for apps and mixed app + SDK monorepos (`open_world` only for pure library repos with no app binary).
    - Define real top-level domain requirements (`auth`, `billing`, `cli`, `providers`, etc.) and dot-delimited children where clearly distinct.
 3. **`.complexity/map.yaml`**:
-   - List real binaries in `entry_points:` and standalone plugin/script globs in `extra_entry_points:`.
-   - For any nested exported library/SDK subprojects (e.g. `extensions/sdk`, `packages/sdk`, crates/modules with their own `go.mod`/`Cargo.toml`/`pyproject.toml`/`package.json`), declare them under **`projects:`** with `boundary_mode: open_world` and `satisfies: [<domain>]` (you can also nest a `closed_world` CLI inside an `open_world` SDK — innermost `path:` wins).
-   - List any non-standard test-helper/fixture directories (`mcptest/`, `testutil/`, `__mocks__/`) in `test_paths:`.
+   - List real binaries/scripts in `entry_points:` (keeping standalone executable scripts outside `tests/`, since paths under `tests/` stay in the test stratum even if listed in `entry_points:`).
+   - For any nested exported library/SDK subprojects **or any multi-file directory whose files are discovered dynamically by a framework, router, plugin loader, or catalog runner**, declare them under **`projects:`** with `boundary_mode: open_world` and `satisfies: [<domain>]` (you can also nest a `closed_world` CLI inside an `open_world` SDK — innermost `path:` wins). Prefer `projects:` over `extra_entry_points:` globs so discovered roots automatically inherit requirement attribution instead of triggering `unmapped-target`.
+   - List any non-standard test-helper/fixture directories (`mcptest/`, `testutil/`, `__mocks__/`) in `test_paths:` (for helpers imported by test suites — never for non-test-named dynamically-discovered entry files).
    - Map every active requirement using **exact file paths or `file::symbol` targets** (never bare directory/package names).
 4. **`.complexity/policy.yaml`**: `allowance: 0`, `accepted: []`, `deferred: []`.
 5. **`.gitignore`**: Add `.complexity/cache.cx`.
