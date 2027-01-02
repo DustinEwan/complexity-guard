@@ -43,58 +43,55 @@ fn finding_file_uri(f: &CertifiedFinding) -> Option<&str> {
     if path.is_empty() { None } else { Some(path) }
 }
 
-fn escape_github_prop(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace('\r', "%0D")
-        .replace('\n', "%0A")
-        .replace(':', "%3A")
-        .replace(',', "%2C")
-}
-
-fn escape_github_msg(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace('\r', "%0D")
-        .replace('\n', "%0A")
-}
-
 /// Emit GitHub Actions workflow commands (`::error ...::` / `::notice::`) so actionable
 /// complexity findings appear inline on pull request diffs.
 pub fn format_github_annotations(report: &AnalysisReport) -> String {
-    let mut lines = Vec::new();
-    for f in &report.findings {
-        if f.accepted {
-            continue;
-        }
-        let rule = rule_id_for_kind(f.kind);
-        let mut props = Vec::new();
-        if let Some(file) = finding_file_uri(f) {
-            props.push(format!("file={}", escape_github_prop(file)));
-        }
-        if let Some(line) = f.line {
-            props.push(format!("line={line}"));
-        }
-        props.push(format!("title={}", escape_github_prop(rule)));
-        let prop_str = props.join(",");
-        let msg = escape_github_msg(&format!("{} — {}", f.id, f.reason));
-        lines.push(format!("::error {prop_str}::{msg}"));
-    }
+    let mut diagnostics: Vec<guard_output::Diagnostic> = report
+        .findings
+        .iter()
+        .filter(|f| !f.accepted)
+        .map(|f| guard_output::Diagnostic {
+            id: f.id.clone(),
+            rule: rule_id_for_kind(f.kind).to_string(),
+            severity: guard_output::Severity::Error,
+            file: finding_file_uri(f).map(str::to_string),
+            line: f.line,
+            message: format!("{} — {}", f.id, f.reason),
+            help: None,
+        })
+        .collect();
     for exp in &report.expired_bundles {
-        lines.push(format!(
-            "::error title=cx/expired-bundle::Deferred bundle '{}' expired (as of {}).",
-            escape_github_msg(exp),
-            report.as_of
-        ));
+        diagnostics.push(guard_output::Diagnostic {
+            id: format!("expired:{exp}"),
+            rule: "cx/expired-bundle".to_string(),
+            severity: guard_output::Severity::Error,
+            file: None,
+            line: None,
+            message: format!(
+                "Deferred bundle '{exp}' expired (as of {}).",
+                report.as_of
+            ),
+            help: None,
+        });
     }
     let gate = if report.passes_policy { "PASS" } else { "FAIL" };
-    lines.push(format!(
-        "::notice title=ComplexityGuard::Policy Gate: {gate} | Structural={} | Debt: certified={} (actionable={}), policy_checks={} (actionable={})",
-        report.total_structural_cost,
-        report.total_certified_savings,
-        report.actionable_savings,
-        report.policy_violations,
-        report.actionable_policy_violations
-    ));
-    lines.join("\n")
+    diagnostics.push(guard_output::Diagnostic {
+        id: "summary".to_string(),
+        rule: "ComplexityGuard".to_string(),
+        severity: guard_output::Severity::Note,
+        file: None,
+        line: None,
+        message: format!(
+            "Policy Gate: {gate} | Structural={} | Debt: certified={} (actionable={}), policy_checks={} (actionable={})",
+            report.total_structural_cost,
+            report.total_certified_savings,
+            report.actionable_savings,
+            report.policy_violations,
+            report.actionable_policy_violations
+        ),
+        help: None,
+    });
+    guard_output::format_github_annotations(&diagnostics)
 }
 
 /// Emit a standards-compliant SARIF 2.1.0 report for GitHub Code Scanning and IDE integrations.

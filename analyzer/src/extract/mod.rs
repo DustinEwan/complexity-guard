@@ -18,10 +18,8 @@ use crate::config::{
 };
 use crate::extract::boundary::{infer_boundary_mode, infer_roots};
 use crate::extract::cpp::is_c_or_cpp_lang;
-use crate::extract::cpp::project::CppProject;
 use crate::extract::cpp::resolve::CppLinkerIndex;
 use crate::extract::git::GitSignals;
-use crate::extract::go::project::GoProject;
 use crate::extract::go::resolve::GoPackageIndex;
 use crate::extract::python::resolve::{PythonPackageIndex, resolve_python_import};
 use crate::extract::rust::resolve::{
@@ -31,8 +29,8 @@ use crate::extract::scan::{
     extract_uncached_parallel, is_test_code_file, is_test_root_file, parallel_map_ordered,
     scan_and_extract_incremental, verify_stamps_unchanged, walk_repo_files,
 };
-use crate::extract::typescript::project::TsProject;
 use crate::extract::typescript::resolve_ts_import;
+use guard_resolve::{CppProject, GoProject, TsProject};
 use crate::ir::{ComplexityIr, Confidence, IR_SCHEMA_VERSION, IrNode, Language, ProtectedAspect};
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, HashSet};

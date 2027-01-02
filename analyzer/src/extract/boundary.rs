@@ -7,7 +7,7 @@ use crate::extract::cpp::{is_c_header_path, is_c_or_cpp_lang};
 use crate::extract::go::resolve::is_internal_go_path;
 use crate::extract::metrics::ExtractedModule;
 use crate::extract::python::resolve::is_top_level_python_pkg_init;
-use crate::extract::typescript::project::TsProject;
+use guard_resolve::TsProject;
 use crate::ir::{BoundaryMode, ComplexityIr, IrNode, Language};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

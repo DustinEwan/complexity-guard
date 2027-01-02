@@ -26,20 +26,7 @@ pub const IGNORE_FILE: &str = ".complexityignore";
 /// Load out-of-scope file exclusion patterns from `.complexityignore` at `repo_root`.
 /// Intended strictly for non-authored generated/vendored artifacts (`src/generated/**`, `vendor/**`).
 pub fn load_ignore_patterns(repo_root: &Path) -> Vec<String> {
-    let path = repo_root.join(IGNORE_FILE);
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    raw.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| {
-            l.trim_start_matches("./")
-                .trim_start_matches('/')
-                .to_string()
-        })
-        .filter(|l| !l.is_empty())
-        .collect()
+    guard_policy::load_ignore_patterns(repo_root, IGNORE_FILE)
 }
 
 /// Match a POSIX relative path against `.complexityignore` patterns.
@@ -47,17 +34,7 @@ pub fn load_ignore_patterns(repo_root: &Path) -> Vec<String> {
 /// prefixes (`vendor/` or `vendor`). Patterns without `/` match basenames at any depth
 /// (standard `.gitignore` semantics).
 pub fn is_ignored_path(rel_path: &str, patterns: &[String]) -> bool {
-    let file_name = rel_path.rsplit_once('/').map_or(rel_path, |(_, f)| f);
-    patterns.iter().any(|raw| {
-        let pat = raw.trim_end_matches('/');
-        if pat.contains('*') {
-            glob_matches(pat, rel_path) || (!pat.contains('/') && glob_matches(pat, file_name))
-        } else {
-            rel_path == pat
-                || rel_path.starts_with(&format!("{pat}/"))
-                || (!pat.contains('/') && file_name == pat)
-        }
-    })
+    guard_policy::is_ignored_path(rel_path, patterns)
 }
 
 const STD_HIPAA_YAML: &str = include_str!("../../../packs/hipaa.yaml");

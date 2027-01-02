@@ -275,55 +275,7 @@ fn matches_any_test_pattern(patterns: &[String], file_id: &str) -> bool {
 
 /// Match a POSIX path against a glob pattern supporting `*` (within a segment) and `**`
 /// (zero or more path segments).
-pub fn glob_matches(pattern: &str, path: &str) -> bool {
-    let p_segs: Vec<&str> = pattern.split('/').collect();
-    let s_segs: Vec<&str> = path.split('/').collect();
-    match_segments(&p_segs, &s_segs)
-}
-
-fn match_segments(p: &[&str], s: &[&str]) -> bool {
-    if p.is_empty() {
-        return s.is_empty();
-    }
-    if p[0] == "**" {
-        return match_segments(&p[1..], s) || (!s.is_empty() && match_segments(p, &s[1..]));
-    }
-    if s.is_empty() {
-        return false;
-    }
-    match_single_segment(p[0], s[0]) && match_segments(&p[1..], &s[1..])
-}
-
-fn match_single_segment(pat: &str, text: &str) -> bool {
-    let parts: Vec<&str> = pat.split('*').collect();
-    if parts.len() == 1 {
-        return pat == text;
-    }
-    let mut rest = text;
-    if !parts[0].is_empty() {
-        let Some(after) = rest.strip_prefix(parts[0]) else {
-            return false;
-        };
-        rest = after;
-    }
-    let last = parts[parts.len() - 1];
-    if !last.is_empty() {
-        let Some(before) = rest.strip_suffix(last) else {
-            return false;
-        };
-        rest = before;
-    }
-    for mid in &parts[1..parts.len() - 1] {
-        if mid.is_empty() {
-            continue;
-        }
-        let Some(pos) = rest.find(mid) else {
-            return false;
-        };
-        rest = &rest[pos + mid.len()..];
-    }
-    true
-}
+pub use guard_policy::glob_matches;
 
 /// Check whether an explicit `map.yaml` target (`file` or `file::symbol`) applies to
 /// module `file_id`. Globs are disallowed in `mappings.target` to prevent over-attribution.

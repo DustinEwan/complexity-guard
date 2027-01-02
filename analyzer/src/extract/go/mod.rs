@@ -1,5 +1,5 @@
-pub mod project;
 pub mod resolve;
+pub use guard_resolve::GoProject;
 
 use crate::extract::metrics::{
     ExtractedModule, RawTypeDecl, WalkStats, add_param_surface, collect_type_refs,

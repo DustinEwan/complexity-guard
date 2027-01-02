@@ -1,17 +1,15 @@
-pub mod jsonc;
-pub mod project;
 mod symbols;
 
 use crate::extract::metrics::{
-    ExtractedModule, RawTypeDecl, WalkStats, add_param_surface, clean_join, collect_type_refs,
+    ExtractedModule, RawTypeDecl, WalkStats, add_param_surface, collect_type_refs,
     detect_flag_call, extract_first_quoted_literal, finalize_module, is_tiny_forwarder, node_text,
     record_common_ast_node, strip_quotes,
 };
 use crate::extract::symbols::finalize_symbols;
-use crate::extract::typescript::project::TsProject;
 use crate::extract::typescript::symbols::collect_ts_symbols;
 use crate::ir::Language;
 use anyhow::{Context, Result};
+pub use guard_resolve::TsProject;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -338,53 +336,5 @@ pub(crate) fn resolve_ts_import(
     ts_project: &TsProject,
     resolved: &mut BTreeSet<String>,
 ) {
-    if raw.starts_with('.') {
-        let base = clean_join(parent, raw);
-        try_insert_ts_base(from_id, &base, all_ids, resolved);
-        return;
-    }
-    for base in ts_project.resolve_non_relative_bases(raw) {
-        let normalized = clean_join(Path::new(""), &base);
-        if try_insert_ts_base(from_id, &normalized, all_ids, resolved) {
-            return;
-        }
-    }
-}
-
-fn try_insert_ts_base(
-    from_id: &str,
-    base: &str,
-    all_ids: &BTreeSet<String>,
-    resolved: &mut BTreeSet<String>,
-) -> bool {
-    if all_ids.contains(base) && base != from_id {
-        resolved.insert(base.to_string());
-        return true;
-    }
-    let stripped = base
-        .strip_suffix(".js")
-        .or_else(|| base.strip_suffix(".jsx"))
-        .or_else(|| base.strip_suffix(".mjs"))
-        .or_else(|| base.strip_suffix(".cjs"))
-        .unwrap_or(base);
-    let exts = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"];
-    for ext in exts {
-        let candidate = format!("{stripped}{ext}");
-        if all_ids.contains(&candidate) && candidate != from_id {
-            resolved.insert(candidate);
-            return true;
-        }
-    }
-    for ext in exts {
-        let candidate = format!("{stripped}/index{ext}");
-        if all_ids.contains(&candidate) && candidate != from_id {
-            resolved.insert(candidate);
-            return true;
-        }
-    }
-    if all_ids.contains(stripped) && stripped != from_id {
-        resolved.insert(stripped.to_string());
-        return true;
-    }
-    false
+    guard_resolve::resolve_ts_import(from_id, parent, raw, all_ids, ts_project, resolved);
 }

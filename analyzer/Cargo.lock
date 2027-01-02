@@ -180,6 +180,10 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "guard-output",
+ "guard-policy",
+ "guard-resolve",
+ "guard-scan",
  "ignore",
  "lz4_flex",
  "rmp-serde",
@@ -341,6 +345,50 @@ dependencies = [
  "log",
  "regex-automata",
  "regex-syntax",
+]
+
+[[package]]
+name = "guard-output"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6ddc195f4daf41dca54cdf93c0b0b51ccbca2198b3a399dbd8c5e39e8cce0a3"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "guard-policy"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2adfad9fe83d3b024aa41e53997ca44c51d45db62b058a29152a42ac52bf7bae"
+dependencies = [
+ "anyhow",
+ "serde",
+]
+
+[[package]]
+name = "guard-resolve"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "782836739853be96a7b92d9372efaf08cf442b223754789ef5fba5cd55eab27a"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "guard-scan"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79ce86599939bd46da5518f71e6af6e911d4860d67c94338b22cadca0ed8b5f4"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "guard-policy",
+ "ignore",
+ "lz4_flex",
+ "rmp-serde",
+ "serde",
 ]
 
 [[package]]

@@ -1,4 +1,4 @@
-use crate::extract::cpp::project::CppProject;
+use guard_resolve::CppProject;
 use crate::extract::cpp::{is_c_header_path, is_c_or_cpp_lang};
 use crate::extract::metrics::ExtractedModule;
 use crate::ir::NodeRole;

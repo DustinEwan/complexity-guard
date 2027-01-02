@@ -1,5 +1,5 @@
 use crate::extract::go::is_go_exported;
-use crate::extract::go::project::GoProject;
+use guard_resolve::GoProject;
 use crate::extract::metrics::ExtractedModule;
 use crate::ir::{Language, SymbolKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};

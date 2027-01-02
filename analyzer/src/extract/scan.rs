@@ -13,42 +13,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::UNIX_EPOCH;
 
 enum FileScanOutcome {
     Hit(String, FileStamp),
     Parsed(String, FileStamp, Option<ExtractedModule>),
 }
 
-pub(crate) fn file_stat(abs_path: &Path) -> Option<(u64, i64, u32)> {
-    let meta = fs::metadata(abs_path).ok()?;
-    let mtime = meta.modified().ok()?;
-    let (secs, nanos) = match mtime.duration_since(UNIX_EPOCH) {
-        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
-        Err(e) => {
-            let d = e.duration();
-            (-(d.as_secs() as i64), d.subsec_nanos())
-        }
-    };
-    Some((meta.len(), secs, nanos))
-}
-
-fn stat_matches_safely(
-    stat: Option<(u64, i64, u32)>,
-    stamp: &FileStamp,
-    saved_at_secs: i64,
-) -> bool {
-    let Some((byte_len, mtime_secs, mtime_nanos)) = stat else {
-        return false;
-    };
-    // Git-style racily-clean guard: only trust (len, mtime) without hashing when the file's
-    // mtime is strictly older than the cache save time by > 1s.
-    byte_len == stamp.byte_len
-        && mtime_secs == stamp.mtime_secs
-        && mtime_nanos == stamp.mtime_nanos
-        && saved_at_secs > 0
-        && mtime_secs < saved_at_secs.saturating_sub(1)
-}
+pub(crate) use guard_scan::{file_stat, stat_matches_safely};
 
 /// Fast header-only verification: checks whether all `candidates` still match `stamps`
 /// (skipping file reads via `(byte_len, mtime)` when safe, falling back to BLAKE3 otherwise)

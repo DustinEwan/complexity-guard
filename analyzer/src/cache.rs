@@ -18,13 +18,7 @@ pub const CACHE_FILE: &str = "cache.cx";
 /// Framed LZ4 cache: `[MAGIC][hdr_len][hdr][rep_len][rep][ir_len][ir][files_len][files]`.
 const CACHE_MAGIC: &[u8; 5] = b"CXGH\x0c";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct FileStamp {
-    pub blake3_hex: String,
-    pub byte_len: u64,
-    pub mtime_secs: i64,
-    pub mtime_nanos: u32,
-}
+pub use guard_scan::{CacheHitKind, FileStamp};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedFile {
@@ -80,13 +74,6 @@ pub struct CachedReportResult {
     pub cache_hit: CacheHitKind,
     pub parsed_files: usize,
     pub total_files: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CacheHitKind {
-    FullHit,
-    Incremental,
-    Cold,
 }
 
 struct RawCacheFile {

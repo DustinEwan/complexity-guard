@@ -1,8 +1,9 @@
 use crate::extract::metrics::WalkStats;
 use crate::ir::{FlagRef, ProtectedAspect};
 use std::collections::BTreeSet;
-use std::path::{Component, Path, PathBuf};
 use tree_sitter::Node;
+
+pub(crate) use guard_resolve::clean_join;
 
 pub(crate) fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
     node.utf8_text(src).unwrap_or("")
@@ -151,24 +152,4 @@ pub(crate) fn is_decision_node(kind: &str) -> bool {
             | "ternary_expression"
             | "conditional_expression"
     )
-}
-
-pub(crate) fn clean_join(base: &Path, rel: &str) -> String {
-    let joined = if base.as_os_str().is_empty() {
-        PathBuf::from(rel)
-    } else {
-        base.join(rel)
-    };
-    let mut parts: Vec<String> = Vec::new();
-    for comp in joined.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                parts.pop();
-            }
-            Component::Normal(os) => parts.push(os.to_string_lossy().into_owned()),
-            Component::RootDir | Component::Prefix(_) => {}
-        }
-    }
-    parts.join("/")
 }
