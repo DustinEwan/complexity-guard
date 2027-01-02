@@ -1,10 +1,8 @@
-use crate::config::policy::{ComplexityPolicy, today_iso_date};
-use crate::config::{CONFIG_DIR, ComplexityMap, ResolvedSpec};
+use crate::config::{CONFIG_DIR, ComplexityMap, ComplexityPolicy, ResolvedSpec, today_iso_date};
 use crate::engine::{self, AnalyzeOptions};
 use crate::extract::git::{GitSignals, git_head_sha};
-use crate::extract::{
-    ExtractedModule, extract_repo_incremental_from_walk, verify_walk_unchanged, walk_repo,
-};
+pub use crate::extract::cache::{CachedFile, RepoCache};
+use crate::extract::{extract_repo_incremental_from_walk, verify_walk_unchanged, walk_repo};
 use crate::ir::{AnalysisReport, ComplexityIr};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -20,12 +18,6 @@ const CACHE_MAGIC: &[u8; 5] = b"CXGH\x0c";
 
 pub use guard_scan::{CacheHitKind, FileStamp};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CachedFile {
-    pub blake3_hex: String,
-    pub module: ExtractedModule,
-}
-
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct CacheHeader {
     saved_at_secs: i64,
@@ -40,25 +32,6 @@ struct CacheHeader {
 struct CachedFilesPayload {
     files: BTreeMap<String, CachedFile>,
     git_signals: GitSignals,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct RepoCache {
-    pub saved_at_secs: i64,
-    pub file_stamps: BTreeMap<String, FileStamp>,
-    /// Per-file BLAKE3 hash -> parsed Tree-sitter `ExtractedModule` (Layer 1 cache).
-    pub files: BTreeMap<String, CachedFile>,
-    /// Cached Git churn/co-change signals keyed by HEAD SHA (Layer 2 cache).
-    pub git_head: Option<String>,
-    pub git_signals: GitSignals,
-    /// Composite BLAKE3 over all file hashes + git HEAD + spec/map (Layer 3a IR cache).
-    pub composite_hash: Option<String>,
-    /// Composite BLAKE3 over `composite_hash` + detector thresholds (`max_cognitive`, `max_cyclomatic`, `axis_weights`).
-    pub analysis_hash: Option<String>,
-    /// Composite BLAKE3 over `analysis_hash` + policy waivers/deferred/allowance + `as_of` + `focus_bundle`.
-    pub report_hash: Option<String>,
-    pub ir: Option<ComplexityIr>,
-    pub report: Option<AnalysisReport>,
 }
 
 pub struct CachedRunResult {

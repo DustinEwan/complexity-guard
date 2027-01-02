@@ -1,6 +1,4 @@
-use crate::config::CONFIG_DIR;
-use crate::ir::AxisWeights;
-use anyhow::{Context, Result};
+use crate::ir::report::AxisWeights;
 pub use guard_policy::{
     AcceptedWaiver, DeferredBundle, DeferredPriority, EffectiveWaivers, is_date_expired,
     parse_iso_date, today_iso_date,
@@ -8,8 +6,6 @@ pub use guard_policy::{
 use guard_policy::GovernanceState;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs;
-use std::path::{Path, PathBuf};
 
 pub const POLICY_FILE: &str = "policy.yaml";
 
@@ -23,12 +19,8 @@ pub struct ComplexityPolicy {
     pub max_cognitive: u64,
     #[serde(default = "default_max_cyclomatic")]
     pub max_cyclomatic: u64,
-    /// Optional separate cognitive complexity cap for test files and co-located `#[cfg(test)]`
-    /// symbols; inherits `max_cognitive` when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_test_cognitive: Option<u64>,
-    /// Optional separate cyclomatic complexity cap for test files and co-located `#[cfg(test)]`
-    /// symbols; inherits `max_cyclomatic` when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_test_cyclomatic: Option<u64>,
     #[serde(default)]
@@ -87,8 +79,6 @@ impl ComplexityPolicy {
         self.restore_governance(gov);
     }
 
-    /// Prune already-resolved finding IDs from all `deferred` bundles and drop empty bundles.
-    /// Returns `(pruned_finding_count, removed_empty_bundle_count)`.
     pub fn prune_resolved(&mut self, live_finding_ids: &HashSet<&str>) -> (usize, usize) {
         let mut gov = self.take_governance();
         let res = gov.prune_resolved(live_finding_ids);
@@ -96,9 +86,6 @@ impl ComplexityPolicy {
         res
     }
 
-    /// Evaluate active permanent waivers and non-expired deferred bundles as of `as_of` (`YYYY-MM-DD`).
-    /// When `focus_bundle` matches a deferred bundle ID, that bundle is excluded from `deferred_active`
-    /// so its findings temporarily surface as actionable.
     pub fn resolve_effective_waivers<'a>(
         &'a self,
         as_of: &str,
@@ -150,47 +137,4 @@ impl ComplexityPolicy {
         self.accepted = gov.accepted;
         self.deferred = gov.deferred;
     }
-}
-
-pub fn policy_path(repo_root: &Path) -> PathBuf {
-    repo_root.join(CONFIG_DIR).join(POLICY_FILE)
-}
-
-pub fn load_policy(repo_root: &Path) -> Result<ComplexityPolicy> {
-    let path = policy_path(repo_root);
-    if !path.exists() {
-        return Ok(ComplexityPolicy::default());
-    }
-    let raw = fs::read_to_string(&path)
-        .with_context(|| format!("failed to read policy file {}", path.display()))?;
-    let mut policy: ComplexityPolicy = serde_yaml::from_str(&raw)
-        .with_context(|| format!("failed to parse YAML policy {}", path.display()))?;
-    policy.axis_weights.code = policy.axis_weights.code.max(1);
-    policy.axis_weights.ops = policy.axis_weights.ops.max(1);
-    policy.axis_weights.cognitive = policy.axis_weights.cognitive.max(1);
-    policy.max_cognitive = policy.max_cognitive.max(1);
-    policy.max_cyclomatic = policy.max_cyclomatic.max(1);
-    if let Some(ref mut tc) = policy.max_test_cognitive {
-        *tc = (*tc).max(1);
-    }
-    if let Some(ref mut ty) = policy.max_test_cyclomatic {
-        *ty = (*ty).max(1);
-    }
-    let gov = GovernanceState {
-        allowance: policy.allowance,
-        accepted: policy.accepted.clone(),
-        deferred: policy.deferred.clone(),
-    };
-    gov.validate_dates(&path.display().to_string())?;
-    Ok(policy)
-}
-
-pub fn save_policy(repo_root: &Path, policy: &ComplexityPolicy) -> Result<PathBuf> {
-    let path = policy_path(repo_root);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let yaml = serde_yaml::to_string(policy)?;
-    fs::write(&path, yaml)?;
-    Ok(path)
 }

@@ -1,6 +1,9 @@
 pub mod explain;
+pub mod map;
+pub mod policy;
 pub mod query;
 pub mod report;
+pub mod spec;
 pub mod triage;
 pub mod types;
 

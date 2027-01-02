@@ -1,5 +1,6 @@
 pub mod ast_util;
 pub(crate) mod boundary;
+pub(crate) mod cache;
 pub mod cpp;
 pub mod git;
 pub mod go;
@@ -12,11 +13,8 @@ pub mod typescript;
 
 pub use metrics::ExtractedModule;
 
-use crate::cache::{FileStamp, RepoCache};
-use crate::config::{
-    ComplexityMap, ResolvedProjectScope, ResolvedSpec, deepest_project_index, target_matches_file,
-};
 use crate::extract::boundary::{infer_boundary_mode, infer_roots};
+use crate::extract::cache::RepoCache;
 use crate::extract::cpp::is_c_or_cpp_lang;
 use crate::extract::cpp::resolve::CppLinkerIndex;
 use crate::extract::git::GitSignals;
@@ -30,7 +28,12 @@ use crate::extract::scan::{
     scan_and_extract_incremental, verify_stamps_unchanged, walk_repo_files,
 };
 use crate::extract::typescript::resolve_ts_import;
+use crate::ir::map::{
+    ComplexityMap, ResolvedProjectScope, deepest_project_index, target_matches_file,
+};
+use crate::ir::spec::ResolvedSpec;
 use guard_resolve::{CppProject, GoProject, TsProject};
+use guard_scan::FileStamp;
 use crate::ir::{ComplexityIr, Confidence, IR_SCHEMA_VERSION, IrNode, Language, ProtectedAspect};
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, HashSet};

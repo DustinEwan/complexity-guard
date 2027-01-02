@@ -40,7 +40,11 @@ requirements:
 
   # Spec & Policy Configuration
   - id: cx.spec-policy-config
-    summary: "Load and resolve inverted .complexity/{spec,map,policy}.yaml and reusable requirement packs"
+    summary: "Load, save, and mutate .complexity/{spec,map,policy}.yaml and reusable requirement packs"
+  - id: cx.spec-policy-config.map
+    summary: "Pure IR traceability map schema and nested subproject scope resolution"
+  - id: cx.spec-policy-config.spec-policy
+    summary: "Pure IR requirement spec and scheduled governance policy schema"
 
   # CLI, MCP, and Incremental Cache Surface
   - id: cx.cli-mcp-surface

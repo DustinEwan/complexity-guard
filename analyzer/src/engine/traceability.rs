@@ -1,4 +1,5 @@
-use crate::config::{ComplexityMap, ResolvedSpec};
+use crate::ir::map::ComplexityMap;
+use crate::ir::spec::ResolvedSpec;
 use crate::engine::detect::enqueue_if_live;
 use crate::ir::{CertifiedFinding, ComplexityIr, Confidence, FindingKind, IrNode};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -181,7 +182,7 @@ fn detect_orphaned_project_scopes(
         let has_nodes = working
             .nodes
             .iter()
-            .any(|n| crate::config::scope_contains_file(&scope.path, &n.id));
+            .any(|n| crate::ir::map::scope_contains_file(&scope.path, &n.id));
         if !has_nodes {
             let fid = format!("orphaned-project:{}", scope.path);
             findings.push(CertifiedFinding {

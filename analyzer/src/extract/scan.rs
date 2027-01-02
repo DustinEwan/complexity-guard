@@ -1,5 +1,4 @@
-use crate::cache::{CachedFile, FileStamp, RepoCache};
-use crate::config::{IGNORE_FILE, is_ignored_path, load_ignore_patterns};
+use crate::extract::cache::{CachedFile, RepoCache};
 use crate::extract::cpp::{is_c_header_path, parse_c_or_cpp};
 use crate::extract::go::parse_go;
 use crate::extract::metrics::ExtractedModule;
@@ -7,7 +6,10 @@ use crate::extract::python::parse_python;
 use crate::extract::rust::parse_rust;
 use crate::extract::typescript::parse_typescript;
 use crate::ir::Language;
+use crate::ir::spec::IGNORE_FILE;
 use anyhow::Result;
+use guard_policy::{is_ignored_path, load_ignore_patterns};
+use guard_scan::FileStamp;
 use ignore::WalkBuilder;
 use std::collections::BTreeMap;
 use std::fs;
@@ -164,7 +166,7 @@ pub(crate) fn walk_repo_files(
     let mut manifests: BTreeMap<String, String> = BTreeMap::new();
     let mut ops_cost: u64 = 0;
     let mut ignored_files: usize = 0;
-    let ignore_patterns = load_ignore_patterns(canonical_root);
+    let ignore_patterns = load_ignore_patterns(canonical_root, IGNORE_FILE);
 
     let mut walker = WalkBuilder::new(canonical_root);
     walker.hidden(false).filter_entry(|entry| {

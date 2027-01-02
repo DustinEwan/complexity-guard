@@ -1,7 +1,7 @@
-use crate::config::{
-    ComplexityMap, ProjectScope, ResolvedProjectScope, ResolvedSpec, deepest_project_index,
-    glob_matches,
+use crate::ir::map::{
+    ComplexityMap, ProjectScope, ResolvedProjectScope, deepest_project_index, glob_matches,
 };
+use crate::ir::spec::ResolvedSpec;
 use crate::extract::cpp::resolve::CppLinkerIndex;
 use crate::extract::cpp::{is_c_header_path, is_c_or_cpp_lang};
 use crate::extract::go::resolve::is_internal_go_path;

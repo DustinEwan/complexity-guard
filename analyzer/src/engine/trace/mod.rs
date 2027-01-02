@@ -1,6 +1,7 @@
 mod symbol;
 
-use crate::config::{ComplexityMap, ResolvedSpec};
+use crate::ir::map::ComplexityMap;
+use crate::ir::spec::ResolvedSpec;
 use crate::engine::detect::live_symbols_in_node;
 use crate::engine::graph::reachable_nodes;
 use crate::engine::trace::symbol::{

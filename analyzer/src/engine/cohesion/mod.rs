@@ -3,7 +3,8 @@ pub mod parallel;
 pub mod partition;
 pub mod symbol;
 
-use crate::config::{ComplexityMap, ResolvedSpec};
+use crate::ir::map::ComplexityMap;
+use crate::ir::spec::ResolvedSpec;
 use crate::engine::cohesion::parallel::parallel_map_ordered;
 use crate::engine::cohesion::partition::{PartitionCluster, PartitionGraph};
 use crate::engine::graph::{module_exposure, prod_node_cognitive, propagated_volatility};

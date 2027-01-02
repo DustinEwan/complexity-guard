@@ -1,11 +1,10 @@
 pub(crate) use crate::extract::ast_util::{
-    add_param_surface, clean_join, collect_type_refs, detect_flag_call,
-    extract_first_quoted_literal, is_decision_node, is_tiny_forwarder, node_text,
-    record_common_ast_node, strip_quotes,
+    RawTypeDecl, WalkStats, add_param_surface, clean_join, collect_type_refs, detect_flag_call,
+    extract_first_quoted_literal, finalize_type_decls, is_decision_node, is_tiny_forwarder,
+    node_text, record_common_ast_node, strip_quotes,
 };
 use crate::ir::{FlagRef, IrSymbol, IrTypeDecl, Language, NodeRole, ProtectedAspect};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedModule {
@@ -50,38 +49,6 @@ pub struct ExtractedModule {
     /// Raw import specifier -> count of re-exported items (`u64::MAX` for wildcard `export *`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reexport_counts: Vec<(String, u64)>,
-}
-
-pub(crate) struct RawTypeDecl {
-    pub name: String,
-    pub surface: u64,
-    pub refs: BTreeSet<String>,
-}
-
-#[derive(Default)]
-pub(crate) struct WalkStats {
-    pub concrete_bodies: u64,
-    pub port_decls: u64,
-    pub schema_decls: u64,
-    pub forwarding_wrappers: u64,
-    pub reexports: u64,
-    pub branch_points: u64,
-    pub exported_surface: u64,
-    pub imports: BTreeSet<String>,
-    pub runtime_imports: BTreeSet<String>,
-    pub star_reexports: BTreeSet<String>,
-    pub direct_imports: BTreeSet<String>,
-    pub has_value_imports: bool,
-    pub flag_refs: Vec<FlagRef>,
-    pub protected_aspects: BTreeSet<ProtectedAspect>,
-    pub has_main_fn: bool,
-    pub package_name: Option<String>,
-    pub declared_idents: BTreeSet<String>,
-    pub local_declared_idents: BTreeSet<String>,
-    pub has_init_fn: bool,
-    pub exported_decl_count: u64,
-    pub reexport_counts: BTreeMap<String, u64>,
-    pub raw_type_decls: Vec<RawTypeDecl>,
 }
 
 pub(crate) fn finalize_module(
@@ -149,39 +116,4 @@ pub(crate) fn finalize_module(
         reexport_stmts: stats.reexports,
         reexport_counts: stats.reexport_counts.into_iter().collect(),
     }
-}
-
-fn finalize_type_decls(raw: Vec<RawTypeDecl>, symbols: &[IrSymbol]) -> Vec<IrTypeDecl> {
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    let mut by_name: BTreeMap<String, RawTypeDecl> = BTreeMap::new();
-    for td in raw {
-        by_name
-            .entry(td.name.clone())
-            .and_modify(|existing| {
-                existing.surface = existing.surface.saturating_add(td.surface);
-                existing.refs.extend(td.refs.iter().cloned());
-            })
-            .or_insert(td);
-    }
-    let mut local_names: BTreeSet<String> = by_name.keys().cloned().collect();
-    for s in symbols {
-        local_names.insert(s.name.clone());
-    }
-    by_name
-        .into_values()
-        .map(|td| {
-            let local_refs = td
-                .refs
-                .into_iter()
-                .filter(|r| r != &td.name && local_names.contains(r))
-                .collect();
-            IrTypeDecl {
-                name: td.name,
-                surface: td.surface.max(1),
-                local_refs,
-            }
-        })
-        .collect()
 }

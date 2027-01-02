@@ -1,5 +1,5 @@
-use crate::config::ComplexityPolicy;
-use crate::extract::scan::is_test_code_file;
+use crate::ir::policy::ComplexityPolicy;
+use guard_scan::is_test_code_file;
 use crate::ir::{
     AnalysisReport, AnomalyKind, CertifiedFinding, DirTopology, DomainMatrixRow, DominoStage,
     FindingKind, HotspotBucket, KindCount, KindTriageBucket, ReadabilityTriage, SeverityBucket,
@@ -167,7 +167,7 @@ fn is_test_finding(f: &CertifiedFinding) -> bool {
     if f.reason.starts_with("Test ") {
         return true;
     }
-    finding_file_path(f).is_some_and(is_test_code_file)
+    finding_file_path(f).is_some_and(|p| is_test_code_file(p, &[]))
 }
 
 fn kind_key(kind: FindingKind) -> &'static str {

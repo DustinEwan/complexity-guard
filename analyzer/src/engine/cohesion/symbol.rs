@@ -1,4 +1,5 @@
-use crate::config::{ComplexityMap, ResolvedSpec};
+use crate::ir::map::ComplexityMap;
+use crate::ir::spec::ResolvedSpec;
 use crate::engine::cohesion::build_file_req_domains;
 use crate::engine::cohesion::parallel::parallel_map_ordered;
 use crate::engine::cohesion::partition::{PartitionCluster, PartitionGraph};

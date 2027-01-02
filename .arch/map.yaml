@@ -7,7 +7,7 @@ zones:
       - analyzer/src/engine/**
   - zone: config
     paths:
-      - analyzer/src/config/**
+      - analyzer/src/config.rs
   - zone: extract
     paths:
       - analyzer/src/extract/**
@@ -16,11 +16,11 @@ zones:
       - analyzer/src/lean_verify.rs
   - zone: app
     paths:
-      - analyzer/src/lib.rs
       - analyzer/src/cache.rs
       - analyzer/src/policy_ops.rs
   - zone: cli
     paths:
+      - analyzer/src/lib.rs
       - analyzer/src/main.rs
       - analyzer/src/cli/**
   - zone: mcp

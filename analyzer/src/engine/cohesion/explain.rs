@@ -1,4 +1,5 @@
-use crate::config::{ComplexityMap, ResolvedSpec};
+use crate::ir::map::ComplexityMap;
+use crate::ir::spec::ResolvedSpec;
 use crate::engine::cohesion::{
     DIRECTORY_BOUNDARY_CEREMONY, REQUIREMENT_BOUNDARY_CEREMONY, build_exclusive_req_owners,
     build_module_partition_graph, count_external_importers, node_cognitive, parent_dir,
