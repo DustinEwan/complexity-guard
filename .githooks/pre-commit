@@ -8,3 +8,11 @@ elif [ -f "analyzer/Cargo.toml" ]; then
 else
 echo "cx binary not found on PATH; skipping complexity pre-commit check" >&2
 fi
+
+# >>> guard:ax >>>
+if ! command -v ax >/dev/null 2>&1; then
+  echo "Error: ax binary not found on PATH; install ArchGuard or update PATH to run pre-commit check" >&2
+  exit 1
+fi
+ax analyze . --check
+# <<< guard:ax <<<

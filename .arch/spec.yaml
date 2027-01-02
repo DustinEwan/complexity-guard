@@ -1,0 +1,68 @@
+# Functional Core + Least-Privilege Pipeline architecture (consistent across Guard tools):
+#   cli -> mcp / app  ->  {config, extract, verify} (mutually isolated)  ->  core  ->  ir
+zones:
+  - ir
+  - core
+  - config
+  - extract
+  - verify
+  - app
+  - cli
+  - mcp
+
+allowed_edges:
+  # Pure leaf IR & pure analysis/triage/query/cohesion core
+  - { kind: "*", src_zone: ir, dst_zone: ir }
+  - { kind: "*", src_zone: core, dst_zone: core }
+  - { kind: "*", src_zone: core, dst_zone: ir }
+
+  # Mutually isolated adapters (zero cross-adapter dependencies!)
+  - { kind: "*", src_zone: config, dst_zone: config }
+  - { kind: "*", src_zone: config, dst_zone: ir }
+  - { kind: "*", src_zone: extract, dst_zone: extract }
+  - { kind: "*", src_zone: extract, dst_zone: ir }
+  - { kind: "*", src_zone: verify, dst_zone: ir }
+
+  # Thin application orchestration (wires stages together; zero CLI/MCP coupling)
+  - { kind: "*", src_zone: app, dst_zone: app }
+  - { kind: "*", src_zone: app, dst_zone: ir }
+  - { kind: "*", src_zone: app, dst_zone: core }
+  - { kind: "*", src_zone: app, dst_zone: config }
+  - { kind: "*", src_zone: app, dst_zone: extract }
+  - { kind: "*", src_zone: app, dst_zone: verify }
+
+  # Delivery surfaces (cli launches mcp; mcp never depends on cli)
+  - { kind: "*", src_zone: cli, dst_zone: cli }
+  - { kind: "*", src_zone: cli, dst_zone: mcp }
+  - { kind: "*", src_zone: cli, dst_zone: app }
+  - { kind: "*", src_zone: cli, dst_zone: core }
+  - { kind: "*", src_zone: cli, dst_zone: ir }
+  - { kind: "*", src_zone: cli, dst_zone: config }
+  - { kind: "*", src_zone: cli, dst_zone: extract }
+  - { kind: "*", src_zone: cli, dst_zone: verify }
+  - { kind: "*", src_zone: mcp, dst_zone: mcp }
+  - { kind: "*", src_zone: mcp, dst_zone: app }
+  - { kind: "*", src_zone: mcp, dst_zone: core }
+  - { kind: "*", src_zone: mcp, dst_zone: ir }
+  - { kind: "*", src_zone: mcp, dst_zone: config }
+  - { kind: "*", src_zone: mcp, dst_zone: extract }
+  - { kind: "*", src_zone: mcp, dst_zone: verify }
+
+allowed_caps:
+  # Least-privilege capability grants per adapter & surface
+  - { zone: config, cap: fs }
+  - { zone: extract, cap: fs }
+  - { zone: extract, cap: process }
+  - { zone: verify, cap: process }
+  - { zone: verify, cap: env }
+  - { zone: app, cap: fs }
+  - { zone: app, cap: process }
+  - { zone: app, cap: env }
+  - { zone: cli, cap: cli }
+  - { zone: cli, cap: exit_code }
+  - { zone: cli, cap: fs }
+  - { zone: cli, cap: process }
+  - { zone: cli, cap: env }
+  - { zone: mcp, cap: fs }
+  - { zone: mcp, cap: process }
+  - { zone: mcp, cap: env }

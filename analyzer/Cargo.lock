@@ -371,9 +371,9 @@ dependencies = [
 
 [[package]]
 name = "guard-policy"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc0439be5cadcf135036d98d77c0461befe1ca1bc44e1a8e38f67ae6930f62df"
+checksum = "f40069747b921947d644ac17667f6b3a89b298d04ceb03cef6183367d80474ef"
 dependencies = [
  "anyhow",
  "serde",

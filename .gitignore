@@ -2,3 +2,4 @@ formal/.lake/
 analyzer/target/
 **/.complexity/cache.cx
 **/.complexity/*.tmp
+.arch/cache.ax

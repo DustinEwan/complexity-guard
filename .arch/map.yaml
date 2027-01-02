@@ -1,0 +1,48 @@
+zones:
+  - zone: ir
+    paths:
+      - analyzer/src/ir/**
+  - zone: core
+    paths:
+      - analyzer/src/engine/**
+  - zone: config
+    paths:
+      - analyzer/src/config/**
+  - zone: extract
+    paths:
+      - analyzer/src/extract/**
+  - zone: verify
+    paths:
+      - analyzer/src/lean_verify.rs
+  - zone: app
+    paths:
+      - analyzer/src/lib.rs
+      - analyzer/src/cache.rs
+      - analyzer/src/policy_ops.rs
+  - zone: cli
+    paths:
+      - analyzer/src/main.rs
+      - analyzer/src/cli/**
+  - zone: mcp
+    paths:
+      - analyzer/src/mcp.rs
+
+capabilities:
+  - cap: fs
+    imports:
+      - std::fs
+  - cap: process
+    imports:
+      - std::process::Command
+      - std::process::Stdio
+  - cap: env
+    imports:
+      - std::env
+    tokens:
+      - "std::env::"
+  - cap: cli
+    imports:
+      - clap
+  - cap: exit_code
+    imports:
+      - std::process::ExitCode

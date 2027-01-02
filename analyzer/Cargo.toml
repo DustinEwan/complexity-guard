@@ -40,7 +40,7 @@ blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 guard-cli = "0.1.0"
 guard-output = "0.1.0"
-guard-policy = "0.1.1"
+guard-policy = "0.1.2"
 guard-resolve = "0.1.0"
 guard-scan = "0.1.1"
 ignore = "0.4"
